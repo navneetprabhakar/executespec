@@ -187,6 +187,29 @@ reports are ignored. Their source inputs and reproducible tools belong in Git.
 
 [Documentation](DOCS.md) · [Contributor instructions](AGENTS.md) · [Security](SECURITY.md)
 
+## Access and completion behavior
+
+Run reads require current role authority, run ownership, or explicit project access; a stale
+organization pointer alone grants no organization-wide access. Organization analytics also requires
+a recognized membership matching the current user and organization. Reusing a session ID checks
+both ownership and its tenant (legacy sessions without a tenant remain owner-scoped).
+Interactive final-answer cancellation propagates as cancellation. A clean review cannot turn
+an execution with all tasks failed into a completed run. Streamed-turn settlement uses one
+database-locked terminal transition: repeated callbacks cannot duplicate usage or append a
+contradictory terminal event, and committed cancellation cannot be overwritten by late success.
+
+Run and execution SSE streams recheck current credential and resource access before replay/live
+delivery and idle heartbeats. Expired or revoked credentials require a valid reconnect; the
+existing replay cursor format is unchanged.
+
+Usage summaries distinguish measured zero from unavailable provider evidence. Committed usage is
+replayed through durable summary projection without another provider call. Review comments are
+validated against the source lines or complete diff hunks disclosed to the reviewer before staging;
+invalid references fail the review and retain the existing explicit-retry behavior.
+
+Browser drafts and project handoffs are scoped to the current actor. Account changes clear transient
+content; workspace reconciliation invalidates stale result evidence and pending confirmation.
+
 ## BUILD verification boundaries
 
 BUILD tasks are accepted from deterministic build/test evidence on an exact workspace generation.

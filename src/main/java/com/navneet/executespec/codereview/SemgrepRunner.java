@@ -45,7 +45,22 @@ public class SemgrepRunner {
       List<Finding> findings,
       int totalFilesScanned,
       String unavailableReason,
-      int durationMs) {}
+      int durationMs) {
+    public EvidenceStatus evidenceStatus() {
+      if (!available) return EvidenceStatus.UNAVAILABLE;
+      if (unavailableReason != null && !unavailableReason.isBlank())
+        return findings.isEmpty() ? EvidenceStatus.FAILED : EvidenceStatus.PARTIAL;
+      return EvidenceStatus.COMPLETE;
+    }
+  }
+
+  public enum EvidenceStatus {
+    COMPLETE,
+    PARTIAL,
+    FAILED,
+    UNAVAILABLE,
+    UNKNOWN
+  }
 
   /**
    * One finding from semgrep — already normalized to our own shape so the caller doesn't have to
@@ -152,7 +167,7 @@ public class SemgrepRunner {
       if (!finished) {
         proc.destroyForcibly();
         log.warn(
-            "[SemgrepRunner] timed out after {}s on {} — returning partial findings",
+            "[SemgrepRunner] timed out after {}s on {} — static evidence unavailable",
             timeoutSeconds,
             workspaceRoot);
         return new ScanResult(
@@ -186,7 +201,7 @@ public class SemgrepRunner {
           true,
           parsed.findings(),
           parsed.scanned(),
-          null,
+          parsed.failureReason(),
           (int) (System.currentTimeMillis() - start));
     } catch (IOException e) {
       log.warn("[SemgrepRunner] IO error: {}", e.getMessage());
@@ -206,12 +221,19 @@ public class SemgrepRunner {
    */
   ParsedResult parse(String json) {
     if (json == null || json.isBlank()) {
-      return new ParsedResult(List.of(), 0);
+      return new ParsedResult(List.of(), 0, "missing or invalid static-analysis output");
     }
     try {
       JsonNode root = objectMapper.readTree(json);
       JsonNode results = root.path("results");
       JsonNode scanned = root.path("paths").path("scanned");
+      if (!root.isObject() || !results.isArray() || !scanned.isArray())
+        return new ParsedResult(List.of(), 0, "invalid static-analysis result shape");
+      JsonNode errors = root.path("errors");
+      String failureReason =
+          !errors.isMissingNode() && (!errors.isArray() || !errors.isEmpty())
+              ? "static analysis reported errors"
+              : null;
       int scannedCount = scanned.isArray() ? scanned.size() : 0;
       List<Finding> out = new ArrayList<>();
       if (results.isArray()) {
@@ -227,6 +249,15 @@ public class SemgrepRunner {
                   ? r.path("location").path("end_line").asInt(lineStart)
                   : r.path("end").path("line").asInt(lineStart);
           JsonNode extra = r.path("extra");
+          if (!r.isObject()
+              || ruleId.isBlank()
+              || filePath.isBlank()
+              || lineStart < 1
+              || lineEnd < lineStart
+              || !extra.path("message").isTextual()) {
+            failureReason = "static analysis contained malformed findings";
+            continue;
+          }
           String message = extra.path("message").asText("");
           String snippet = extra.path("lines").asText("");
           String semgrepSeverity = extra.path("severity").asText("INFO").toUpperCase();
@@ -250,14 +281,14 @@ public class SemgrepRunner {
                   ruleId, severity, category, filePath, lineStart, lineEnd, message, snippet));
         }
       }
-      return new ParsedResult(out, scannedCount);
+      return new ParsedResult(out, scannedCount, failureReason);
     } catch (Exception e) {
       log.warn("[SemgrepRunner] failed to parse semgrep JSON: {}", e.getMessage());
-      return new ParsedResult(List.of(), 0);
+      return new ParsedResult(List.of(), 0, "missing or invalid static-analysis output");
     }
   }
 
-  record ParsedResult(List<Finding> findings, int scanned) {}
+  record ParsedResult(List<Finding> findings, int scanned, String failureReason) {}
 
   /** Static "is this binary on the PATH?" probe — keeps the main path uncluttered. */
   static class Probe {

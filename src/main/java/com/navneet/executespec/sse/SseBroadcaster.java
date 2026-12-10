@@ -26,8 +26,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.context.event.EventListener;
-import org.springframework.data.redis.connection.Message;
-import org.springframework.data.redis.connection.MessageListener;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.listener.PatternTopic;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
@@ -192,7 +190,8 @@ public class SseBroadcaster {
 
     // Subscribe to all sse:* channels (pattern subscription)
     listenerContainer.addMessageListener(
-        new SseRedisListener(), new PatternTopic(CHANNEL_PREFIX + "*"));
+        new SseRedisListener(mapper, INSTANCE_ID, CHANNEL_PREFIX, this::deliverRemote),
+        new PatternTopic(CHANNEL_PREFIX + "*"));
     log.info("[SseBroadcaster] Subscribed to Redis pattern sse:* (instanceId={})", INSTANCE_ID);
   }
 
@@ -230,12 +229,22 @@ public class SseBroadcaster {
    * @return the SSE emitter (Spring will stream it to the client)
    */
   public SseEmitter subscribe(String runId, String lastEventId) {
-    return subscribeWithEmitter(runId, lastEventId, new SseEmitter(0L));
+    return subscribe(runId, lastEventId, () -> {});
+  }
+
+  public SseEmitter subscribe(String runId, String lastEventId, Runnable accessCheck) {
+    return subscribeWithEmitter(runId, lastEventId, new SseEmitter(0L), accessCheck);
   }
 
   /** Package-visible seam for deterministic replay/socket-failure tests. */
   SseEmitter subscribeWithEmitter(String runId, String lastEventId, SseEmitter emitter) {
-    SubscriptionAdmission admission = admitLocalEmitter(runId, emitter);
+    return subscribeWithEmitter(runId, lastEventId, emitter, () -> {});
+  }
+
+  SseEmitter subscribeWithEmitter(
+      String runId, String lastEventId, SseEmitter emitter, Runnable accessCheck) {
+    accessCheck.run();
+    SubscriptionAdmission admission = admitLocalEmitter(runId, emitter, accessCheck);
     SseEmitterDelivery delivery = admission.delivery();
 
     emitter.onCompletion(() -> remove(runId, emitter));
@@ -425,11 +434,11 @@ public class SseBroadcaster {
 
   /** Package-visible registration seam for deterministic socket-isolation tests. */
   void registerLocalEmitter(String runId, SseEmitter emitter) {
-    admitLocalEmitter(runId, emitter).delivery().finishBootstrap(false, List.of());
+    admitLocalEmitter(runId, emitter, () -> {}).delivery().finishBootstrap(false, List.of());
   }
 
   private SseEmitterDelivery prepareLocalEmitter(
-      String runId, SseEmitter emitter, boolean liveSubscriber) {
+      String runId, SseEmitter emitter, boolean liveSubscriber, Runnable accessCheck) {
     List<SseEmitter> clients = null;
     if (liveSubscriber) {
       clients = emitters.computeIfAbsent(runId, ignored -> new CopyOnWriteArrayList<>());
@@ -445,7 +454,9 @@ public class SseBroadcaster {
             () -> remove(runId, emitter),
             () -> releaseDeliverySlot(runId),
             backpressureEvictionCount::incrementAndGet,
-            () -> requestEmitterClose(emitter));
+            () -> requestEmitterClose(emitter),
+            System::nanoTime,
+            accessCheck);
     localDeliveries.put(emitter, delivery);
     try {
       delivery.start();
@@ -458,7 +469,8 @@ public class SseBroadcaster {
     return delivery;
   }
 
-  private SubscriptionAdmission admitLocalEmitter(String runId, SseEmitter emitter) {
+  private SubscriptionAdmission admitLocalEmitter(
+      String runId, SseEmitter emitter, Runnable accessCheck) {
     SseRunDeliveryCoordinator.Admission<SseEmitterDelivery> admission =
         runDeliveryCoordinator.admit(
             runId,
@@ -492,7 +504,7 @@ public class SseBroadcaster {
                       "Too many SSE connections for this run (max " + MAX_EMITTERS_PER_RUN + ").");
                 }
                 SseEmitterDelivery delivery =
-                    prepareLocalEmitter(runId, emitter, !terminalAtAdmission);
+                    prepareLocalEmitter(runId, emitter, !terminalAtAdmission, accessCheck);
                 if (terminalAtAdmission) delivery.completeAfterPending();
                 return delivery;
               }
@@ -568,31 +580,6 @@ public class SseBroadcaster {
       outstandingCloseAttempts.decrementAndGet();
       closeAttemptPermits.release();
       log.debug("SSE close task could not start: {}", startFailure.getMessage());
-    }
-  }
-
-  private class SseRedisListener implements MessageListener {
-    @Override
-    public void onMessage(Message message, byte[] pattern) {
-      try {
-        String raw = new String(message.getBody());
-        String channel = new String(message.getChannel());
-        String runId = channel.substring(CHANNEL_PREFIX.length());
-
-        // Parse envelope: {"from":"...", "data":{...}}
-        com.fasterxml.jackson.databind.JsonNode node = mapper.readTree(raw);
-        String from = node.path("from").asText();
-
-        // Suppress echo — this instance already delivered locally on emit()
-        if (INSTANCE_ID.equals(from)) return;
-
-        long sequence = node.path("seq").asLong(0);
-        String json = mapper.writeValueAsString(node.get("data"));
-
-        deliverRemote(runId, json, sequence);
-      } catch (Exception e) {
-        log.debug("[SSE] Redis listener error: {}", e.getMessage());
-      }
     }
   }
 

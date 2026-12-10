@@ -1004,9 +1004,10 @@ claim in a tool result — never invent a runId, score, or status.""";
               + "the user to continue merely because the tool budget ended.";
     }
     conversation.add(new UserMessage(finalSynthesisInstruction));
+    beforeRound.run();
+    if (turnGuard != null) turnGuard.beforeModelRound(providerName, modelName);
+    ChatResponse finalResponse;
     try {
-      beforeRound.run();
-      if (turnGuard != null) turnGuard.beforeModelRound(providerName, modelName);
       LlmRequest finalRequest =
           LlmRequest.builder()
               .retryProfile(LlmRequest.RetryProfile.INTERACTIVE)
@@ -1020,25 +1021,12 @@ claim in a tool result — never invent a runId, score, or status.""";
               .maxTokens(FINAL_SYNTHESIS_MAX_TOKENS)
               .toolsOverride(List.of())
               .build();
-      ChatResponse finalResponse = router.call(finalRequest);
-      String finalText =
-          finalResponse.getResults().stream()
-              .map(generation -> generation.getOutput().getText())
-              .filter(text -> text != null && !text.isBlank())
-              .collect(java.util.stream.Collectors.joining("\n"));
-      if (!finalText.isBlank() && !ToolProtocolLeakGuard.containsProtocolMarkup(finalText)) {
-        sink.token(contextSanitizer.sanitizeOutput(finalText));
-        if (responseWasTruncated(finalResponse)) {
-          sink.token(
-              "\n\n_(The provider stopped at its output limit, so this synthesis is incomplete.)_");
-        }
-      } else {
-        sink.token(
-            "_(I could not produce a safe grounded answer. Internal provider tool output was "
-                + "suppressed.)_");
+      finalResponse = router.call(finalRequest);
+    } catch (RuntimeException synthesisFailure) {
+      if (com.navneet.executespec.agent.LlmFailurePolicy.isTerminalControlFailure(
+          synthesisFailure)) {
+        throw synthesisFailure;
       }
-      return completedRounds + 1;
-    } catch (Exception synthesisFailure) {
       log.warn(
           "spec-chat final synthesis failed for session {}: {}",
           sessionId,
@@ -1048,6 +1036,23 @@ claim in a tool result — never invent a runId, score, or status.""";
               + "executed.)_");
       return completedRounds + 1;
     }
+    String finalText =
+        finalResponse.getResults().stream()
+            .map(generation -> generation.getOutput().getText())
+            .filter(text -> text != null && !text.isBlank())
+            .collect(java.util.stream.Collectors.joining("\n"));
+    if (!finalText.isBlank() && !ToolProtocolLeakGuard.containsProtocolMarkup(finalText)) {
+      sink.token(contextSanitizer.sanitizeOutput(finalText));
+      if (responseWasTruncated(finalResponse)) {
+        sink.token(
+            "\n\n_(The provider stopped at its output limit, so this synthesis is incomplete.)_");
+      }
+    } else {
+      sink.token(
+          "_(I could not produce a safe grounded answer. Internal provider tool output was "
+              + "suppressed.)_");
+    }
+    return completedRounds + 1;
   }
 
   static boolean responseWasTruncated(ChatResponse response) {

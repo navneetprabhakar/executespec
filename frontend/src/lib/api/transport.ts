@@ -1,3 +1,5 @@
+import {sessionGeneration, writeSessionToken} from '../authSession';
+import type {LoginResponse} from './core';
 // Typed API client — all backend endpoints
 
 export const BASE = '/api';
@@ -115,7 +117,22 @@ function timeoutSignal(
   };
 }
 
-let refreshInFlight: Promise<boolean> | null = null;
+/** A body reader or test transport may not observe fetch's signal itself. */
+async function withinDeadline<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+  if (signal.aborted) throw new DOMException('The request was cancelled.', 'AbortError');
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new DOMException('The request was cancelled.', 'AbortError'));
+    signal.addEventListener('abort', onAbort, {once: true});
+  });
+  try {
+    return await Promise.race([operation(), aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+let refreshInFlight: {generation: number; promise: Promise<LoginResponse>} | null = null;
 
 function shouldAttemptRefresh(url: string): boolean {
   return (
@@ -127,31 +144,35 @@ function shouldAttemptRefresh(url: string): boolean {
   );
 }
 
-async function refreshAccessTokenOnce(): Promise<boolean> {
-  if (!refreshInFlight) {
-    const deadline = timeoutSignal(undefined, DEFAULT_REQUEST_TIMEOUT_MS);
-    refreshInFlight = fetch(BASE + '/auth/refresh', {
+/** All cookie-refresh callers share one flight for the current session identity. */
+export function refreshSession(): Promise<LoginResponse> {
+  const generation = sessionGeneration();
+  if (localStorage.getItem('es:logout_unconfirmed')) {
+    return Promise.reject(new ApiError(401, 'Please sign in again.'));
+  }
+  if (refreshInFlight?.generation === generation) return refreshInFlight.promise;
+  const deadline = timeoutSignal(undefined, DEFAULT_REQUEST_TIMEOUT_MS);
+  const promise = withinDeadline(deadline.signal, async () => {
+    const res = await fetch(BASE + '/auth/refresh', {
       method: 'POST',
       credentials: 'include',
       headers: {'Content-Type': 'application/json'},
       signal: deadline.signal,
-    })
-      .then(async (res) => {
-        if (!res.ok) return false;
-        const text = await res.text();
-        if (!text.trim()) return false;
-        const json = JSON.parse(text) as {accessToken?: string};
-        if (!json.accessToken) return false;
-        localStorage.setItem('access_token', json.accessToken);
-        return true;
-      })
-      .catch(() => false)
-      .finally(() => {
-        deadline.clear();
-        refreshInFlight = null;
-      });
-  }
-  return refreshInFlight;
+    });
+    const text = await withinDeadline(deadline.signal, () => res.text());
+    if (!res.ok) throw new ApiError(res.status, parseErrorMessage(res.status, text));
+    const response = JSON.parse(text) as LoginResponse;
+    if (!response.accessToken) throw new ApiError(0, 'Invalid refresh response.');
+    if (generation !== sessionGeneration())
+      throw new DOMException('Session changed.', 'AbortError');
+    writeSessionToken(response.accessToken);
+    return response;
+  }).finally(() => {
+    deadline.clear();
+    if (refreshInFlight?.promise === promise) refreshInFlight = null;
+  });
+  refreshInFlight = {generation, promise};
+  return promise;
 }
 
 /**
@@ -168,63 +189,78 @@ async function refreshAccessTokenOnce(): Promise<boolean> {
 function endDeadSession(): void {
   if (typeof window === 'undefined') return;
   if (!localStorage.getItem('access_token')) return; // already handled by a concurrent request
-  localStorage.removeItem('access_token');
+  writeSessionToken(null, true);
   const here = window.location.pathname + window.location.search + window.location.hash;
   const onAuthPage = window.location.pathname.startsWith('/login');
   window.location.replace(onAuthPage ? '/login' : `/login?redirect=${encodeURIComponent(here)}`);
 }
 
-async function fetchJson(url: string, opts?: ApiRequestInit): Promise<Response> {
-  // Audit r5 (P0-2, 2026-05-06): a backend OOM crash during the new-user
-  // walkthrough surfaced as `fetch()` rejecting with `TypeError: Failed
-  // to fetch`. The catch site (RegisterPage / LoginPage / etc.) printed
-  // a generic "Registration failed" instead of the actual root cause —
-  // the user couldn't tell whether the product was broken or if they'd
-  // mistyped. Wrap the fetch call so network errors surface as a real
-  // ApiError with `status: 0` (a sentinel callers can branch on for
-  // retry UI). Genuine 4xx/5xx responses still reach the original status
-  // path.
-  // RR-169: compose a total deadline so a stalled request fails typed instead of hanging forever.
+/** One operation budget includes headers, shared-refresh wait, retry and body consumption. */
+async function requestBody(
+  url: string,
+  opts: ApiRequestInit | undefined,
+  json: boolean,
+): Promise<string | undefined> {
   const {timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...requestInit} = opts ?? {};
   const deadline = timeoutSignal(requestInit.signal ?? undefined, timeoutMs);
-  let res: Response;
-  try {
-    const headers = {'Content-Type': 'application/json', ...authHeader(), ...requestInit.headers};
-    res = await fetch(BASE + url, {
-      ...requestInit,
-      headers,
-      credentials: 'include', // send refresh_token cookie
-      signal: deadline.signal,
-    });
-  } catch (e) {
-    if (deadline.timedOut()) {
-      throw new ApiError(0, 'The request timed out. Please check your connection and try again.');
-    }
-    const reason = e instanceof Error ? e.message : 'unknown';
-    throw new ApiError(
-      0,
-      `Can't reach the server (${reason}). Check your connection and try again.`,
+  const generation = sessionGeneration();
+  let sessionEndedHere = false;
+  const send = () =>
+    withinDeadline(deadline.signal, () =>
+      fetch(BASE + url, {
+        ...requestInit,
+        headers: {
+          ...(json ? {'Content-Type': 'application/json'} : {}),
+          ...authHeader(),
+          ...requestInit.headers,
+        },
+        credentials: 'include',
+        signal: deadline.signal,
+      }),
     );
-  } finally {
-    deadline.clear();
-  }
-  return res;
-}
-
-async function fetchText(url: string): Promise<Response> {
-  // RR-169: same total deadline for plain-text reads.
-  const deadline = timeoutSignal(undefined, DEFAULT_REQUEST_TIMEOUT_MS);
   try {
-    return await fetch(BASE + url, {
-      headers: {...authHeader()},
-      credentials: 'include',
-      signal: deadline.signal,
-    });
-  } catch (e) {
+    let res = await send();
+    if (generation !== sessionGeneration())
+      throw new DOMException('Session changed.', 'AbortError');
+    if (res.status === 401 && shouldAttemptRefresh(url)) {
+      try {
+        await withinDeadline(deadline.signal, refreshSession);
+      } catch (error) {
+        if (generation !== sessionGeneration() || deadline.signal.aborted) throw error;
+        // Network/server failures do not prove the cookie session is dead.
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          sessionEndedHere = true;
+          endDeadSession();
+        }
+        throw error;
+      }
+      if (generation !== sessionGeneration())
+        throw new DOMException('Session changed.', 'AbortError');
+      res = await send();
+    }
+    if (!res.ok) {
+      const raw = await withinDeadline(deadline.signal, () => res.text()).catch(
+        (error: unknown) => {
+          if (deadline.signal.aborted) throw error;
+          return '';
+        },
+      );
+      throw new ApiError(res.status, parseErrorMessage(res.status, raw));
+    }
+    if (res.status === 204) return undefined;
+    const body = await withinDeadline(deadline.signal, () => res.text());
+    if (generation !== sessionGeneration())
+      throw new DOMException('Session changed.', 'AbortError');
+    return body;
+  } catch (error) {
     if (deadline.timedOut()) {
       throw new ApiError(0, 'The request timed out. Please check your connection and try again.');
     }
-    const reason = e instanceof Error ? e.message : 'unknown';
+    if (requestInit.signal?.aborted || (!sessionEndedHere && generation !== sessionGeneration())) {
+      throw new DOMException('The request was cancelled.', 'AbortError');
+    }
+    if (error instanceof ApiError) throw error;
+    const reason = error instanceof Error ? error.message : 'unknown';
     throw new ApiError(
       0,
       `Can't reach the server (${reason}). Check your connection and try again.`,
@@ -235,23 +271,16 @@ async function fetchText(url: string): Promise<Response> {
 }
 
 export async function req<T>(url: string, opts?: ApiRequestInit): Promise<T> {
-  let res = await fetchJson(url, opts);
-  if (res.status === 401 && shouldAttemptRefresh(url)) {
-    if (await refreshAccessTokenOnce()) {
-      res = await fetchJson(url, opts);
-    } else {
-      endDeadSession();
-    }
+  const text = await requestBody(url, opts, true);
+  if (!text?.trim()) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiError(
+      0,
+      'The server response was incomplete or invalid. The operation outcome is unknown.',
+    );
   }
-  if (!res.ok) {
-    const raw = await res.text().catch(() => '');
-    throw new ApiError(res.status, parseErrorMessage(res.status, raw));
-  }
-  if (res.status === 204) return undefined as unknown as T;
-  // Handle Spring returning 200 OK with an empty body (e.g. approve/merge endpoints)
-  const text = await res.text();
-  if (!text.trim()) return undefined as unknown as T;
-  return JSON.parse(text);
 }
 
 /**
@@ -266,18 +295,6 @@ export function isRetryableError(e: unknown): boolean {
 }
 
 /** Fetch a plain-text endpoint (e.g. file content served as text/plain). */
-export async function reqText(url: string): Promise<string> {
-  let res = await fetchText(url);
-  if (res.status === 401 && shouldAttemptRefresh(url)) {
-    if (await refreshAccessTokenOnce()) {
-      res = await fetchText(url);
-    } else {
-      endDeadSession();
-    }
-  }
-  if (!res.ok) {
-    const raw = await res.text().catch(() => '');
-    throw new ApiError(res.status, parseErrorMessage(res.status, raw));
-  }
-  return res.text();
+export async function reqText(url: string, opts?: ApiRequestInit): Promise<string> {
+  return (await requestBody(url, opts, false)) ?? '';
 }

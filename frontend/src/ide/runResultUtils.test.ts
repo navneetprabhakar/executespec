@@ -18,6 +18,8 @@ import {
   customerLimitSummary,
   customerStepStatusLabel,
   customerStepSummary,
+  currentValidationReport,
+  buildEvidenceSummary,
   headerStatusNoteFor,
   recoveryCardTitleFor,
   splitActionLabel,
@@ -106,7 +108,6 @@ describe('run result surface routing', () => {
     'TESTING',
     'SUBMITTED',
     'PROVIDER_SWITCHING',
-    'PAUSED',
     'STUCK',
   ])('routes active phase %s to the live run surface', (status) => {
     expect(runSurfaceDestination(status)).toBe('live');
@@ -125,14 +126,14 @@ describe('run result surface routing', () => {
 });
 
 describe('terminal result honesty', () => {
-  it('does not claim the worker never ran when terminal tasks exist without a report', () => {
+  it('does not infer execution from task presence or absence', () => {
     expect(
       missingValidationReportExplanation({
         tasks: [{id: 'T1'} as unknown as RunDetail['tasks'][number]],
       }),
-    ).toContain('Worker steps ran');
+    ).toContain('Task presence alone does not establish execution');
     expect(missingValidationReportExplanation({tasks: []})).toContain(
-      'did not reach the worker phase',
+      'Execution progress is unverified',
     );
   });
 
@@ -1944,5 +1945,91 @@ describe('a primary action reads as a short verb phrase', () => {
   it('handles absent labels', () => {
     expect(splitActionLabel(null)).toEqual({button: '', prose: null});
     expect(splitActionLabel('   ')).toEqual({button: '', prose: null});
+  });
+});
+
+it('keeps paused runs on the result surface with recovery controls', () => {
+  expect(runSurfaceDestination('PAUSED')).toBeNull();
+});
+it('does not count missing acceptance outcomes as passes', () => {
+  const facts = publicationTrustFacts({
+    runMode: 'BUILD',
+    tasks: [],
+    workspaceGenerationAttempts: [
+      {
+        attemptId: 'synthetic',
+        state: 'VERIFYING',
+        acceptanceChecks: [{kind: 'TEST', target: 'synthetic', hidden: false}],
+      },
+    ],
+  } as never);
+  expect(facts.find((fact) => fact.label === 'Latest acceptance checks')).toMatchObject({
+    kind: 'warn',
+    value: '0/1 passed · remaining outcomes pending or unavailable',
+  });
+});
+
+describe('current measured evidence', () => {
+  const base: ValidationReportData = {
+    id: 'synthetic',
+    runId: 'synthetic',
+    filesGenerated: 0,
+    languages: [],
+    pipelineResult: null,
+    issues: [],
+    checksPassed: [],
+    reportMarkdown: null,
+    modelUsed: 'synthetic',
+    createdAt: '',
+    issuesCaught: 0,
+    buildBreakers: 0,
+    reviewFailures: 0,
+    productionBugs: 0,
+    lintFailures: 0,
+    isShared: false,
+    shareUrl: null,
+    generatedAfterImprovements: false,
+  };
+  it('does not infer build execution from absent breakers or completion status', () => {
+    expect(buildEvidenceSummary(base)).toBe('not measured');
+    expect(customerStepSummary({status: 'COMPLETE'})).not.toContain('recorded execution evidence');
+  });
+  it('withholds stale scores and artifacts while preserving legacy reports', () => {
+    const report: ValidationReportData = {
+      ...base,
+      verifiedScore: 100,
+      filesGenerated: 10,
+      reportStatus: 'STALE',
+    };
+    expect(currentValidationReport(report)).toBeNull();
+    expect(
+      currentValidationReport(
+        {...report, reportStatus: 'COMPLETE', workspaceGeneration: 'old'},
+        'new',
+      ),
+    ).toBeNull();
+    expect(currentValidationReport({...report, reportStatus: undefined})).not.toBeNull();
+  });
+  it('requires recorded deterministic build evidence for a verified pass', () => {
+    const report: ValidationReportData = {...base, finalBuildPassed: true};
+    expect(buildEvidenceSummary(report)).toContain('verification unavailable');
+    expect(
+      buildEvidenceSummary({
+        ...report,
+        verificationLedger: [
+          {
+            id: 'build',
+            status: 'PASS',
+            source: 'DETERMINISTIC',
+            label: 'Build',
+            category: 'BUILD',
+            confidence: 'HIGH',
+            claim: 'Compiled',
+            summary: 'Compiled',
+            artifact: 'synthetic',
+          },
+        ],
+      }),
+    ).toBe('passed');
   });
 });

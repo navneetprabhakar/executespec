@@ -25,6 +25,10 @@ final class TerminalStatusResolver {
     boolean anyWarn = exec.anyIntermediateWarning();
     boolean anyTaskSucceeded = exec.tasksSuccessful() > 0;
 
+    if (!anyTaskSucceeded && exec.tasksFailed() > 0) {
+      return new Result("FAILED", "ALL_TASKS_FAILED");
+    }
+
     // A clean reviewer/build cannot erase an unrecoverable or unverified final worker outcome.
     // Review proves the resulting tree builds; it does not prove the worker completed its task or
     // that its tests passed.
@@ -48,9 +52,6 @@ final class TerminalStatusResolver {
     }
     if (verdict == ReviewerResult.Overall.UNRESOLVED_ISSUES) {
       return new Result("PARTIAL", "REVIEWER_UNRESOLVED");
-    }
-    if (!anyTaskSucceeded && exec.tasksFailed() > 0) {
-      return new Result("FAILED", "ALL_TASKS_FAILED");
     }
 
     // No reviewer evidence is a known state, not the historical LEGACY_UNKNOWN fallback.

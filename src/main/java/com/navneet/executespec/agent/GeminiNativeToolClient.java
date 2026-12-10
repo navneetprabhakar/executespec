@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -141,30 +142,6 @@ public class GeminiNativeToolClient {
   private String baseUrl;
 
   /**
-   * Cache of thought signatures keyed by synthetic tool-call ID.
-   *
-   * <p>Gemini 2.5+ thinking models emit a {@code thoughtSignature} alongside every {@code
-   * functionCall} part in their response. The API rejects follow-up requests whose reconstituted
-   * {@code functionCall} parts lack the original signature:
-   *
-   * <pre>
-   * 400 Bad Request: "Function call is missing a thought_signature in functionCall parts.
-   *                   This is required for tools to work correctly, and missing
-   *                   thought_signature may lead to degraded model performance."
-   * </pre>
-   *
-   * Spring AI's {@link AssistantMessage.ToolCall} record doesn't have a field for the signature, so
-   * we cache it out-of-band keyed by our synthetic call ID. When the worker threads the
-   * AssistantMessage back through the wrapper to make the next request, we look up the cached
-   * signature and re-attach it to the serialized {@code functionCall} part.
-   *
-   * <p>Bounded + TTL to prevent leaks — a task's signatures are only needed for the lifetime of its
-   * agent loop, which always completes in well under 30 minutes.
-   */
-  private final Cache<String, String> thoughtSignatureById =
-      Caffeine.newBuilder().maximumSize(10_000).expireAfterWrite(30, TimeUnit.MINUTES).build();
-
-  /**
    * RL-2026-05-059 — EXPLICIT context caching (the "Phase 2" the 2026-05-04 billing-audit comment
    * below flagged as unimplemented). Gemini is the only provider on implicit/best-effort caching;
    * the 2026-05-31 50-instance eval measured its per-call cache-hit at 45.9% vs 88-97% for
@@ -299,9 +276,9 @@ public class GeminiNativeToolClient {
       }
     }
     JsonNode response = pendingSuccess.response();
-    if (response == null) throw new IllegalStateException("Gemini returned empty response body");
     ChatResponse parsed;
     try {
+      if (response == null) throw new IllegalStateException("Gemini returned empty response body");
       parsed = parseResponse(response, request.model());
     } catch (RuntimeException parseFailure) {
       recordFailure(auditContext, pendingSuccess, parseFailure);
@@ -545,7 +522,7 @@ public class GeminiNativeToolClient {
             fc.set("args", argsNode);
             // Re-attach the thought signature captured from the original
             // response. Gemini 2.5+ thinking models require this on round-trip.
-            String sig = thoughtSignatureById.getIfPresent(tc.id());
+            String sig = GeminiContinuation.signature(am, request.model(), tc.id());
             if (sig != null && !sig.isBlank()) {
               p.put("thoughtSignature", sig);
             }
@@ -727,6 +704,7 @@ public class GeminiNativeToolClient {
       JsonNode parts = candidate.path("content").path("parts");
       StringBuilder textBuf = new StringBuilder();
       List<AssistantMessage.ToolCall> toolCalls = new ArrayList<>();
+      Map<String, String> signatures = new java.util.HashMap<>();
       if (parts.isArray()) {
         int tcIdx = 0;
         for (JsonNode part : parts) {
@@ -743,11 +721,10 @@ public class GeminiNativeToolClient {
             String upstreamId = fc.path("id").asText("");
             String id =
                 upstreamId.isEmpty() ? "gemini_" + System.nanoTime() + "_" + (tcIdx++) : upstreamId;
-            // Cache the thoughtSignature for this call so we can round-trip it
-            // on subsequent requests (required by Gemini 2.5+ thinking models).
+            // Carry continuation only with this candidate; upstream IDs can repeat elsewhere.
             String sig = part.path("thoughtSignature").asText(null);
             if (sig != null && !sig.isBlank()) {
-              thoughtSignatureById.put(id, sig);
+              signatures.put(id, sig);
             }
             toolCalls.add(new AssistantMessage.ToolCall(id, "function", name, argsJson));
           }
@@ -773,6 +750,7 @@ public class GeminiNativeToolClient {
             finishReason,
             truncate(detail, 400));
         toolCalls.clear();
+        signatures.clear();
         if (textBuf.length() > 0) textBuf.append("\n");
         textBuf
             .append("[Gemini terminated with finishReason=")
@@ -800,7 +778,11 @@ public class GeminiNativeToolClient {
             truncate(detail, 400));
       }
       AssistantMessage msg =
-          AssistantMessage.builder().content(textBuf.toString()).toolCalls(toolCalls).build();
+          AssistantMessage.builder()
+              .content(textBuf.toString())
+              .toolCalls(toolCalls)
+              .properties(GeminiContinuation.properties(requestedModel, signatures))
+              .build();
       ChatGenerationMetadata genMeta =
           ChatGenerationMetadata.builder().finishReason(finishReason).build();
       generations.add(new Generation(msg, genMeta));
@@ -812,6 +794,9 @@ public class GeminiNativeToolClient {
       int promptTokens = usage.path("promptTokenCount").asInt(0);
       int completionTokens = usage.path("candidatesTokenCount").asInt(0);
       metaBuilder.usage(new DefaultUsage(promptTokens, completionTokens));
+      metaBuilder.keyValue(
+          "usage_reported",
+          NativeUsageEvidence.reported(usage, "promptTokenCount", "candidatesTokenCount"));
 
       // 2026-05-04 — billing audit: Gemini's usageMetadata has two more fields the
       // previous parser dropped on the floor:

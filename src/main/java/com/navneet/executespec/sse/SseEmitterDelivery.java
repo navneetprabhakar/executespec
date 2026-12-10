@@ -22,6 +22,7 @@ final class SseEmitterDelivery {
   record ReplayFrame(String json, long sequence) {}
 
   private final String runId;
+  private final Runnable accessCheck;
   private final SseEmitter emitter;
   private final ExecutorService executor;
   private final Runnable onClosed;
@@ -74,6 +75,29 @@ final class SseEmitterDelivery {
       Runnable onBackpressure,
       Runnable requestEmitterClose,
       LongSupplier nanoTime) {
+    this(
+        runId,
+        emitter,
+        executor,
+        onClosed,
+        onTerminated,
+        onBackpressure,
+        requestEmitterClose,
+        nanoTime,
+        () -> {});
+  }
+
+  SseEmitterDelivery(
+      String runId,
+      SseEmitter emitter,
+      ExecutorService executor,
+      Runnable onClosed,
+      Runnable onTerminated,
+      Runnable onBackpressure,
+      Runnable requestEmitterClose,
+      LongSupplier nanoTime,
+      Runnable accessCheck) {
+    this.accessCheck = accessCheck;
     this.runId = runId;
     this.emitter = emitter;
     this.executor = executor;
@@ -86,7 +110,12 @@ final class SseEmitterDelivery {
   }
 
   void start() {
-    Future<?> submitted = executor.submit(this::writeLoop);
+    Future<?> submitted =
+        executor.submit(
+            io.micrometer.context.ContextSnapshotFactory.builder()
+                .build()
+                .captureAll()
+                .wrap(this::writeLoop));
     writer = submitted;
     if (!accepting) submitted.cancel(true);
   }
@@ -240,6 +269,8 @@ final class SseEmitterDelivery {
   private void send(Frame frame) throws Exception {
     sendingSinceNanos = nanoTime.getAsLong();
     try {
+      accessCheck.run();
+      if (aborted || Thread.currentThread().isInterrupted()) return;
       SseEmitter.SseEventBuilder event =
           frame.comment()
               ? SseEmitter.event().comment(frame.json())

@@ -46,6 +46,7 @@ describe('boundedInlineDiff', () => {
     expect(
       boundedInlineDiff({path: 'src/a.ts', status: 'ADDED', base: '', head: 'one\ntwo'}),
     ).toEqual({
+      content: 'one\ntwo',
       lines: [
         {sign: '+', text: 'one'},
         {sign: '+', text: 'two'},

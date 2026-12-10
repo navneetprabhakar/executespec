@@ -60,7 +60,9 @@ class AgentSessionReadService {
                     PageRequest.of(0, capped))
                 : sessionRepo.findByUserIdAndStatusOrderByUpdatedAtDesc(
                     user.getUser().getId(), "ACTIVE", PageRequest.of(0, capped)))
-            .stream().filter(session -> belongsToTenant(session, userOrgId)).toList();
+            .stream()
+                .filter(session -> AgentSessionTenantPolicy.belongsToTenant(session, userOrgId))
+                .toList();
     Map<String, PipelineRun> latestRuns = latestLinkedRunsBySessionId(sessions);
     return sessions.stream()
         .map(session -> toResponse(session, latestRuns.get(session.getId())))
@@ -241,23 +243,10 @@ class AgentSessionReadService {
     if (!user.getUser().getId().equals(session.getUserId())) {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "forbidden");
     }
-    if (!belongsToTenant(session, user.getUser().getOrgId())) {
+    if (!AgentSessionTenantPolicy.belongsToTenant(session, user.getUser().getOrgId())) {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "forbidden");
     }
     return session;
-  }
-
-  /**
-   * RR-1025 — one effective-tenant rule shared by list, detail and idempotency replay. A session
-   * with no org is a legacy pre-org row that the owner check already covers. Otherwise the caller's
-   * current org must be present and match; a null caller org (org moved/revoked) no longer skips
-   * the comparison and silently authorizes prior-org access.
-   */
-  private static boolean belongsToTenant(AgentSession session, String userOrgId) {
-    if (session.getOrgId() == null) {
-      return true;
-    }
-    return userOrgId != null && userOrgId.equals(session.getOrgId());
   }
 
   AgentSessionResponse toResponse(AgentSession s) {

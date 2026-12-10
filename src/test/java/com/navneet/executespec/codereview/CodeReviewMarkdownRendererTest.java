@@ -21,7 +21,7 @@ import org.junit.jupiter.api.Test;
  *   <li>show file paths as monospaced fenced section headers
  *   <li>include the suggested fix block when present
  *   <li>render the dropped-findings section when the agent flagged false positives
- *   <li>show a "clean scan" note when there are zero issues
+ *   <li>qualify zero reported issues without claiming a clean repository
  * </ul>
  */
 class CodeReviewMarkdownRendererTest {
@@ -95,7 +95,10 @@ class CodeReviewMarkdownRendererTest {
         new CodeReviewAgent.AgentResult(
             "Pristine.", List.of(), List.of(), 4000L, "openai", "gpt-5.4");
     String md = CodeReviewMarkdownRenderer.render(s, agent, List.of(), 0);
-    assertTrue(md.contains("_No issues found — clean scan._"));
+    assertTrue(
+        md.contains(
+            "_No issues reported in the available evidence; this does not establish a clean"
+                + " repository._"));
     assertFalse(md.contains("## CRITICAL"));
   }
 

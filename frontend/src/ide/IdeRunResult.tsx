@@ -1,3 +1,4 @@
+import {useSessionGeneration} from '@/hooks/useSessionGeneration';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {Link, useNavigate, useParams} from 'react-router-dom';
 import {
@@ -73,6 +74,8 @@ import {
   customerContinuationSummary,
   customerLimitSummary,
   customerStepSummary,
+  currentValidationReport,
+  buildEvidenceSummary,
   customerStepStatusLabel,
   customerStepTitle,
   creditsReservedDisplay,
@@ -289,19 +292,36 @@ function CorrectionEvidenceCard({
 
 export default function IdeRunResult() {
   const params = useParams();
-  const navigate = useNavigate();
+  const generation = useSessionGeneration();
+  const runId = params.runId || params.runShort || '';
+  return <ScopedRunResult key={`${generation}:${runId}`} runId={runId} />;
+}
+
+function ScopedRunResult({runId}: {runId: string}) {
+  const scopeActive = useRef(false);
+  useEffect(() => {
+    scopeActive.current = true;
+    return () => {
+      scopeActive.current = false;
+    };
+  }, []);
+  const routerNavigate = useNavigate();
+  const navigate = (to: string, options?: {replace?: boolean}) => {
+    if (scopeActive.current) routerNavigate(to, options);
+  };
   const isSuperAdmin = useAuthStore(selectIsSuperAdmin);
   const providerReadiness = useProviderReadiness();
-  const runId = params.runId || params.runShort || '';
   const [run, setRun] = useState<api.RunDetail | null>(null);
   const [costEvidence, setCostEvidence] = useState<api.RunCostEvidence | null>(null);
-  const [report, setReport] = useState<api.ValidationReportData | null>(null);
+  const [storedReport, setReport] = useState<api.ValidationReportData | null>(null);
   const [publication, setPublication] = useState<api.PublicationEligibility | null>(null);
+  const report = currentValidationReport(storedReport, publication?.currentWorkspaceGeneration);
   const [publicationFailure, setPublicationFailure] = useState<LoadFailure | null>(null);
   // The validation report is produced after the executor's task-boundary decision and can carry
   // stronger final proof. Prefer it so Steps does not keep saying "Keep working" while Evidence
   // already says the completed run is proven.
-  const effectiveRunGoal = report?.runGoalDecision ?? run?.runGoalDoneness;
+  const effectiveRunGoal =
+    storedReport && !report ? null : (report?.runGoalDecision ?? run?.runGoalDoneness);
   const goalProofReferences = report?.goalProofReferences ?? [];
   // D4 — the run-detail surfaces below all render affirmative absence claims
   // ("No evidence report.", "No files", "No timeline data yet.", and the
@@ -341,13 +361,17 @@ export default function IdeRunResult() {
   // Single confirm-modal slot — multiple destructive actions on this page
   // (delete run / deploy / stop preview / mark-test-invalid) drive it via a
   // discriminated payload that carries the action to run on confirm.
-  const [confirm, setConfirm] = useState<{
+  const [confirm, storeConfirm] = useState<{
+    generation: number;
     title: string;
     body: string;
     confirmLabel: string;
     danger?: boolean;
     onConfirm: () => void | Promise<void>;
   } | null>(null);
+  function setConfirm(value: Omit<NonNullable<typeof confirm>, 'generation'> | null) {
+    storeConfirm(value ? {...value, generation: loadGen.current} : null);
+  }
   // RR-763 — a one-shot pending latch so a confirmation dialog cannot fire its
   // (paid / destructive) callback twice while the first is still in flight. The
   // ref decides synchronously; the state drives the disabled/'…' rendering.
@@ -373,12 +397,15 @@ export default function IdeRunResult() {
   const [preview, setPreview] = useState<api.LocalPreviewStatus | null>(null);
   const [previewLogs, setPreviewLogs] = useState<string[] | null>(null);
   const [previewStarted, setPreviewStarted] = useState(false);
+  const [previewEpoch, setPreviewEpoch] = useState(0);
   // RL-2026-05-046 — Logs tab: the run's live-log events (persisted SSE replay, 24h).
   const [eventLog, setEventLog] = useState<api.RunLogEvent[] | null>(null);
   const [eventReplay, setEventReplay] = useState<api.RunReplayLog | null>(null);
 
   async function loadEventLog() {
+    const gen = loadGen.current;
     const replay = await api.getRunEventLog(runId);
+    if (!scopeActive.current || gen !== loadGen.current) return;
     setEventReplay(replay);
     setEventLog(replay.events);
   }
@@ -388,6 +415,7 @@ export default function IdeRunResult() {
   // completion — an evidence-integrity issue that can also surface stale data across project
   // contexts. `loadGen` is bumped per load; every commit checks it, and openFile() captures it too.
   const loadGen = useRef(0);
+  const [evidenceEpoch, setEvidenceEpoch] = useState(0);
 
   // D4 — extracted so the Overview and Evidence failure states can offer Retry.
   function reloadReport() {
@@ -477,6 +505,7 @@ export default function IdeRunResult() {
       .finally(() => {
         if (gen === loadGen.current) setLoading(false);
       });
+    if (!scopeActive.current || gen !== loadGen.current) return;
     reloadReport();
     reloadPublicationEligibility();
     api
@@ -518,29 +547,43 @@ export default function IdeRunResult() {
 
   useEffect(() => {
     if (!runId) return;
+    let active = true;
+    const gen = loadGen.current;
+    const current = () => active && scopeActive.current && gen === loadGen.current;
     if (tab === 'Tests' && !tests)
       api
         .getTestReport(runId)
         .then((t) => {
+          if (!current()) return;
           setTests(t);
           setTestsFailure(null);
         })
-        .catch((e: unknown) => setTestsFailure(toLoadFailure(e)));
+        .catch((e: unknown) => {
+          if (current()) setTestsFailure(toLoadFailure(e));
+        });
     if (tab === 'Tests' && !testPlan)
       api
         .getTestPlan(runId)
-        .then(setTestPlan)
-        .catch(() => setTestPlan(null));
+        .then((plan) => {
+          if (current()) setTestPlan(plan);
+        })
+        .catch(() => {
+          if (current()) setTestPlan(null);
+        });
     if (tab === 'Timeline' && !timeline)
       api
         .getTimeline(runId)
         .then((t) => {
+          if (!current()) return;
           setTimeline(t);
           setTimelineFailure(null);
         })
-        .catch((e: unknown) => setTimelineFailure(toLoadFailure(e)));
+        .catch((e: unknown) => {
+          if (current()) setTimelineFailure(toLoadFailure(e));
+        });
     if (tab === 'Logs' && !eventLog)
       void loadEventLog().catch(() => {
+        if (!current()) return;
         setEventReplay({
           events: [],
           available: false,
@@ -555,15 +598,21 @@ export default function IdeRunResult() {
       api
         .getLiveCost(runId)
         .then((c) => {
+          if (!current()) return;
           setCostEvidence(c);
           setCostEvidenceFailure(null);
         })
-        .catch((e: unknown) => setCostEvidenceFailure(toLoadFailure(e)));
+        .catch((e: unknown) => {
+          if (current()) setCostEvidenceFailure(toLoadFailure(e));
+        });
     // RR-766 — do not re-fire the load when the last attempt failed (chat stays
     // null on failure); the Retry button owns the re-attempt.
     if (tab === 'Chat' && !chat && !chatFailure) void loadRunChat();
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab]);
+  }, [tab, evidenceEpoch]);
 
   // Manual test execution is accepted asynchronously. Reconcile the report
   // and plan until the backend marks the plan terminal, so the Tests tab does
@@ -635,9 +684,12 @@ export default function IdeRunResult() {
     if (!runId || eventLog) return;
     const s = (run?.status || '').toUpperCase();
     if (!['REVIEWING', 'VALIDATING', 'GENERATING_REPORT', 'REPORTING'].includes(s)) return;
+    const generation = loadGen.current;
+    let active = true;
     void api
       .getRunEventLog(runId)
       .then((replay) => {
+        if (!active || generation !== loadGen.current) return;
         setEventReplay(replay);
         setEventLog(replay.events);
       })
@@ -645,6 +697,7 @@ export default function IdeRunResult() {
       // run." The honest STORE_UNAVAILABLE branch already exists two effects
       // up; route the failure into it instead of inventing a retention claim.
       .catch(() => {
+        if (!active || generation !== loadGen.current) return;
         setEventReplay({
           events: [],
           available: false,
@@ -655,7 +708,10 @@ export default function IdeRunResult() {
         });
         setEventLog([]);
       });
-  }, [eventLog, run?.status, runId]);
+    return () => {
+      active = false;
+    };
+  }, [eventLog, run?.status, runId, evidenceEpoch]);
 
   // Keep the chat thread pinned to the newest message — but only when the user
   // is already near the bottom (RES-8: don't yank the view while they're
@@ -694,12 +750,13 @@ export default function IdeRunResult() {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [runId, previewStarted]);
+  }, [runId, previewStarted, previewEpoch]);
 
-  async function openFile(path: string) {
+  async function openFile(path: string, force = false) {
+    if (!scopeActive.current) return;
     setActiveFile(path);
     setOpenFiles((o) => (o.includes(path) ? o : [...o, path]));
-    if (cache[path]) return;
+    if (!force && cache[path]) return;
     const gen = loadGen.current; // RR-757: discard reads that resolve after a run change.
     try {
       const d = await api.getFileDiff(runId, path);
@@ -714,6 +771,7 @@ export default function IdeRunResult() {
       }
       setCache((c) => ({...c, [path]: {content: d.head ?? '', diff}}));
     } catch {
+      if (!scopeActive.current || gen !== loadGen.current) return;
       try {
         const content = await api.getFile(runId, path);
         if (gen !== loadGen.current) return;
@@ -733,7 +791,7 @@ export default function IdeRunResult() {
       delete next[path];
       return next;
     });
-    void openFile(path);
+    void openFile(path, true);
   }
   function closeFile(path: string, e?: React.MouseEvent) {
     e?.stopPropagation();
@@ -748,26 +806,42 @@ export default function IdeRunResult() {
   // mutation settles, so controls do not stay enabled against stale status and
   // invalidated tests/scores reflect the new state without a full reload.
   async function reloadRun() {
-    if (!runId) return;
-    const gen = loadGen.current;
+    if (!runId || !scopeActive.current) return;
+    const gen = ++loadGen.current;
+    setConfirm(null);
+    setCache({});
+    setFiles([]);
+    setOpenFiles([]);
+    setActiveFile(null);
+    setProducedWorkspaceFileCount(0);
+    setReport(null);
+    setPublication(null);
+    setTests(null);
+    setTestPlan(null);
+    setTestRunPending(false);
+    setCostEvidence(null);
+    setTimeline(null);
+    setEventLog(null);
+    setEvidenceEpoch((epoch) => epoch + 1);
     try {
       const r = await api.getRun(runId);
-      if (gen === loadGen.current) setRun(r);
+      if (scopeActive.current && gen === loadGen.current) setRun(r);
     } catch {
-      // Keep the last-known run; the action already surfaced any failure message.
+      // Preserve the last-known run status; refreshed evidence remains unavailable.
     }
+    if (!scopeActive.current || gen !== loadGen.current) return;
     reloadReport();
     reloadPublicationEligibility();
-    if (tab === 'Tests') {
-      try {
-        const t = await api.getTestReport(runId);
-        if (gen === loadGen.current) {
-          setTests(t);
-          setTestsFailure(null);
-        }
-      } catch (e: unknown) {
-        if (gen === loadGen.current) setTestsFailure(toLoadFailure(e));
-      }
+    try {
+      const entries = await api.getFilesWithStatus(runId);
+      if (!scopeActive.current || gen !== loadGen.current) return;
+      const paths = entries.map((entry) => entry.path);
+      setFiles(paths);
+      setProducedWorkspaceFileCount(countProducedWorkspaceFiles(entries));
+      setFilesFailure(null);
+      if (paths.length) void openFile(paths[0], true);
+    } catch (error) {
+      if (scopeActive.current && gen === loadGen.current) setFilesFailure(toLoadFailure(error));
     }
   }
 
@@ -783,6 +857,7 @@ export default function IdeRunResult() {
     ok: (r: unknown) => string,
     settle?: () => void | Promise<void>,
   ) {
+    if (!scopeActive.current) return;
     const exclusive = isExclusiveAction(name);
     // RR-768 — refuse a second conflicting mutation while one is already running.
     if (exclusive && exclusiveBusyRef.current) return;
@@ -791,6 +866,7 @@ export default function IdeRunResult() {
     setMsg('');
     try {
       const r = await fn();
+      if (!scopeActive.current) return;
       setMsg(ok(r));
       // RR-764 — settle the affected resources on success.
       if (settle) await settle();
@@ -865,18 +941,15 @@ export default function IdeRunResult() {
   }
 
   async function rerunTests() {
-    if (!runId || testRunPending || busy === 'runtests') return;
-    setBusy('runtests');
-    setMsg('');
-    try {
-      await api.runTests(runId);
-      setTestRunPending(true);
-      setMsg('Test run queued — waiting for results…');
-    } catch (e: unknown) {
-      setMsg(e instanceof Error ? e.message : 'Could not queue tests.');
-    } finally {
-      setBusy('');
-    }
+    if (!runId || testRunPending) return;
+    await action(
+      'runtests',
+      () => api.runTests(runId),
+      () => {
+        setTestRunPending(true);
+        return 'Test run queued — waiting for results…';
+      },
+    );
   }
   function tryProvider(p: string) {
     if (!run) return;
@@ -918,24 +991,20 @@ export default function IdeRunResult() {
       title: `Prepare revert for hunk ${hunkIndex + 1}`,
       body: 'This creates a fresh forked run containing only the requested hunk reversal. It does not mutate this run or your repository. You will review the new plan and diff before approval; run credits apply only after approval.',
       confirmLabel: 'Create revert run',
-      onConfirm: async () => {
-        setConfirm(null);
-        setBusy('revert-hunk');
-        setMsg('Creating a reviewable revert run…');
-        try {
-          const overrides = {userRequest: request};
-          const fork = await executeRunMutation(
-            `fork:revert:${runId}`,
-            overrides,
-            (idempotencyKey) => api.forkRun(runId, overrides, idempotencyKey),
-          );
-          navigate(`/plan/${fork.runId}`);
-        } catch (e: unknown) {
-          setMsg(e instanceof Error ? e.message : 'Could not create the revert run.');
-        } finally {
-          setBusy('');
-        }
-      },
+      onConfirm: () =>
+        action(
+          'revert-hunk',
+          () => {
+            const overrides = {userRequest: request};
+            return executeRunMutation(`fork:revert:${runId}`, overrides, (idempotencyKey) =>
+              api.forkRun(runId, overrides, idempotencyKey),
+            );
+          },
+          (result) => {
+            navigate(`/plan/${(result as {runId: string}).runId}`);
+            return 'Revert run created for review.';
+          },
+        ),
     });
   }
 
@@ -943,29 +1012,27 @@ export default function IdeRunResult() {
   // 'delete' is confirmed by the caller via the ConfirmModal before reaching here.
   async function manageRun(act: 'fork' | 'archive' | 'unarchive' | 'delete') {
     if (!runId) return;
-    setBusy(act);
-    setMsg('');
-    try {
-      if (act === 'fork') {
-        const f = await executeRunMutation(`fork:${runId}`, {}, (idempotencyKey) =>
-          api.forkRun(runId, undefined, idempotencyKey),
-        );
-        navigate(`/plan/${f.runId}`);
-        return;
-      }
-      if (act === 'delete') {
-        await api.softDeleteRun(runId);
-        navigate('/runs');
-        return;
-      }
-      await (act === 'archive' ? api.archiveRun(runId) : api.unarchiveRun(runId));
-      setRun(await api.getRun(runId));
-      setMsg(act === 'archive' ? 'Run archived.' : 'Run unarchived.');
-    } catch (e: unknown) {
-      setMsg(e instanceof Error ? e.message : 'Action failed.');
-    } finally {
-      setBusy('');
-    }
+    await action(
+      act,
+      async () => {
+        if (act === 'fork')
+          return executeRunMutation(`fork:${runId}`, {}, (idempotencyKey) =>
+            api.forkRun(runId, undefined, idempotencyKey),
+          );
+        if (act === 'delete') return api.softDeleteRun(runId);
+        return act === 'archive' ? api.archiveRun(runId) : api.unarchiveRun(runId);
+      },
+      (result) => {
+        if (act === 'fork') navigate(`/plan/${(result as {runId: string}).runId}`);
+        if (act === 'delete') navigate('/runs');
+        return act === 'archive'
+          ? 'Run archived.'
+          : act === 'unarchive'
+            ? 'Run unarchived.'
+            : 'Action completed.';
+      },
+      act === 'archive' || act === 'unarchive' ? reloadRun : undefined,
+    );
   }
 
   // RR-766 — durable turns are paginated (limit + `before` cursor). Replay the
@@ -1587,16 +1654,7 @@ export default function IdeRunResult() {
                   <div className='ide-h2' style={{marginTop: 0}}>
                     Signals
                   </div>
-                  <Kv
-                    k='Build'
-                    v={
-                      report
-                        ? report.buildBreakers > 0
-                          ? `${report.buildBreakers} breaker(s)`
-                          : 'green'
-                        : '—'
-                    }
-                  />
+                  <Kv k='Build' v={buildEvidenceSummary(report)} />
                   <Kv k='Tests' v={testsSignal} />
                   <Kv k='Reviewer' v={reviewerSignal(report)} />
                   <Kv k='Issues' v={issues.length} />
@@ -1836,6 +1894,7 @@ export default function IdeRunResult() {
                       const s = await api.startPreview(runId);
                       setPreview(s);
                       setPreviewStarted(true);
+                      setPreviewEpoch((epoch) => epoch + 1);
                       return s;
                     },
                     (r) => `Preview: ${(r as {url?: string})?.url || 'starting'}`,
@@ -2152,6 +2211,7 @@ export default function IdeRunResult() {
                               const s = await api.rebuildPreview(runId);
                               setPreview(s);
                               setPreviewStarted(true);
+                              setPreviewEpoch((epoch) => epoch + 1);
                               return s;
                             },
                             () => 'Rebuilding preview…',
@@ -3228,6 +3288,11 @@ export default function IdeRunResult() {
             )}
             {reportFailure ? (
               <LoadError failure={reportFailure} what='evidence report' onRetry={reloadReport} />
+            ) : storedReport && !report ? (
+              <div className='ide-note warn'>
+                {reportPipelineLabel(storedReport)}. This report does not provide current workspace
+                evidence.
+              </div>
             ) : !report ? (
               durableFailureEvidence ? (
                 <div className='ide-card' role='alert'>
@@ -3705,6 +3770,8 @@ export default function IdeRunResult() {
                           }; the totals above include them.`
                         : ' The totals above still reflect the full run.'}
                     </div>
+                  ) : stepCalls.kind === 'unavailable' ? (
+                    <div className='ide-empty'>Per-call attribution has not been loaded.</div>
                   ) : stepCalls.kind !== 'rows' ? (
                     <div className='ide-empty'>
                       No per-call attribution is available for this run.
@@ -4412,7 +4479,7 @@ export default function IdeRunResult() {
       <ConfirmModal
         open={!!confirm}
         title={confirm?.title ?? ''}
-        body={confirm?.body ?? ''}
+        body={confirm ? `${confirm.body} Target run: ${runId}.` : ''}
         confirmLabel={confirm?.confirmLabel ?? 'Confirm'}
         danger={confirm?.danger}
         busy={confirmBusy}
@@ -4421,9 +4488,9 @@ export default function IdeRunResult() {
         // or repeated keyboard activation, and the dialog stays disabled until it
         // settles.
         onConfirm={async () => {
-          if (confirmBusyRef.current) return;
+          if (!scopeActive.current || confirmBusyRef.current) return;
           const c = confirm;
-          if (!c) return;
+          if (!c || c.generation !== loadGen.current || exclusiveBusyRef.current) return;
           confirmBusyRef.current = true;
           setConfirmBusy(true);
           try {

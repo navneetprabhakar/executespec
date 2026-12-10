@@ -229,4 +229,60 @@ class AgentSessionCreationServiceTest {
     user.setEmail("u1@example.com");
     return new AppUserDetails(user, null);
   }
+
+  @Test
+  void replayRejectsSameOwnerFromAnotherTenant() {
+    AgentSession existing = session("requested-session", "u1");
+    existing.setOrgId("previous-org");
+    when(sessionRepo.findById("requested-session")).thenReturn(Optional.of(existing));
+    assertThatThrownBy(
+            () ->
+                service.create(
+                    new CreateSessionRequest(
+                        "requested-session",
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null),
+                    user(),
+                    "org-1"))
+        .isInstanceOf(ResponseStatusException.class)
+        .satisfies(
+            error ->
+                assertThat(((ResponseStatusException) error).getStatusCode().value())
+                    .isEqualTo(403));
+    verify(sessionRepo, never()).save(any(AgentSession.class));
+  }
+
+  @Test
+  void replayPreservesLegacyOwnerSession() {
+    AgentSession existing = session("requested-session", "u1");
+    existing.setOrgId(null);
+    when(sessionRepo.findById("requested-session")).thenReturn(Optional.of(existing));
+    assertThat(
+            service.create(
+                new CreateSessionRequest(
+                    "requested-session",
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null),
+                user(),
+                "org-1"))
+        .isSameAs(existing);
+  }
 }

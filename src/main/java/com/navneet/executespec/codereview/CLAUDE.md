@@ -57,10 +57,10 @@ and the already-consumed grant remains burned.
 
 ## Files
 
-- `CodeReviewAgent.java` — single-call PLANNING-tier agent. Emits `submitCodeReview` tool call. Parser drops malformed issues + normalizes unknown source/severity values.
-- `CodeReviewService.java` — orchestrator. Tier gate → idempotency → CLONING → STATIC_RUNNING (semgrep) → LLM_RUNNING (`CodeReviewAgent`) → COMPLETE / FAILED. SSE on `code-review-{scanId}`. Persists issues + markdown report atomically. Cost attribution via `RunCostTracker.snapshot("code-review-{id}")`.
+- `CodeReviewAgent.java` — single-call PLANNING-tier agent. Emits `submitCodeReview` tool call. Parser validates required tool fields and enum values before staging; malformed issues fail the review.
+- `CodeReviewService.java` — orchestrator. Tier gate → idempotency → CLONING → STATIC_RUNNING (semgrep) → LLM_RUNNING (`CodeReviewAgent`) → COMPLETE / FAILED. SSE on `code-review-{scanId}`. Persists issues + markdown report atomically. Cost attribution comes from `cost/ReviewUsageProjection` using the durable job identity.
 - `CodeReviewController.java` — REST surface. `POST /api/code-reviews` requires a linked `repoId`, write-guards the project, and replaces the caller's `repoFullName` with the canonical durable identity before tier/quota checks. Direct detail/report reads are project-read-guarded. List, latest-for-repo, and markdown download endpoints remain available to authorised project readers.
-- `SemgrepRunner.java` — wraps the `semgrep` subprocess. Configurable via `codereview.semgrep.{ruleset,timeout-seconds,binary}` properties; default `p/ci`. Streams stdout/stderr concurrently to avoid pipe-buffer deadlock; tolerates exit codes 0 (no findings) and 1 (findings present), warns + returns empty on 2+.
+- `SemgrepRunner.java` — wraps the `semgrep` subprocess. Configurable via `codereview.semgrep.{ruleset,timeout-seconds,binary}` properties; default `p/ci`. Streams stdout/stderr concurrently to avoid pipe-buffer deadlock; tolerates exit codes 0 (no findings) and 1 (findings present), marks static evidence failed on 2+; malformed output cannot establish a successful empty scan.
 - `CodeReviewAgent.java` — single-call PLANNING-tier agent. Emits `submitCodeReview` tool call.
 - `CodeReviewMarkdownRenderer.java` — pure formatter. No LLM calls, no DB queries. Severity-grouped (CRITICAL → MAJOR → MINOR → INFO), file-anchored, with suggested-fix code blocks.
 - `entity/CodeReviewScan.java`, `entity/CodeReviewIssue.java` — JPA entities for `code_review_scan` + `code_review_issue` (V172).
@@ -173,7 +173,7 @@ code_review_scan
   ├── trigger_source ∈ {MANUAL, SCHEDULED, POST_MERGE}
   ├── total_files_scanned + total_loc + static_findings_count + llm_findings_count + llm_filtered_out_count
   ├── cost_usd + total_input_tokens + total_output_tokens
-  └── report_markdown TEXT          -- chat surface + download endpoint use this verbatim
+  └── report_markdown TEXT          -- viewer-scoped billing footer at publication
 
 code_review_issue
   ├── fingerprint VARCHAR(64)        -- sha256(rule || file || line || msg-prefix || severity)
@@ -206,3 +206,40 @@ constructor already exists. The benchmark-profile boot gate caught this contract
   is forward-compatible).
 - Per-issue resolve / dismiss / mark-as-false-positive flow on the dashboard
   (today: status defaults to OPEN; the column is in place).
+
+## Durable publication usage (2026-12-10, B29)
+
+Staged-result publication derives token/cost totals from canonical attempts bound to the job's
+execution context, organization, project and typed synthetic review ID. It never reads an empty
+worker-local accumulator as measured zero. Missing terminal facts or incomplete usage remain null
+in the existing fields; explicit measured zero remains zero. No provider call is made during
+publication replay. The existing transaction and live lease fence still govern publication.
+Historical completed review rows are not backfilled by this change.
+
+## Review report cost visibility (2026-12-10, B27)
+
+`CodeReviewReportVisibility` masks the generated billing footer for non-billing readers in
+detail/latest JSON, Markdown downloads, Project Chat and public shares. The existing owning-org
+`CostVisibilityPolicy` governs authenticated output; public share links grant no billing role.
+Authorized billing output, unrelated report content and API field shapes are preserved. Stored
+legacy reports receive the same footer transformation at read time. Existing access and credential
+publication checks remain in place.
+
+## Static evidence and terminal response shape (2026-12-10, B28/B30)
+
+`ScanResult.evidenceStatus()` derives COMPLETE/PARTIAL/FAILED/UNAVAILABLE from the existing
+staged fields; serialization does not require a new migration or payload field. Parse failures,
+missing result shape, analyzer-reported errors and malformed findings retain a failure reason.
+The agent request, progress message and Markdown report carry the static-stage qualification.
+An empty issue list does not establish a clean repository, even when static execution completed.
+Historical staged results that lost their failure reason cannot be retroactively reclassified.
+
+`reviewjob/ReviewSubmissionValidator` checks the advertised terminal-tool shape before parsing.
+Required fields, enum values and positive integral line ranges cannot be silently defaulted or
+dropped; optional arrays remain optional. `CodeReviewEvidenceFactory` then validates LLM issues
+against typed, complete line ranges carried by the source sampler. Static/hybrid issues must match
+an exact finding included in the prompt. Dropped findings must identify one unique disclosed
+finding; optional coordinates are normalized only when unambiguous. Repository text cannot invent
+sample ranges. Truncated lines and undisclosed findings grant no anchor authority.
+Existing worker failure handling requires explicit retry; no repair call is added. Historical
+staged results are not retroactively validated against source scopes that were not retained.

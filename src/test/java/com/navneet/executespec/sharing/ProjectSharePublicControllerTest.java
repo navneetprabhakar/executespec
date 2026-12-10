@@ -49,6 +49,7 @@ class ProjectSharePublicControllerTest {
   private PipelineRunRepository runRepo;
   private ProjectSharePublicController controller;
   private HttpServletRequest request;
+  private CodeReviewScanRepository scanRepo;
 
   @BeforeEach
   void setUp() {
@@ -57,6 +58,7 @@ class ProjectSharePublicControllerTest {
     reportRepo = mock(ValidationReportRepository.class);
     runRepo = mock(PipelineRunRepository.class);
     request = mock(HttpServletRequest.class);
+    scanRepo = mock(CodeReviewScanRepository.class);
     ValidationReportService reportService =
         new ValidationReportService(
             reportRepo,
@@ -74,7 +76,7 @@ class ProjectSharePublicControllerTest {
             runRepo,
             reportRepo,
             reportService,
-            mock(CodeReviewScanRepository.class),
+            scanRepo,
             mock(CodeReviewIssueRepository.class),
             mock(PrReviewRepository.class),
             mock(PrReviewCommentRepository.class),
@@ -82,6 +84,33 @@ class ProjectSharePublicControllerTest {
             projectRepo,
             new GeneratedSecretScanner(),
             new ObjectMapper().findAndRegisterModules());
+  }
+
+  @Test
+  void publicReviewShareCannotGrantBillingVisibility() {
+    UUID id = UUID.randomUUID();
+    var link =
+        ProjectShareLink.builder()
+            .id(UUID.randomUUID())
+            .projectId("p-1")
+            .surface(ProjectShareLink.Surface.CODE_REVIEW)
+            .scopeId(id.toString())
+            .build();
+    when(linkService.resolveActive(eq("synthetic-token"), any())).thenReturn(link);
+    when(scanRepo.findById(id))
+        .thenReturn(
+            Optional.of(
+                com.navneet.executespec.codereview.entity.CodeReviewScan.builder()
+                    .id(id)
+                    .projectId("p-1")
+                    .reportMarkdown("# Review\n_Cost: $12.34 · 100 input · 20 output tokens_\n")
+                    .build()));
+    var body = controller.sharedCodeReview("synthetic-token", request).getBody();
+    assertNotNull(body);
+    org.assertj.core.api.Assertions.assertThat(body.reportMarkdown())
+        .contains("Cost withheld", "100 input")
+        .doesNotContain("12.34");
+    verify(linkService).recordView(eq(link), any());
   }
 
   @Test

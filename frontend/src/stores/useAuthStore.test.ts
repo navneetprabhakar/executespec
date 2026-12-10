@@ -245,3 +245,73 @@ describe('useAuthStore — RR-198 permissions status', () => {
     expect((state.permissions as any).canDeploy).toBe(false);
   });
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return {promise, resolve, reject};
+}
+
+describe('session ownership across asynchronous responses', () => {
+  it('does not restore a cleared session from a late refresh', async () => {
+    const response = deferred<api.LoginResponse>();
+    vi.mocked(api.authRefresh).mockReturnValueOnce(response.promise);
+    const pending = useAuthStore.getState().refreshAccessToken();
+    useAuthStore.getState().clearAuth();
+    response.resolve({accessToken: 'old-token', user: {id: 'old-user'}} as api.LoginResponse);
+    expect(await pending).toBe(false);
+    expect(localStorage.getItem('access_token')).toBeNull();
+    expect(useAuthStore.getState().user).toBeNull();
+  });
+
+  it('does not clear a newer session after an old refresh fails', async () => {
+    const response = deferred<api.LoginResponse>();
+    vi.mocked(api.authRefresh).mockReturnValueOnce(response.promise);
+    const pending = useAuthStore.getState().refreshAccessToken();
+    useAuthStore.getState().adoptSession('new-token', {id: 'new-user'} as api.AuthUser);
+    response.reject(new api.ApiError(401, 'expired'));
+    await pending;
+    expect(localStorage.getItem('access_token')).toBe('new-token');
+    expect(useAuthStore.getState().user?.id).toBe('new-user');
+  });
+
+  it('discards permissions completed after logout', async () => {
+    const response = deferred<object>();
+    getMyPermissionsMock.mockReturnValueOnce(response.promise);
+    const pending = useAuthStore.getState().loadPermissions();
+    useAuthStore.getState().clearAuth();
+    response.resolve({canDeploy: true});
+    await pending;
+    expect(useAuthStore.getState().permissions).toBeNull();
+    expect(useAuthStore.getState().permissionsStatus).toBe('idle');
+  });
+
+  it('discards a login completion after another session was adopted', async () => {
+    const response = deferred<api.LoginResponse>();
+    vi.mocked(api.authLogin).mockReturnValueOnce(response.promise);
+    const pending = useAuthStore.getState().login('synthetic@example.test', 'synthetic');
+    useAuthStore.getState().adoptSession('new-token', {id: 'new-user'} as api.AuthUser);
+    response.resolve({accessToken: 'old-token', user: {id: 'old-user'}} as api.LoginResponse);
+    await pending;
+    expect(localStorage.getItem('access_token')).toBe('new-token');
+  });
+
+  it('clears locally before logout settles and preserves a newer adopted session', async () => {
+    useAuthStore.getState().adoptSession('old-token', {id: 'old-user'} as api.AuthUser);
+    const response = deferred<void>();
+    vi.mocked(api.authLogout).mockReturnValueOnce(response.promise);
+    const pending = useAuthStore.getState().logout();
+    expect(localStorage.getItem('access_token')).toBeNull();
+    expect(localStorage.getItem('es:logout_unconfirmed')).toBe('1');
+    useAuthStore.getState().adoptSession('new-token', {id: 'new-user'} as api.AuthUser);
+    response.reject(new Error('offline'));
+    await pending;
+    expect(localStorage.getItem('access_token')).toBe('new-token');
+    expect(localStorage.getItem('es:logout_unconfirmed')).toBeNull();
+    expect(api.authLogout).toHaveBeenCalledTimes(1);
+  });
+});

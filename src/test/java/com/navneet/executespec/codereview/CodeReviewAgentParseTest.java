@@ -3,6 +3,7 @@ package com.navneet.executespec.codereview;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -20,8 +21,8 @@ import org.junit.jupiter.api.Test;
  *
  * <ul>
  *   <li>handle missing optional fields (suggestedFix, droppedStaticFindings)
- *   <li>drop malformed issues (missing filePath / blank message) instead of throwing
- *   <li>normalize unknown source/severity values to safe defaults
+ *   <li>reject malformed issues (missing filePath / blank message)
+ *   <li>reject values outside the advertised source/severity enums
  *   <li>preserve every well-formed dropped finding for audit
  * </ul>
  */
@@ -84,7 +85,7 @@ class CodeReviewAgentParseTest {
   }
 
   @Test
-  void drops_malformed_issue_without_filepath_keeps_well_formed_one() throws Exception {
+  void rejects_malformed_issue_instead_of_silently_dropping_it() throws Exception {
     String json =
         "{\n"
             + "  \"summary\": \"\",\n"
@@ -101,15 +102,11 @@ class CodeReviewAgentParseTest {
             + "  ]\n"
             + "}";
 
-    CodeReviewAgent.AgentResult result = agent.parseSubmission(json);
-
-    assertEquals(1, result.issues().size(), "expected only the well-formed issue to survive");
-    assertEquals("c", result.issues().get(0).ruleId());
-    assertEquals("good one", result.issues().get(0).message());
+    assertThrows(IllegalArgumentException.class, () -> agent.parseSubmission(json));
   }
 
   @Test
-  void normalizes_unknown_source_and_severity_to_safe_defaults() throws Exception {
+  void rejects_unknown_source_and_severity() throws Exception {
     String json =
         "{\n"
             + "  \"summary\": \"\",\n"
@@ -120,16 +117,11 @@ class CodeReviewAgentParseTest {
             + "  ]\n"
             + "}";
 
-    CodeReviewAgent.AgentResult result = agent.parseSubmission(json);
-
-    assertEquals(1, result.issues().size());
-    // Unknown source falls back to LLM; unknown severity falls back to INFO.
-    assertEquals("LLM", result.issues().get(0).source());
-    assertEquals("INFO", result.issues().get(0).severity());
+    assertThrows(IllegalArgumentException.class, () -> agent.parseSubmission(json));
   }
 
   @Test
-  void missing_source_defaults_static_for_static_rule_ids() throws Exception {
+  void missing_required_source_is_rejected() throws Exception {
     String json =
         "{\n"
             + "  \"summary\": \"\",\n"
@@ -143,10 +135,12 @@ class CodeReviewAgentParseTest {
             + "  ]\n"
             + "}";
 
-    CodeReviewAgent.AgentResult result = agent.parseSubmission(json);
+    assertThrows(IllegalArgumentException.class, () -> agent.parseSubmission(json));
+  }
 
-    assertEquals("STATIC", result.issues().get(0).source());
-    assertEquals("LLM", result.issues().get(1).source());
+  @Test
+  void emptyObjectCannotBecomeAnEmptySuccessfulReview() {
+    assertThrows(IllegalArgumentException.class, () -> agent.parseSubmission("{}"));
   }
 
   @Test

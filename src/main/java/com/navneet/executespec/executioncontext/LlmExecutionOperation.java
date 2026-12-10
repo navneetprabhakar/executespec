@@ -165,7 +165,10 @@ public class LlmExecutionOperation {
       return false;
     }
     heartbeatAt = now;
-    leaseExpiresAt = now.plus(leaseDuration);
+    // Admission may already protect a longer transport deadline. Heartbeats can extend ownership,
+    // never shorten it or disagree with V351's monotonic same-attempt lease constraint.
+    Instant renewedUntil = now.plus(leaseDuration);
+    if (renewedUntil.isAfter(leaseExpiresAt)) leaseExpiresAt = renewedUntil;
     updatedAt = now;
     return true;
   }

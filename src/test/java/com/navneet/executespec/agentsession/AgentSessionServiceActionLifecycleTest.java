@@ -509,7 +509,7 @@ class AgentSessionServiceActionLifecycleTest {
   void disconnectStreamTurnCancelsOnlyStreamingTurn() {
     AgentTurn turn = turn("t1", 1, "hello");
     turn.setStatus("STREAMING");
-    when(turnRepo.findById("t1")).thenReturn(Optional.of(turn));
+    when(turnRepo.findByIdForUpdate("t1")).thenReturn(Optional.of(turn));
 
     service.disconnectStreamTurn(
         new AgentSessionService.StreamTurnContext(
@@ -538,7 +538,7 @@ class AgentSessionServiceActionLifecycleTest {
     AgentTurn turn = turn("t1", 1, "hello");
     turn.setStatus("OK");
     turn.setAssistantSummary("final answer");
-    when(turnRepo.findById("t1")).thenReturn(Optional.of(turn));
+    when(turnRepo.findByIdForUpdate("t1")).thenReturn(Optional.of(turn));
 
     service.disconnectStreamTurn(
         new AgentSessionService.StreamTurnContext(

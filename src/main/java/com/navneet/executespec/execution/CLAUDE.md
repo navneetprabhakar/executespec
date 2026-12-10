@@ -49,3 +49,11 @@ the irreversible SCM call, and closes all leases on success or failure. A missin
 identity/row or one failed admission returns a structured `FinalPrResult` and performs no Git
 operation. The orchestrator
 persists that diagnostic as a terminal launch failure and emits no `EXEC_FINAL_PR_CREATED` event.
+
+## Live execution stream access (2026-12-10)
+
+Execution SSE subscriptions use `SseSubscriptionAccess` with the exact `exec:` namespace. Both
+scoped and bearer subscriptions reload identity and enforce current feature/tier, undeleted
+execution and project-read authority at admission and before each delivery/heartbeat. Cursor
+headers, token format and feature defaults are unchanged. Expired/revoked streams close and
+require a valid reconnect; no disabled execution capability is enabled by this repair.

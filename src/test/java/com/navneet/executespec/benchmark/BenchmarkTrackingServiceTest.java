@@ -2,6 +2,7 @@ package com.navneet.executespec.benchmark;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -354,10 +355,10 @@ class BenchmarkTrackingServiceTest {
   @Test
   void reconnectForwardsTheLastEventIdToTheReplayCapableBroadcaster() {
     SseEmitter emitter = mock(SseEmitter.class);
-    when(sse.subscribe("benchmark-1", "17")).thenReturn(emitter);
+    when(sse.subscribe(eq("benchmark-1"), eq("17"), any(Runnable.class))).thenReturn(emitter);
 
     assertThat(service.subscribe("benchmark-1", "17")).isSameAs(emitter);
-    verify(sse).subscribe("benchmark-1", "17");
+    verify(sse).subscribe(eq("benchmark-1"), eq("17"), any(Runnable.class));
   }
 
   @Test

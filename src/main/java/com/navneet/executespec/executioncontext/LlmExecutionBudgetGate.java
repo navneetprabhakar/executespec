@@ -110,6 +110,15 @@ class LlmExecutionBudgetGate {
       throw budget();
     }
 
+    if ((context.getMaxInputTokens() != null
+            || context.getMaxOutputTokens() != null
+            || context.getMaxTotalTokens() != null)
+        && value(usageRepository.countUnknownSuccessfulUsageAttemptsByContextId(id)) > 0) {
+      // A completed response with no usage no longer counts as an in-flight reservation, but its
+      // zero placeholders cannot prove remaining token budget either.
+      throw budget();
+    }
+
     long input = value(usageRepository.sumSuccessfulInputTokensByContextId(id));
     long output = value(usageRepository.sumSuccessfulOutputTokensByContextId(id));
 

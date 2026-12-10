@@ -38,3 +38,10 @@ Approval and resume share `PlanGateDecisionEvidence.decimal` for PostgreSQL floa
 rounding parity. A valid immutable approval must remain resumable at six-decimal boundaries.
 Executor unwind preserves deterministic workspace diagnostic codes instead of replacing them
 with INTERNAL_ERROR; unqualified runtime plans have a safe BUILD_PLAN_RUNTIME_UNSUPPORTED code.
+
+## Terminal evidence precedence (2026-12-10)
+
+`TerminalStatusResolver` checks all-task failure before advisory reviewer/build outcomes,
+retaining `FAILED / ALL_TASKS_FAILED` even with a clean review and passing build. Explicit
+execution abort still takes precedence; final-task warning remains PARTIAL. Successful work
+with clean review remains COMPLETE. Publication gates and durable finalization are unchanged.

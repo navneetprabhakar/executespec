@@ -1,6 +1,6 @@
 import {act} from 'react';
 import {createRoot, Root} from 'react-dom/client';
-import {MemoryRouter, Route, Routes} from 'react-router-dom';
+import {MemoryRouter, Route, Routes, useNavigate} from 'react-router-dom';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {IdeProjectSettings} from './IdeProjectSettings';
@@ -36,6 +36,12 @@ vi.mock('@/stores/useAuthStore', () => ({
   useAuthStore: (selector: (state: {user: {globalRole: string; orgRole: string}}) => unknown) =>
     selector({user: {globalRole: 'USER', orgRole: 'ORG_ADMIN'}}),
 }));
+
+let navigateTo: (to: string) => void;
+function Navigation() {
+  navigateTo = useNavigate();
+  return null;
+}
 
 let host: HTMLDivElement;
 let root: Root;
@@ -94,6 +100,7 @@ async function renderSettings() {
   await act(async () => {
     root.render(
       <MemoryRouter initialEntries={['/projects/p1/settings']}>
+        <Navigation />
         <Routes>
           <Route path='/projects/:projectId/settings' element={<IdeProjectSettings />} />
         </Routes>
@@ -154,4 +161,18 @@ describe('IdeProjectSettings', () => {
     expect(api.createProjectExport).toHaveBeenCalledWith('p1', expect.any(String));
     expect(host.textContent).toContain('Export queued');
   });
+});
+
+it('invalidates delete consent on project navigation', async () => {
+  await renderSettings();
+  const button = Array.from(host.querySelectorAll('button')).find(
+    (b) => b.textContent === 'Delete',
+  );
+  if (!button) throw new Error('Missing Delete button');
+  await act(async () => button.click());
+  expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+  api.getProject.mockResolvedValue({id: 'p2', name: 'Other project', aiProvider: 'deepseek'});
+  await act(async () => navigateTo('/projects/p2/settings'));
+  expect(host.querySelector('[role="dialog"]')).toBeNull();
+  expect(api.deleteProject).not.toHaveBeenCalled();
 });

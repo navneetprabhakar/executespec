@@ -31,6 +31,36 @@ final class LlmUsageReconciliation {
       String matchedExplanation,
       String incompleteExplanation,
       String emptyExplanation) {
+    return calculate(
+        emptyStatus,
+        incompleteStatus,
+        canonical,
+        comparison,
+        comparableRecords,
+        missingComparisonRecords,
+        comparisonOnlyRecords,
+        unknownCostAttempts,
+        compareTokens,
+        matchedExplanation,
+        incompleteExplanation,
+        emptyExplanation,
+        0);
+  }
+
+  static ReconciliationResult calculate(
+      String emptyStatus,
+      String incompleteStatus,
+      UsageSide canonical,
+      UsageSide comparison,
+      long comparableRecords,
+      long missingComparisonRecords,
+      long comparisonOnlyRecords,
+      long unknownCostAttempts,
+      boolean compareTokens,
+      String matchedExplanation,
+      String incompleteExplanation,
+      String emptyExplanation,
+      long identityMismatches) {
     BigDecimal expected = canonical.cost();
     BigDecimal actual = comparison.cost();
     BigDecimal difference = expected.subtract(actual).setScale(9, RoundingMode.HALF_UP);
@@ -46,7 +76,9 @@ final class LlmUsageReconciliation {
         || unknownCostAttempts > 0) {
       status = incompleteStatus;
       explanation = incompleteExplanation;
-    } else if (difference.abs().compareTo(tolerance) <= 0 && tokensMatch) {
+    } else if (difference.abs().compareTo(tolerance) <= 0
+        && tokensMatch
+        && identityMismatches == 0) {
       status = "MATCH";
       explanation = matchedExplanation;
     } else {
@@ -75,6 +107,20 @@ final class LlmUsageReconciliation {
         comparisonOnlyRecords,
         unknownCostAttempts,
         explanation);
+  }
+
+  static String costMismatchSql(String expected, String actual) {
+    return "ABS("
+        + expected
+        + " - "
+        + actual
+        + ") > GREATEST("
+        + ABSOLUTE_USD_TOLERANCE.toPlainString()
+        + ", ABS("
+        + expected
+        + ") * "
+        + RELATIVE_TOLERANCE.toPlainString()
+        + ")";
   }
 
   record UsageSide(

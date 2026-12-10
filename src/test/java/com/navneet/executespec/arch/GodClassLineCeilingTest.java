@@ -60,7 +60,7 @@ class GodClassLineCeilingTest {
     // the approval cards out of this file. An earlier revision of this branch
     // set 1547, which the file never actually reached — the ratchet must be the
     // measured size, not an aspiration, or it fails closed for everyone else.
-    ceilings.put("frontend/src/ide/agentPanels.tsx", 1617);
+    ceilings.put("frontend/src/ide/agentPanels.tsx", 1421);
     return Map.copyOf(ceilings);
   }
 

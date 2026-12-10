@@ -27,6 +27,15 @@ final class CodeReviewMarkdownRenderer {
       CodeReviewAgent.AgentResult agentResult,
       List<CodeReviewIssue> persisted,
       int droppedCount) {
+    return render(scan, agentResult, persisted, droppedCount, SemgrepRunner.EvidenceStatus.UNKNOWN);
+  }
+
+  static String render(
+      CodeReviewScan scan,
+      CodeReviewAgent.AgentResult agentResult,
+      List<CodeReviewIssue> persisted,
+      int droppedCount,
+      SemgrepRunner.EvidenceStatus staticEvidence) {
     StringBuilder md = new StringBuilder();
     md.append("# Code review — ")
         .append(scan.getRepoFullName())
@@ -44,6 +53,9 @@ final class CodeReviewMarkdownRenderer {
         .append(safe(agentResult.model()))
         .append("_\n\n");
 
+    md.append("**Static analysis evidence:** ")
+        .append(staticEvidence == null ? SemgrepRunner.EvidenceStatus.UNKNOWN : staticEvidence)
+        .append("\n\n");
     md.append("## Summary\n\n");
     md.append(safe(agentResult.summary())).append("\n\n");
 
@@ -100,7 +112,9 @@ final class CodeReviewMarkdownRenderer {
     }
 
     if (persisted.isEmpty()) {
-      md.append("_No issues found — clean scan._\n\n");
+      md.append(
+          "_No issues reported in the available evidence; this does not establish a clean"
+              + " repository._\n\n");
     }
 
     if (!agentResult.droppedStaticFindings().isEmpty()) {
@@ -120,12 +134,14 @@ final class CodeReviewMarkdownRenderer {
     }
 
     md.append("---\n\n");
-    md.append("_Cost: $")
-        .append(format2(scan.getCostUsd()))
+    md.append(
+            scan.getCostUsd() == null
+                ? "_Cost unavailable"
+                : "_Cost: $" + format2(scan.getCostUsd()))
         .append(" · ")
-        .append(scan.getTotalInputTokens())
+        .append(scan.getTotalInputTokens() == null ? "unknown" : scan.getTotalInputTokens())
         .append(" input · ")
-        .append(scan.getTotalOutputTokens())
+        .append(scan.getTotalOutputTokens() == null ? "unknown" : scan.getTotalOutputTokens())
         .append(" output tokens_\n");
     return md.toString();
   }

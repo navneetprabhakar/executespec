@@ -1,3 +1,4 @@
+import {useSessionGeneration} from '@/hooks/useSessionGeneration';
 import {useEffect, useRef, useState, type ChangeEvent} from 'react';
 import {useNavigate, useParams} from 'react-router-dom';
 
@@ -31,6 +32,20 @@ type SettingsSub = 'settings' | 'documents' | 'memory' | 'exports';
 
 export function IdeProjectSettings() {
   const {projectId = ''} = useParams();
+  const generation = useSessionGeneration();
+  // This boundary owns form state, evidence, polling and consent for exactly one actor/project.
+  return <ScopedProjectSettings key={`${generation}:${projectId}`} projectId={projectId} />;
+}
+
+function ScopedProjectSettings({projectId}: {projectId: string}) {
+  const active = useRef(false);
+  const projectActionPending = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
   const navigate = useNavigate();
   const user = useAuthStore((s) => s.user);
   const canEdit = canEditProjectSettings(user);
@@ -148,6 +163,27 @@ export function IdeProjectSettings() {
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exportRunning, projectId]);
+
+  async function confirmProjectAction(action: 'archive' | 'unarchive' | 'delete') {
+    if (!active.current || !canEdit || projectActionPending.current || projectAction !== action)
+      return;
+    projectActionPending.current = true;
+    setProjectAction(null);
+    try {
+      if (action === 'unarchive') {
+        const restored = await api.unarchiveProject(projectId);
+        if (active.current) setProject(restored);
+      } else {
+        if (action === 'archive') await api.archiveProject(projectId);
+        else await api.deleteProject(projectId);
+        if (active.current) navigate('/projects');
+      }
+    } catch (error) {
+      if (active.current) setErr(error instanceof Error ? error.message : 'Project action failed.');
+    } finally {
+      projectActionPending.current = false;
+    }
+  }
 
   async function saveSettings() {
     setBusy('save');
@@ -730,46 +766,27 @@ export function IdeProjectSettings() {
       <ConfirmModal
         open={projectAction === 'archive'}
         title='Archive project'
-        body='Archive this project?'
+        body={`Archive project "${project?.name ?? projectId}" (${projectId})?`}
         confirmLabel='Archive'
-        onConfirm={() => {
-          setProjectAction(null);
-          api
-            .archiveProject(projectId)
-            .then(() => navigate('/projects'))
-            .catch((e) => setErr(e instanceof Error ? e.message : 'Archive failed.'));
-        }}
+        onConfirm={() => confirmProjectAction('archive')}
         onClose={() => setProjectAction(null)}
       />
       <ConfirmModal
         open={projectAction === 'unarchive'}
         title='Unarchive project'
-        body='Unarchive this project and return it to your active listings?'
+        body={`Unarchive project "${project?.name ?? projectId}" (${projectId}) and return it to your active listings?`}
         confirmLabel='Unarchive'
-        onConfirm={() => {
-          setProjectAction(null);
-          // RR-1312 — restoration is an implemented, reachable action, not a dead end.
-          api
-            .unarchiveProject(projectId)
-            .then((p) => setProject(p))
-            .catch((e) => setErr(e instanceof Error ? e.message : 'Unarchive failed.'));
-        }}
+        onConfirm={() => confirmProjectAction('unarchive')}
         onClose={() => setProjectAction(null)}
       />
       <ConfirmModal
         open={projectAction === 'delete'}
         title='Delete project'
         // RR-1312 — deletion is a soft-delete with a 30-day undo window, not permanent.
-        body='Delete this project? It is soft-deleted and can be restored within a 30-day undo window; after that it is permanently removed.'
+        body={`Delete project "${project?.name ?? projectId}" (${projectId})? It is soft-deleted and can be restored within a 30-day undo window; after that it is permanently removed.`}
         confirmLabel='Delete'
         danger
-        onConfirm={() => {
-          setProjectAction(null);
-          api
-            .deleteProject(projectId)
-            .then(() => navigate('/projects'))
-            .catch((e) => setErr(e instanceof Error ? e.message : 'Delete failed.'));
-        }}
+        onConfirm={() => confirmProjectAction('delete')}
         onClose={() => setProjectAction(null)}
       />
     </div>

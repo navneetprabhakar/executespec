@@ -1,6 +1,8 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {ApiError, isRetryableError, parseErrorMessage, req} from './core';
+import {reqText, refreshSession} from './transport';
+import {beginSessionTransition, writeSessionToken} from '../authSession';
 
 describe('API transport contract', () => {
   beforeEach(() => {
@@ -89,7 +91,7 @@ describe('API transport contract', () => {
     localStorage.removeItem('access_token');
     await vi.advanceTimersByTimeAsync(30_000);
 
-    await expect(request).resolves.toMatchObject({status: 401});
+    await expect(request).resolves.toMatchObject({status: 0});
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/auth/refresh');
     expect(fetchMock.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
@@ -102,6 +104,112 @@ describe('API transport contract', () => {
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({id: 'run-2'}), {status: 200}));
     await expect(req<{id: string}>('/runs/run-2')).resolves.toEqual({id: 'run-2'});
     expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(['json', 'text'])('bounds stalled %s bodies after headers arrive', async (kind) => {
+    vi.useFakeTimers();
+    const response = new Response('');
+    vi.spyOn(response, 'text').mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+    const request = (kind === 'json' ? req('/runs/run-1') : reqText('/files/run-1')).catch(
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    await expect(request).resolves.toMatchObject({
+      status: 0,
+      message: expect.stringContaining('timed out'),
+    });
+  });
+
+  it('classifies malformed successful JSON as an unknown outcome', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"id":')));
+    await expect(req('/runs', {method: 'POST'})).rejects.toMatchObject({status: 0});
+  });
+
+  it('retains caller cancellation while consuming a response body', async () => {
+    const response = new Response('');
+    vi.spyOn(response, 'text').mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+    const controller = new AbortController();
+    const request = req('/runs', {signal: controller.signal}).catch((error: unknown) => error);
+    await Promise.resolve();
+    controller.abort();
+    await expect(request).resolves.toMatchObject({name: 'AbortError'});
+  });
+
+  it('uses one deadline across the first response, refresh and retry body', async () => {
+    vi.useFakeTimers();
+    localStorage.setItem('access_token', 'expired-token');
+    const delayed = (response: Response) =>
+      new Promise<Response>((resolve) => setTimeout(() => resolve(response), 10_000));
+    const retry = new Response('');
+    vi.spyOn(retry, 'text').mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockImplementationOnce(() => delayed(new Response('', {status: 401})))
+        .mockImplementationOnce(() => delayed(new Response('{"accessToken":"fresh-token"}')))
+        .mockResolvedValueOnce(retry),
+    );
+    const request = req('/runs').catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await expect(request).resolves.toMatchObject({status: 0});
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('shares explicit and automatic refresh and refuses stale persistence after logout', async () => {
+    localStorage.setItem('access_token', 'old-token');
+    let resolve!: (response: Response) => void;
+    const refresh = new Promise<Response>((yes) => {
+      resolve = yes;
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('', {status: 401}))
+      .mockReturnValueOnce(refresh);
+    vi.stubGlobal('fetch', fetchMock);
+    const request = req('/runs').catch((error: unknown) => error);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const explicit = refreshSession().catch((error: unknown) => error);
+    beginSessionTransition();
+    resolve(new Response('{"accessToken":"stale-token"}'));
+    await expect(request).resolves.toMatchObject({name: 'AbortError'});
+    await expect(explicit).resolves.toMatchObject({name: 'AbortError'});
+    expect(localStorage.getItem('access_token')).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry an old request using another actor token', async () => {
+    let resolve!: (response: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(
+        () =>
+          new Promise<Response>((yes) => {
+            resolve = yes;
+          }),
+      ),
+    );
+    const request = req('/runs', {method: 'POST'}).catch((error: unknown) => error);
+    writeSessionToken('new-actor-token', true);
+    resolve(new Response('', {status: 401}));
+    await expect(request).resolves.toMatchObject({name: 'AbortError'});
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('access_token')).toBe('new-actor-token');
+  });
+
+  it('preserves the session on transient refresh failure', async () => {
+    localStorage.setItem('access_token', 'existing-token');
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response('', {status: 401}))
+        .mockResolvedValueOnce(new Response('', {status: 503})),
+    );
+    await expect(req('/runs')).rejects.toMatchObject({status: 503});
+    expect(localStorage.getItem('access_token')).toBe('existing-token');
   });
 
   it('uses structured backend messages while keeping safe status fallbacks', () => {

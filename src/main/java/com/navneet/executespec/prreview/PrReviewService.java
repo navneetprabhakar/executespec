@@ -10,6 +10,7 @@ import com.navneet.executespec.auth.entity.AppUser;
 import com.navneet.executespec.auth.repository.AppUserRepository;
 import com.navneet.executespec.auth.repository.ProjectRepository;
 import com.navneet.executespec.auth.repository.TierConfigRepository;
+import com.navneet.executespec.cost.ReviewUsageProjection;
 import com.navneet.executespec.cost.RunCostTracker;
 import com.navneet.executespec.executioncontext.LlmExecutionPolicyFactory;
 import com.navneet.executespec.executioncontext.LlmExecutionReference;
@@ -47,7 +48,7 @@ import lombok.extern.slf4j.Slf4j;
  *       controller. Status flips QUEUED → RUNNING → COMPLETE / FAILED with SSE events at each
  *       transition.
  *   <li>Agent run via {@link PrReviewAgent#review}; comments persisted in batch.
- *   <li>Tokens + cost attributed via {@link RunCostTracker} snapshot diff.
+ *   <li>Tokens + cost projected from canonical attempts bound to the durable review job.
  * </ol>
  *
  * <p>SSE channel used: {@code pr-review-{prReviewId}}. The controller's {@code GET /events}
@@ -62,6 +63,7 @@ public class PrReviewService {
   private final PrReviewAgent agent;
   private final GitHubRepoService github;
   private final RunCostTracker costTracker;
+  private final ReviewUsageProjection usageProjection;
   private final SseBroadcaster broadcaster;
   private final AppUserRepository userRepo;
   private final TierConfigRepository tierConfigRepo;
@@ -87,12 +89,14 @@ public class PrReviewService {
       LlmExecutionPolicyFactory executionPolicyFactory,
       ModelResolver modelResolver,
       ProjectRepository projectRepository,
-      ObjectMapper objectMapper) {
+      ObjectMapper objectMapper,
+      ReviewUsageProjection usageProjection) {
     this.reviewRepo = reviewRepo;
     this.commentRepo = commentRepo;
     this.agent = agent;
     this.github = github;
     this.costTracker = costTracker;
+    this.usageProjection = usageProjection;
     this.broadcaster = broadcaster;
     this.userRepo = userRepo;
     this.tierConfigRepo = tierConfigRepo;
@@ -129,7 +133,8 @@ public class PrReviewService {
         null,
         null,
         null,
-        new ObjectMapper());
+        new ObjectMapper(),
+        null);
   }
 
   /** No service-owned queue remains; retained as a no-op for source compatibility. */
@@ -448,7 +453,12 @@ public class PrReviewService {
       ReviewBackgroundJobStore.Lease lease, DurablePrReviewResult durableResult) {
     reviewJobStore.requireLiveLeaseForUpdate(lease);
     completeReview(
-        lease.job().subjectId(), durableResult.agentReview(), durableResult.durationMs());
+        lease.job().subjectId(),
+        durableResult.agentReview(),
+        durableResult.durationMs(),
+        usageProjection == null
+            ? ReviewUsageProjection.Totals.unknown()
+            : usageProjection.forJob(lease.job()));
     if (!reviewJobStore.complete(lease)) throw new ReviewBackgroundJobStore.LeaseFencedException();
     String channel = "pr-review-" + lease.job().subjectId();
     broadcaster.emit(
@@ -479,7 +489,11 @@ public class PrReviewService {
   }
 
   @Transactional
-  void completeReview(UUID reviewId, PrReviewAgent.AgentReview result, long durationMs) {
+  void completeReview(
+      UUID reviewId,
+      PrReviewAgent.AgentReview result,
+      long durationMs,
+      ReviewUsageProjection.Totals usage) {
     PrReview row = reviewRepo.findById(reviewId).orElse(null);
     if (row == null) return;
     row.setStatus("COMPLETE");
@@ -490,10 +504,9 @@ public class PrReviewService {
     row.setFailureReason(null);
 
     // Cost attribution from the per-review bucket — agent pushes into "pr-review-{id}".
-    var snap = costTracker.snapshot("pr-review-" + reviewId);
-    row.setCostUsd(snap.costUsd());
-    row.setTotalInputTokens((long) snap.inputTokens());
-    row.setTotalOutputTokens((long) snap.outputTokens());
+    row.setCostUsd(usage.costUsd());
+    row.setTotalInputTokens(usage.inputTokens());
+    row.setTotalOutputTokens(usage.outputTokens());
     reviewRepo.save(row);
 
     // Persist comments — drop & replace pattern (cheaper than diffing for one review).

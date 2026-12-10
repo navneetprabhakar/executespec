@@ -34,6 +34,8 @@ export type RunSurfaceDestination = 'plan' | 'live' | null;
 export function runSurfaceDestination(status: string | null | undefined): RunSurfaceDestination {
   const normalized = status?.trim().toUpperCase();
   if (isAwaitingApprovalRunStatus(normalized)) return 'plan';
+  // Recovery controls are owned by the result surface while paused.
+  if (normalized === 'PAUSED') return null;
   if (
     isQueuedRunStatus(normalized) ||
     isLiveRunStatus(normalized) ||
@@ -130,8 +132,8 @@ export function missingValidationReportExplanation(
   run: Pick<api.RunDetail, 'tasks'> | null | undefined,
 ): string {
   return run?.tasks?.length
-    ? 'Worker steps ran, but no completed validation report was produced. Use the activity log and publication evidence to diagnose where validation stopped.'
-    : 'Execution did not reach the worker phase, so no validation report was produced.';
+    ? 'Task records exist, but no completed validation report is available. Task presence alone does not establish execution or verification; inspect the activity and publication evidence.'
+    : 'No task records or completed validation report are available. Execution progress is unverified.';
 }
 
 export type CorrectionEvidenceAction = NonNullable<
@@ -161,6 +163,36 @@ export function reportPipelineLabel(
   if (status === 'PENDING') return 'Validation pending';
   if (status === 'FAILED') return 'Validation unavailable — generation failed';
   return `Validation ${status.toLowerCase()}`;
+}
+
+/** Current measurements must not be read from a stale or different-generation report. */
+export function currentValidationReport(
+  report: api.ValidationReportData | null,
+  currentGeneration?: string | null,
+): api.ValidationReportData | null {
+  if (!report) return null;
+  const status = report.reportStatus?.trim().toUpperCase();
+  if (status && status !== 'COMPLETE') return null;
+  if (
+    currentGeneration &&
+    report.workspaceGeneration &&
+    currentGeneration !== report.workspaceGeneration
+  )
+    return null;
+  return report;
+}
+
+export function buildEvidenceSummary(report: api.ValidationReportData | null): string {
+  if (!report) return 'unavailable';
+  const evidence = report.verificationLedger?.find((entry) => entry.id === 'build');
+  if (report.finalBuildPassed === false) return 'failed';
+  if (report.finalBuildPassed === true) {
+    return evidence?.status === 'PASS' && evidence.source === 'DETERMINISTIC'
+      ? 'passed'
+      : 'reported pass — verification unavailable';
+  }
+  if (report.buildBreakers > 0) return `${report.buildBreakers} reported breaker(s)`;
+  return 'not measured';
 }
 
 /**
@@ -318,6 +350,9 @@ export function publicationTrustFacts(
   );
   const latestGeneration = generationAttempts[0];
   const latestAcceptanceChecks = latestGeneration?.acceptanceChecks ?? [];
+  const passedAcceptanceChecks = latestAcceptanceChecks.filter(
+    (check) => check.outcome === 'PASSED',
+  );
   const failedAcceptanceChecks = latestAcceptanceChecks.filter(
     (check) => check.outcome === 'FAILED' || check.outcome === 'UNAVAILABLE',
   );
@@ -450,15 +485,18 @@ export function publicationTrustFacts(
             ? 'No generation attempt'
             : latestAcceptanceChecks.length === 0
               ? 'No per-check evidence (legacy or verification not reached)'
-              : failedAcceptanceChecks.length === 0
-                ? `${latestAcceptanceChecks.length}/${latestAcceptanceChecks.length} deterministic checks passed`
-                : `${latestAcceptanceChecks.length - failedAcceptanceChecks.length}/${latestAcceptanceChecks.length} passed · ${failedAcceptanceChecks[0].kind} ${failedAcceptanceChecks[0].outcome?.toLowerCase()}: ${failedAcceptanceChecks[0].detail || 'no detail'}`,
+              : passedAcceptanceChecks.length === latestAcceptanceChecks.length
+                ? `${passedAcceptanceChecks.length}/${latestAcceptanceChecks.length} deterministic checks passed`
+                : failedAcceptanceChecks.length > 0
+                  ? `${passedAcceptanceChecks.length}/${latestAcceptanceChecks.length} passed · ${failedAcceptanceChecks[0].kind} ${failedAcceptanceChecks[0].outcome?.toLowerCase()}: ${failedAcceptanceChecks[0].detail || 'no detail'}`
+                  : `${passedAcceptanceChecks.length}/${latestAcceptanceChecks.length} passed · remaining outcomes pending or unavailable`,
       kind:
         run.runMode !== 'BUILD'
           ? 'neutral'
           : failedAcceptanceChecks.length > 0
             ? 'bad'
-            : latestAcceptanceChecks.length > 0
+            : latestAcceptanceChecks.length > 0 &&
+                passedAcceptanceChecks.length === latestAcceptanceChecks.length
               ? 'ok'
               : 'warn',
     },
@@ -1337,7 +1375,7 @@ export function customerStepSummary(t: Pick<api.TaskSummary, 'status'>): string 
   switch ((t.status || '').toUpperCase()) {
     case 'COMPLETE':
     case 'SUCCESS':
-      return 'Completed with recorded execution evidence.';
+      return 'Marked complete. Execution and verification evidence are shown separately.';
     case 'FAILED':
     case 'ERROR':
       return 'This step did not complete. Review technical details or retry it.';

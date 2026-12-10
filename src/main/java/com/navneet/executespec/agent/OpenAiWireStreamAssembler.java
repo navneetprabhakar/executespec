@@ -1,6 +1,8 @@
 package com.navneet.executespec.agent;
 
 import java.io.BufferedReader;
+import java.io.FilterInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -59,7 +61,7 @@ final class OpenAiWireStreamAssembler {
   private String model = "";
   private String finishReason;
   private JsonNode usage;
-  private long decodedBytes;
+  private boolean sawDone;
   private boolean sawAnyChunk;
 
   OpenAiWireStreamAssembler(ObjectMapper mapper, long maxResponseBytes) {
@@ -83,20 +85,20 @@ final class OpenAiWireStreamAssembler {
    */
   void consume(InputStream body, Runnable onChunk) throws java.io.IOException {
     try (BufferedReader reader =
-        new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8))) {
+        new BufferedReader(
+            new InputStreamReader(
+                new WireByteLimit(body, maxResponseBytes), StandardCharsets.UTF_8))) {
       String line;
       while ((line = reader.readLine()) != null) {
         if (line.isEmpty()) continue;
         if (!line.startsWith(DATA_PREFIX)) continue; // SSE comments / event: lines
         String payload = line.substring(DATA_PREFIX.length()).trim();
         if (payload.isEmpty()) continue;
-        if (DONE_SENTINEL.equals(payload)) break;
-
-        decodedBytes += payload.length();
-        if (decodedBytes > maxResponseBytes) {
-          throw new IllegalStateException(
-              "OpenAI-wire stream exceeded the response byte ceiling before completion");
+        if (DONE_SENTINEL.equals(payload)) {
+          sawDone = true;
+          break;
         }
+
         JsonNode chunk;
         try {
           chunk = mapper.readTree(payload);
@@ -173,14 +175,15 @@ final class OpenAiWireStreamAssembler {
     if (hasContent || !toolCalls.isEmpty() || finishReason != null) {
       ObjectNode choice = choices.addObject();
       choice.put("index", 0);
-      if (finishReason != null) choice.put("finish_reason", finishReason);
+      boolean complete = sawDone && finishReason != null && !finishReason.isBlank();
+      choice.put("finish_reason", complete ? finishReason : "incomplete");
 
       ObjectNode message = choice.putObject("message");
       message.put("role", "assistant");
       message.put("content", content.toString());
       if (reasoning.length() > 0) message.put("reasoning_content", reasoning.toString());
 
-      if (!toolCalls.isEmpty()) {
+      if (complete && !toolCalls.isEmpty()) {
         ArrayNode tcs = message.putArray("tool_calls");
         for (ToolCallAccumulator acc : toolCalls.values()) {
           ObjectNode tc = tcs.addObject();
@@ -197,6 +200,42 @@ final class OpenAiWireStreamAssembler {
 
     if (usage != null && usage.isObject()) root.set("usage", usage);
     return root;
+  }
+
+  /** Bounds all wire bytes before decoding or readLine allocation, including SSE comments. */
+  private static final class WireByteLimit extends FilterInputStream {
+    private final long maximum;
+    private long consumed;
+
+    WireByteLimit(InputStream input, long maximum) {
+      super(input);
+      if (maximum <= 0 || maximum == Long.MAX_VALUE) {
+        throw new IllegalArgumentException("Response byte ceiling must be positive and bounded");
+      }
+      this.maximum = maximum;
+    }
+
+    @Override
+    public int read() throws IOException {
+      int value = in.read();
+      if (value >= 0) account(1);
+      return value;
+    }
+
+    @Override
+    public int read(byte[] bytes, int offset, int length) throws IOException {
+      int count = in.read(bytes, offset, (int) Math.min(length, maximum - consumed + 1));
+      if (count > 0) account(count);
+      return count;
+    }
+
+    private void account(int count) {
+      consumed += count;
+      if (consumed > maximum) {
+        throw new IllegalStateException(
+            "OpenAI-wire stream exceeded the response byte ceiling before completion");
+      }
+    }
   }
 
   private static final class ToolCallAccumulator {

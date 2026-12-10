@@ -71,7 +71,8 @@ class PrReviewServiceCiEvidenceTest {
             policyFactory,
             modelResolver,
             projectRepository,
-            new ObjectMapper());
+            new ObjectMapper(),
+            mock(com.navneet.executespec.cost.ReviewUsageProjection.class));
 
     UUID reviewId = UUID.randomUUID();
     ReviewBackgroundJobStore.Job job =

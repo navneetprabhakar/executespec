@@ -150,8 +150,17 @@ public class JwtUtil {
    * null otherwise.
    */
   public String validateSseToken(String token, String runId) {
+    return validateSseToken(token, runId, null);
+  }
+
+  public String validateSseToken(String token, String runId, Instant userTokenInvalidatedAt) {
+    if (!isTokenValid(token, userTokenInvalidatedAt)) return null;
     try {
       Claims claims = parseToken(token);
+      if (claims.getIssuedAt() == null
+          || claims.getExpiration() == null
+          || claims.getSubject() == null
+          || claims.getSubject().isBlank()) return null;
       if (!"sse".equals(claims.get("scope", String.class))) return null;
       String tokenUse = claims.get(TOKEN_USE_CLAIM, String.class);
       if (tokenUse != null && !TOKEN_USE_SSE.equals(tokenUse)) return null;

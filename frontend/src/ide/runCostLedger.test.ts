@@ -144,3 +144,11 @@ describe('per-call ledger visibility', () => {
     expect(stepCallsView(null)).toEqual({kind: 'unavailable'});
   });
 });
+
+it('keeps missing phase cost unknown and measured zero distinct', () => {
+  expect(phaseCostRows(null, null)).toContainEqual(['Classifier', null]);
+  expect(phaseCostRows({classifierCostUsd: 0} as RunDetail, null)).toContainEqual([
+    'Classifier',
+    0,
+  ]);
+});

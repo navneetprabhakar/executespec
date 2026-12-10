@@ -1233,7 +1233,7 @@ class LlmRouterTest {
   void transient_error_retries_same_provider_then_succeeds() {
     build();
     when(openai.call(any()))
-        .thenThrow(new RuntimeException("503 service unavailable"))
+        .thenThrow(new org.springframework.ai.retry.TransientAiException("503 service unavailable"))
         .thenReturn(ok());
     assertThat(router.call(attributedReq("openai", "gpt-x"))).isNotNull();
     verify(openai, times(2)).call(any());
@@ -1312,7 +1312,9 @@ class LlmRouterTest {
   @Test
   void pipeline_default_profile_uses_eight_attempt_accuracy_ladder() {
     build();
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
     assertThatThrownBy(() -> router.call(req("openai", "gpt-x")))
         .isInstanceOf(RuntimeException.class);
     verify(openai, times(LlmRouter.TRANSIENT_RETRY_MAX_ATTEMPTS)).call(any());
@@ -1330,7 +1332,9 @@ class LlmRouterTest {
   @Test
   void interactive_profile_keeps_short_four_attempt_ladder() {
     build();
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
     assertThatThrownBy(
             () ->
                 router.call(
@@ -1350,7 +1354,9 @@ class LlmRouterTest {
   @Test
   void auxiliary_profile_uses_one_short_retry_before_structured_fallback() {
     build();
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
     assertThatThrownBy(
             () ->
                 router.call(
@@ -1379,7 +1385,9 @@ class LlmRouterTest {
   void failover_disabled_does_not_cross_provider() {
     build();
     when(flags.isEnabled(LlmRouter.FAILOVER_FLAG)).thenReturn(false);
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
     assertThatThrownBy(() -> router.call(req("openai", "gpt-x")))
         .isInstanceOf(RuntimeException.class);
     verify(gemini, never()).call(any());
@@ -1396,7 +1404,9 @@ class LlmRouterTest {
             List.of(
                 new String[] {"openrouter", "deepseek-v4-pro"},
                 new String[] {"deepseek", "deepseek-v4-pro-native"}));
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
 
     assertThatThrownBy(
             () ->
@@ -1463,7 +1473,7 @@ class LlmRouterTest {
               return admittedAttempt(request, ordinal, kind, parent, "fresh-key-" + ordinal);
             });
     when(openai.call(any()))
-        .thenThrow(new RuntimeException("503 service unavailable"))
+        .thenThrow(new org.springframework.ai.retry.TransientAiException("503 service unavailable"))
         .thenReturn(ok());
 
     assertThat(router.call(request)).isNotNull();
@@ -1513,7 +1523,9 @@ class LlmRouterTest {
     when(flags.isEnabled(LlmRouter.FAILOVER_FLAG)).thenReturn(true);
     when(registry.fallbackChainFor(anyString(), anyString()))
         .thenReturn(List.of(new String[] {"openai", "gpt-x"}, new String[] {"gemini", "gem-x"}));
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
     LlmExecutionContext benchmarkContext = mock(LlmExecutionContext.class);
     when(benchmarkContext.getRequestedProvider()).thenReturn("openai");
     lenient().when(benchmarkContext.getUserId()).thenReturn("u1");
@@ -1606,7 +1618,9 @@ class LlmRouterTest {
     when(flags.isEnabled(LlmRouter.FAILOVER_FLAG)).thenReturn(true);
     when(registry.fallbackChainFor(anyString(), anyString()))
         .thenReturn(List.of(new String[] {"openai", "gpt-x"}, new String[] {"gemini", "gem-x"}));
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
     RunCostTracker.CallUsage geminiUsage =
         new RunCostTracker.CallUsage("gemini", "gem-x", 1, 2, 0, 0, 0.01, 1, 0);
     when(gemini.callAudited(any(), any()))
@@ -1657,7 +1671,9 @@ class LlmRouterTest {
         .thenReturn(OptionalDouble.of(0.25));
     when(costTracker.snapshot("run-1"))
         .thenReturn(new RunCostTracker.Snapshot(0, 0, 0, 0, 0.80, 3));
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
 
     assertThatThrownBy(
             () ->
@@ -1679,7 +1695,9 @@ class LlmRouterTest {
     build();
     when(flags.isEnabled(LlmRouter.FAILOVER_FLAG)).thenReturn(true);
     when(registry.fallbackChainFor("gpt-x", "openai")).thenReturn(List.of());
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
 
     assertThatThrownBy(() -> router.call(req("openai", "gpt-x")))
         .isInstanceOf(RuntimeException.class)
@@ -1696,7 +1714,9 @@ class LlmRouterTest {
     when(flags.isEnabled(LlmRouter.FAILOVER_FLAG)).thenReturn(true);
     when(registry.fallbackChainFor(anyString(), anyString()))
         .thenReturn(List.of(new String[] {"openai", "gpt-x"}, new String[] {"gemini", "gem-pro"}));
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
     RunCostTracker.CallUsage geminiUsage =
         new RunCostTracker.CallUsage("gemini", "gem-flash", 1, 2, 0, 0, 0.01, 1, 0);
     when(gemini.callAudited(any(), any()))
@@ -1765,7 +1785,8 @@ class LlmRouterTest {
               OpenAiNativeToolClient.OpenAiToolCallRequest request = invocation.getArgument(0);
               if (request.baseUrl() != null && request.baseUrl().contains("deepseek")) {
                 nativeFailures.incrementAndGet();
-                throw new RuntimeException("503 native unavailable");
+                throw new org.springframework.ai.retry.TransientAiException(
+                    "503 native unavailable");
               }
               return ok();
             });
@@ -1811,7 +1832,8 @@ class LlmRouterTest {
               if (request.baseUrl() != null
                   && (request.baseUrl().contains("deepseek")
                       || request.baseUrl().contains("openrouter"))) {
-                throw new RuntimeException("503 provider unavailable");
+                throw new org.springframework.ai.retry.TransientAiException(
+                    "503 provider unavailable");
               }
               return ok();
             });
@@ -1875,7 +1897,8 @@ class LlmRouterTest {
               OpenAiNativeToolClient.OpenAiToolCallRequest wire = invocation.getArgument(0);
               wire.signalPhysicalAttemptStarted();
               if (wireAttempts.incrementAndGet() == 1) {
-                throw new RuntimeException("503 transient provider failure");
+                throw new org.springframework.ai.retry.TransientAiException(
+                    "503 transient provider failure");
               }
               return ok();
             });
@@ -1945,7 +1968,9 @@ class LlmRouterTest {
     when(keyStore.get(anyString())).thenReturn(keys);
     when(registry.fallbackChainFor(anyString(), anyString()))
         .thenReturn(List.of(new String[] {"openai", "gpt-x"}, new String[] {"gemini", "gem-x"}));
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
 
     assertThatThrownBy(() -> router.call(req("openai", "gpt-x")))
         .isInstanceOf(RuntimeException.class);
@@ -2035,7 +2060,9 @@ class LlmRouterTest {
             List.of(
                 new String[] {"openrouter", "glm-5.2"},
                 new String[] {"fireworks", "deepseek-v4p1-flash-fw"}));
-    when(openai.call(any())).thenThrow(new RuntimeException("503 service unavailable"));
+    when(openai.call(any()))
+        .thenThrow(
+            new org.springframework.ai.retry.TransientAiException("503 service unavailable"));
 
     LlmRequest byokRequest = req("deepseek", "deepseek-v4-pro-native");
     assertThat(byokRequest.llmExecutionContextId()).isNull();
@@ -2179,5 +2206,55 @@ class LlmRouterTest {
         .hasMessageContaining("MANAGED_AI_EXHAUSTED");
     verify(openai, never()).call(any());
     verify(gemini, never()).call(any());
+  }
+
+  @Test
+  void realMissingUsageProjectionKeepsProviderSuccessAndSkipsManagedDebit() {
+    build();
+    var response =
+        new org.springframework.ai.chat.model.ChatResponse(
+            java.util.List.of(
+                new org.springframework.ai.chat.model.Generation(
+                    new org.springframework.ai.chat.messages.AssistantMessage(
+                        "synthetic success"))));
+    when(openai.call(any())).thenReturn(response);
+    var realTracker =
+        new com.navneet.executespec.cost.RunCostTracker(
+            mock(com.navneet.executespec.pricing.ModelPricingRepository.class),
+            mock(com.navneet.executespec.router.ModelResolver.class));
+    when(costTracker.record(anyString(), any(), anyString(), anyString(), any()))
+        .thenAnswer(
+            call ->
+                realTracker.record(
+                    call.getArgument(0),
+                    call.getArgument(1),
+                    call.getArgument(2),
+                    call.getArgument(3),
+                    call.getArgument(4)));
+    assertThat(router.call(attributedReq("openai", "gpt-x"))).isNotNull();
+    verify(openai, times(1)).call(any());
+    verify(stepUsageRecorder)
+        .recordSuccess(
+            any(),
+            eq("openai"),
+            eq("gpt-x"),
+            eq("PLATFORM"),
+            eq(1),
+            anyLong(),
+            argThat(usage -> usage.costUsd() == -1.0),
+            any());
+    verify(managedAiUsageService, never())
+        .recordSuccessfulCall(
+            any(),
+            anyString(),
+            anyString(),
+            any(),
+            any(),
+            anyString(),
+            anyString(),
+            any(),
+            any(),
+            any());
+    verify(metrics).recordLlmPostSuccessProjection("managed_ai", "skipped_unknown_cost");
   }
 }

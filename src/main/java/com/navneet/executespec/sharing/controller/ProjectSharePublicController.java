@@ -192,7 +192,8 @@ public class ProjectSharePublicController {
             scan.getId(),
             scan.getRepoFullName(),
             scan.getStatus(),
-            scan.getReportMarkdown(),
+            com.navneet.executespec.codereview.CodeReviewReportVisibility.forViewer(
+                scan.getReportMarkdown(), false),
             issues.size(),
             (int) issues.stream().filter(i -> "CRITICAL".equals(i.getSeverity())).count(),
             (int) issues.stream().filter(i -> "MAJOR".equals(i.getSeverity())).count(),

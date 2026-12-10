@@ -107,6 +107,29 @@ describe('shouldRetainRunMutationAttempt', () => {
 });
 
 describe('executeRunMutation', () => {
+  it.each([
+    new SyntaxError('truncated'),
+    new TypeError('body failed'),
+    new DOMException('cancelled', 'AbortError'),
+  ])('retains the same key after an unclassified dispatched failure: %s', async (error) => {
+    const scope = `test:unknown:${error.name}`;
+    const seen: string[] = [];
+    await expect(
+      executeRunMutation(scope, {spec: 'same'}, async (key) => {
+        seen.push(key);
+        throw error;
+      }),
+    ).rejects.toBe(error);
+    await executeRunMutation(scope, {spec: 'same'}, async (key) => {
+      seen.push(key);
+    });
+    expect(seen[1]).toBe(seen[0]);
+    await executeRunMutation(scope, {spec: 'same'}, async (key) => {
+      seen.push(key);
+    });
+    expect(seen[2]).not.toBe(seen[0]);
+  });
+
   it('reuses the global pending key after an ambiguous failure', async () => {
     const seen: string[] = [];
     await expect(

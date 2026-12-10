@@ -35,7 +35,7 @@ review byte-identical. `AgentRequest` gained additive `ciStatus` / `ciFailingCou
 - `PrReviewAgent.java` — single-call agent. PLANNING-tier via `ModelResolver.resolve("PrReviewAgent", provider)`. Emits `submitReview` tool call; orchestrator parses args directly, then applies `PrReviewCiGate` post-parse.
 - `PrReviewCiGate.java` — deterministic post-model CI verdict gate (see above). Pure/static; no Spring bean.
 - `PrReviewQuotaPolicy.java` — tier + monthly-quota admission extracted verbatim from the service (600-line production-class ceiling); `PrReviewService.assertTierAndQuota` remains the public seam and delegates.
-- `PrReviewService.java` — orchestrator. Tier gate (`assertTierAndQuota`) → project-scoped idempotency check → persist QUEUED row → dispatch on dedicated 4-thread pool → SSE on `pr-review-{prReviewId}`. Cost attribution via `RunCostTracker.snapshot("pr-review-{id}")`.
+- `PrReviewService.java` — orchestrator. Tier gate (`assertTierAndQuota`) → project-scoped idempotency check → persist QUEUED row → dispatch on dedicated 4-thread pool → SSE on `pr-review-{prReviewId}`. Cost attribution comes from `cost/ReviewUsageProjection` using the durable job identity.
 - `PrReviewController.java` — REST surface. `POST /api/pr-reviews` requires `projectId + repoId + prNumber`, write-guards the project, and canonicalises the optional `repoFullName` assertion through the linked `ProjectRepo` before tier/quota checks. FREE → 403, quota exhausted → 429, GitHub fetch fail → 502. Direct detail and by-PR list reads are project-read-guarded.
 - `entity/PrReview.java`, `entity/PrReviewComment.java` — JPA entities for `pr_review` + `pr_review_comment` (V172).
 - `repository/PrReviewRepository.java`, `repository/PrReviewCommentRepository.java` — Spring Data JPA repos. `countByUserSince(userId, monthStart)` powers the per-tier monthly quota gate.
@@ -103,3 +103,23 @@ constructor already exists. The benchmark-profile boot gate caught this contract
 Provider selection follows the owning project's `ProjectProviderResolver` policy (project setting,
 then legacy creator preference, then Anthropic). The review path no longer hardcodes Anthropic, so
 explicit project-level Anthropic/OpenAI/DeepSeek routing remains auditable.
+
+## Durable publication usage (2026-12-10, B29)
+
+Staged-result publication derives token/cost totals from canonical attempts bound to the job's
+execution context, organization, project and typed synthetic review ID. It never reads an empty
+worker-local accumulator as measured zero. Missing terminal facts or incomplete usage remain null
+in the existing fields; explicit measured zero remains zero. No provider call is made during
+publication replay. The existing transaction and live lease fence still govern publication.
+Historical completed review rows are not backfilled by this change.
+
+## Terminal response validation (2026-12-10, B30)
+
+The shared `reviewjob/ReviewSubmissionValidator` rejects absent required verdict/summary, invalid
+comment shape/enums and non-positive/non-integral coordinates before staging. Optional comments
+remain optional. Malformed responses fail after the existing single provider call; the worker's
+existing explicit-retry contract remains. `PrReviewEvidenceFactory` checks every model comment
+against complete hunks in the exact disclosed diff, respecting LEFT/RIGHT, additions, deletions,
+renames and Git-quoted UTF-8 paths. Truncated/malformed hunks grant no anchor authority. Validation
+runs before staging and before the existing server-generated CI verdict/comment policy. Historical
+staged results are not revalidated against unavailable original diffs; no API or payload field changes.

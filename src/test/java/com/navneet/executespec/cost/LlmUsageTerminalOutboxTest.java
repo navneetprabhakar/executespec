@@ -35,12 +35,13 @@ class LlmUsageTerminalOutboxTest {
     when(store.stage(row)).thenReturn(LlmUsageTerminalOutboxStore.StageResult.STAGED);
     when(store.claimOne(eq("attempt-1"), anyString(), eq(Duration.ofSeconds(120))))
         .thenReturn(Optional.of(lease));
-    when(store.materialize(lease, row)).thenReturn(true);
+    when(store.materializeForProjection(lease, row)).thenReturn(true);
+    when(store.acknowledge(lease)).thenReturn(true);
 
     assertThat(outbox.persist(row)).isEqualTo(LlmUsageTerminalOutbox.PersistResult.MATERIALIZED);
 
     verify(store).stage(row);
-    verify(store).materialize(lease, row);
+    verify(store).materializeForProjection(lease, row);
     verify(metrics).recordLlmUsagePersistence("SUCCESS", "outbox_materialized");
   }
 
@@ -54,7 +55,8 @@ class LlmUsageTerminalOutboxTest {
     when(store.stage(row)).thenReturn(LlmUsageTerminalOutboxStore.StageResult.STAGED);
     when(store.claimOne(eq("attempt-late"), anyString(), any(Duration.class)))
         .thenReturn(Optional.of(lease));
-    when(store.materialize(lease, row)).thenReturn(true);
+    when(store.materializeForProjection(lease, row)).thenReturn(true);
+    when(store.acknowledge(lease)).thenReturn(true);
 
     assertThat(reconciling.persist(row))
         .isEqualTo(LlmUsageTerminalOutbox.PersistResult.MATERIALIZED);
@@ -69,7 +71,8 @@ class LlmUsageTerminalOutboxTest {
     when(store.stage(row)).thenReturn(LlmUsageTerminalOutboxStore.StageResult.STAGED);
     when(store.claimOne(eq("attempt-2"), anyString(), any(Duration.class)))
         .thenReturn(Optional.of(lease));
-    when(store.materialize(lease, row)).thenThrow(new IllegalStateException("ledger unavailable"));
+    when(store.materializeForProjection(lease, row))
+        .thenThrow(new IllegalStateException("ledger unavailable"));
     when(store.retry(eq(lease), any(), any(Duration.class))).thenReturn(true);
 
     assertThat(outbox.persist(row)).isEqualTo(LlmUsageTerminalOutbox.PersistResult.DURABLY_QUEUED);
@@ -93,7 +96,8 @@ class LlmUsageTerminalOutboxTest {
     when(store.stage(row)).thenReturn(LlmUsageTerminalOutboxStore.StageResult.STAGED);
     when(store.claimOne(eq("attempt-poison"), anyString(), any(Duration.class)))
         .thenReturn(Optional.of(lease));
-    when(store.materialize(lease, row)).thenThrow(new IllegalStateException("repeatable poison"));
+    when(store.materializeForProjection(lease, row))
+        .thenThrow(new IllegalStateException("repeatable poison"));
     LlmUsageTerminalOutbox bounded = new LlmUsageTerminalOutbox(store, metrics, 20, 120, 2);
 
     assertThat(bounded.persist(row)).isEqualTo(LlmUsageTerminalOutbox.PersistResult.DURABLY_QUEUED);
@@ -110,7 +114,7 @@ class LlmUsageTerminalOutboxTest {
     when(store.stage(row)).thenReturn(LlmUsageTerminalOutboxStore.StageResult.STAGED);
     when(store.claimOne(eq("attempt-secret-log"), anyString(), any(Duration.class)))
         .thenReturn(Optional.of(lease));
-    when(store.materialize(lease, row))
+    when(store.materializeForProjection(lease, row))
         .thenThrow(new IllegalStateException("SECRET_CANARY_PROVIDER_OR_SQL_PAYLOAD"));
     when(store.retry(eq(lease), any(), any(Duration.class))).thenReturn(true);
     Logger logger = (Logger) LoggerFactory.getLogger(LlmUsageTerminalOutbox.class);
@@ -140,11 +144,12 @@ class LlmUsageTerminalOutboxTest {
     when(store.claimDue(anyString(), eq(20), eq(Duration.ofSeconds(120))))
         .thenReturn(List.of(lease));
     when(store.deserialize(lease)).thenReturn(row);
-    when(store.materialize(lease, row)).thenReturn(true);
+    when(store.materializeForProjection(lease, row)).thenReturn(true);
+    when(store.acknowledge(lease)).thenReturn(true);
 
     outbox.replayPending();
 
-    verify(store).materialize(lease, row);
+    verify(store).materializeForProjection(lease, row);
     verify(metrics).recordLlmUsagePersistence("SUCCESS", "outbox_materialized");
   }
 

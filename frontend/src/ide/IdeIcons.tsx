@@ -568,13 +568,13 @@ const NAME_MAP: Record<string, (p: IconProps) => React.ReactElement> = {
  */
 export function fileIconFor(path: string): (p: IconProps) => React.ReactElement {
   const name = (path.split('/').pop() || path).toLowerCase();
-  if (NAME_MAP[name]) return NAME_MAP[name];
+  if (Object.prototype.hasOwnProperty.call(NAME_MAP, name)) return NAME_MAP[name];
   const dot = name.lastIndexOf('.');
   // Leading-dot dotfiles (e.g. `.eslintrc`) have no real extension; treat the
   // segment after the first dot as the extension so `.env` / `.gitignore` still
   // resolve (NAME_MAP catches the common ones first).
   const ext = name.startsWith('.') ? name.slice(1) : dot > 0 ? name.slice(dot + 1) : '';
-  return EXT_MAP[ext] ?? DefaultFileIcon;
+  return Object.prototype.hasOwnProperty.call(EXT_MAP, ext) ? EXT_MAP[ext] : DefaultFileIcon;
 }
 
 /**

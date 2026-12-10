@@ -142,6 +142,28 @@ public class LlmUsageTerminalOutboxStore {
   /** Inserts once and acknowledges the exact fenced lease in the same database transaction. */
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   public boolean materialize(Lease lease, RunStepUsage row) {
+    persistCanonical(lease, row);
+    return acknowledge(lease);
+  }
+
+  /** Commit canonical evidence but retain the durable lease until derived projection succeeds. */
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public boolean materializeForProjection(Lease lease, RunStepUsage row) {
+    persistCanonical(lease, row);
+    return Boolean.TRUE.equals(
+        jdbc.queryForObject(
+            """
+            SELECT EXISTS (SELECT 1 FROM llm_usage_terminal_outbox
+            WHERE physical_attempt_id=? AND status='PROCESSING'
+              AND lease_owner=? AND lease_token=? AND lease_expires_at>NOW())
+            """,
+            Boolean.class,
+            lease.physicalAttemptId(),
+            lease.owner(),
+            lease.fencingToken()));
+  }
+
+  private void persistCanonical(Lease lease, RunStepUsage row) {
     requireMatchingLeasePayload(lease, row);
     int inserted = insertCanonical(row);
     if (inserted == 0) {
@@ -157,6 +179,11 @@ public class LlmUsageTerminalOutboxStore {
             "canonical terminal usage id conflicts with another fact");
       }
     }
+  }
+
+  /** Ack only after idempotent derived reconciliation; a crash before ack remains replayable. */
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public boolean acknowledge(Lease lease) {
     return jdbc.update(
             """
             UPDATE llm_usage_terminal_outbox SET status='COMPLETED', completed_at=NOW(),

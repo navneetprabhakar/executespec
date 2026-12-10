@@ -123,7 +123,12 @@ public class RunCostTracker {
     if (runId == null || response == null) return CallUsage.empty(provider, model);
 
     Usage usage = response.getMetadata() == null ? null : response.getMetadata().getUsage();
-    long inTok = usage == null ? 0 : safeLong(usage.getPromptTokens());
+    if (!UsageAvailability.reported(response)) {
+      // Router/native-client post-success handling persists unknown cost without retrying transport
+      // or projecting a fabricated free managed-credit event.
+      throw new IllegalStateException("Provider usage unavailable for cost projection");
+    }
+    long inTok = safeLong(usage.getPromptTokens());
     long outTok = usage == null ? 0 : safeLong(usage.getCompletionTokens());
 
     // 2026-05-04 — billing audit: Spring AI 1.1.4's AnthropicChatModel.getDefaultUsage
@@ -958,7 +963,6 @@ public class RunCostTracker {
           "RunCostTracker: no pricing for {}/{} — recording tokens without cost", provider, model);
       return 0.0;
     }
-    String pricingProvider = lookup.pricingProvider();
     ModelPricing p = lookup.pricing();
     double inRate = p.getInputCostPer1m() != null ? p.getInputCostPer1m() : 0;
     double outRate = p.getOutputCostPer1m() != null ? p.getOutputCostPer1m() : 0;
@@ -972,7 +976,7 @@ public class RunCostTracker {
     // into a single count and require subtraction. This is a wire-level distinction, not a
     // pricing one — the rates above already capture the discount.
     final long normalIn =
-        "anthropic".equalsIgnoreCase(pricingProvider) ? inTok : Math.max(0, inTok - cacheRead);
+        "anthropic".equalsIgnoreCase(provider) ? inTok : Math.max(0, inTok - cacheRead);
 
     double cost = 0.0;
     cost += (normalIn / 1_000_000.0) * inRate;

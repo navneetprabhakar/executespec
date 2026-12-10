@@ -57,6 +57,7 @@ data: [DONE]
         """
 data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"readFile","arguments":"{\\"p\\":1}"}}]}}]}
 data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"listFiles","arguments":"{\\"p\\":2}"}}]}}]}
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
 data: [DONE]
 """;
     var tcs = assemble(sse).path("choices").get(0).path("message").path("tool_calls");
@@ -139,5 +140,39 @@ data: [DONE]
             () -> a.consume(new ByteArrayInputStream(big.getBytes(StandardCharsets.UTF_8)), null))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("byte ceiling");
+  }
+
+  @Test
+  void incompleteStreamsSuppressCallsAndRetainMeasuredUsage() throws Exception {
+    String call =
+        """
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"synthetic","function":{"name":"readFile","arguments":"{}"}}]}}]}
+data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}
+""";
+    for (String tail :
+        new String[] {
+          "",
+          "data: [DONE]\n",
+          "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\"}]}\n"
+        }) {
+      var response = assemble(call + tail);
+      assertThat(response.path("choices").get(0).path("message").path("tool_calls")).isEmpty();
+      assertThat(response.path("choices").get(0).path("finish_reason").asText())
+          .isEqualTo("incomplete");
+      assertThat(response.path("usage").path("completion_tokens").asInt()).isEqualTo(3);
+    }
+  }
+
+  @Test
+  void byteLimitIncludesCommentsAndUtf8BeforeAllocatingWholeLine() {
+    for (String input : new String[] {":" + "x".repeat(100), ":" + "界".repeat(20)}) {
+      OpenAiWireStreamAssembler assembler = new OpenAiWireStreamAssembler(mapper, 50);
+      var body = new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8));
+      assertThatThrownBy(() -> assembler.consume(body, null))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("byte ceiling");
+      assertThat(body.available())
+          .isGreaterThanOrEqualTo(input.getBytes(StandardCharsets.UTF_8).length - 51);
+    }
   }
 }

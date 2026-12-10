@@ -304,3 +304,30 @@ The pre-existing redaction test only ever populated `AppUser` secrets, which is 
 **Operational follow-up owned outside this change:** every org provider key, Atlassian token and
 run-scoped SCM credential that could have been exported should be rotated, and access to
 `GET /api/auth/me/data-export` audited.
+
+## Missing-membership run reads (2026-12-10)
+
+`RunAccessGuard.assertAccess` no longer derives organization-wide read authority from an
+orphaned `AppUser.orgId`. Missing or unknown membership falls back to explicit run ownership
+or project membership, consistent with the corresponding `RunVisibilitySpec` fallback.
+Recognized organization roles and super-admin behavior remain. Analytics scope is a separate
+caller-level authorization concern and is not qualified by these detail-read tests.
+
+## Analytics membership authority (2026-12-10, repair batch 2)
+
+`resolveAnalyticsScope` preserves GLOBAL only for SUPER_ADMIN. Tenant analytics requires a
+recognized ORG_ADMIN/BILLING_ADMIN/DEVELOPER membership matching both principal user ID and
+organization ID. Missing, unknown or mismatched membership fails with the existing 403 response.
+The model-comparison and user-runs-summary controllers resolve this authority before querying
+StateStore; an explicit project membership does not grant organization-wide aggregates.
+`RunAccessGuardAnalyticsScopeTest` covers both callers and valid tenant/global routing.
+
+## SSE credential authority (2026-12-10)
+
+`JwtUtil.validateSseToken` shares the existing lazy global-epoch validation and accepts a current
+user invalidation timestamp. SSE credentials require subject, issuance, expiry and exact resource
+scope; legacy SSE purpose tolerance is retained. `SseSubscriptionAccess` reloads the active user
+and membership for admission and each delivery check. Access-JWT fallback retains its expiry and
+epoch checks; PAT fallback retains current persisted revocation/expiry and route scopes.
+No JPA dependency was added to the early JWT/filter construction path. Global epoch propagation
+still follows FeatureFlagService's Redis invalidation and 60-second fallback refresh.

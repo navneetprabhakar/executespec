@@ -114,3 +114,12 @@ requirement; do not infer it from this transaction split.
 budget. The durable snapshot is selected before recent ledger entries; recent entries are included
 newest-first only when complete entries fit, then rendered chronologically. Provider-side context
 truncation is therefore not relied upon for project memory.
+
+## Review report cost visibility (2026-12-10, B27)
+
+`CodeReviewReportVisibility` masks the generated billing footer for non-billing readers in
+detail/latest JSON, Markdown downloads, Project Chat and public shares. The existing owning-org
+`CostVisibilityPolicy` governs authenticated output; public share links grant no billing role.
+Authorized billing output, unrelated report content and API field shapes are preserved. Stored
+legacy reports receive the same footer transformation at read time. Existing access and credential
+publication checks remain in place.

@@ -179,7 +179,7 @@ public class CodeReviewAgent {
 
     AgentResult parsed;
     try {
-      parsed = parseSubmission(submit.arguments());
+      parsed = CodeReviewEvidenceFactory.validate(req, parseSubmission(submit.arguments()));
     } catch (Exception e) {
       throw new CodeReviewAgentException("malformed submitCodeReview arguments: " + e.getMessage());
     }
@@ -239,7 +239,11 @@ public class CodeReviewAgent {
             + req.totalLoc()
             + scanCountQualifier(req.scanCoverage())
             + "\nCoverage: "
-            + describeCoverage(req.scanCoverage());
+            + describeCoverage(req.scanCoverage())
+            + "\nStatic analysis evidence: "
+            + (req.staticEvidence() == null
+                ? SemgrepRunner.EvidenceStatus.UNKNOWN
+                : req.staticEvidence());
     b.append("# Repo metadata (untrusted)\n\n")
         .append(PromptTrustBoundary.wrap("REPO_METADATA", repoMetadata))
         .append('\n');
@@ -252,11 +256,7 @@ public class CodeReviewAgent {
     // truncate each field, and report how many were omitted so the model treats the list as a
     // bounded view rather than the repository's complete finding set.
     List<StaticFinding> allFindings = req.staticFindings();
-    List<StaticFinding> included =
-        allFindings.stream()
-            .sorted(java.util.Comparator.comparingInt(f -> severityRank(f.severity())))
-            .limit(MAX_FINDINGS_IN_PROMPT)
-            .toList();
+    List<StaticFinding> included = CodeReviewEvidenceFactory.includedFindings(req);
     int omitted = allFindings.size() - included.size();
 
     StringBuilder findings = new StringBuilder();
@@ -346,6 +346,7 @@ public class CodeReviewAgent {
   /** Parse the agent's structured tool call output into our typed shape. */
   AgentResult parseSubmission(String argsJson) throws Exception {
     JsonNode root = objectMapper.readTree(argsJson);
+    com.navneet.executespec.reviewjob.ReviewSubmissionValidator.codeReview(root);
     String summary = root.path("summary").asText("");
     List<AgentIssue> issues = new ArrayList<>();
     JsonNode arr = root.path("issues");
@@ -480,7 +481,19 @@ public class CodeReviewAgent {
       String snippet) {}
 
   /** One source-file excerpt sampled into the user prompt. */
-  public record FileSample(String path, String lang, String content) {}
+  public record FileSample(
+      String path,
+      String lang,
+      String content,
+      List<com.navneet.executespec.reviewjob.ReviewEvidenceScope.LineRange> visibleRanges) {
+    public FileSample {
+      visibleRanges = visibleRanges == null ? List.of() : List.copyOf(visibleRanges);
+    }
+
+    public FileSample(String path, String lang, String content) {
+      this(path, lang, content, List.of());
+    }
+  }
 
   /**
    * RR-1685 — whether the whole-repository walk that produced {@code fileCount} / {@code totalLoc}
@@ -528,6 +541,7 @@ public class CodeReviewAgent {
       /** RR-1685 — provenance of {@code fileCount}/{@code totalLoc}; null means unknown. */
       ScanCoverage scanCoverage,
       List<StaticFinding> staticFindings,
+      SemgrepRunner.EvidenceStatus staticEvidence,
       List<FileSample> fileSamples,
       String provider,
       String model,

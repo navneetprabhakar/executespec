@@ -1,3 +1,5 @@
+import {useSessionGeneration} from '@/hooks/useSessionGeneration';
+import {actorStorageKey} from '@/lib/actorStorage';
 import {useCallback, useEffect, useState} from 'react';
 import {useNavigate} from 'react-router-dom';
 import * as api from '@/lib/api';
@@ -105,12 +107,18 @@ function DecisionRow({
 }
 
 export default function ConsoleDecisions() {
+  const generation = useSessionGeneration();
+  const actorKey = useAuthStore((state) => actorStorageKey(state.user));
+  return <ActorDecisions key={`${generation}:${actorKey}`} actorKey={actorKey} />;
+}
+
+function ActorDecisions({actorKey}: {actorKey: string}) {
   const [runs, setRuns] = useState<api.RunSummary[]>([]);
   const [gate, setGate] = useState<api.RunSummary[]>([]);
   const [prPending, setPrPending] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
-  const [skips, setSkips] = useState<DecisionSkip[]>(() => loadSkips());
+  const [skips, setSkips] = useState<DecisionSkip[]>(() => loadSkips(Date.now(), actorKey));
   const [showSkipped, setShowSkipped] = useState(false);
 
   const load = useCallback(() => {
@@ -172,8 +180,8 @@ export default function ConsoleDecisions() {
 
   const rowSkipProps = (runId: string) => ({
     skipped: skippedSet.has(runId),
-    onSkip: (id: string) => setSkips(skipDecision(id)),
-    onUnskip: (id: string) => setSkips(unskipDecision(id)),
+    onSkip: (id: string) => setSkips(skipDecision(id, Date.now(), actorKey)),
+    onUnskip: (id: string) => setSkips(unskipDecision(id, Date.now(), actorKey)),
   });
 
   return (

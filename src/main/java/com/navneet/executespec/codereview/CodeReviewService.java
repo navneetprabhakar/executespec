@@ -30,6 +30,7 @@ import com.navneet.executespec.codereview.entity.CodeReviewIssue;
 import com.navneet.executespec.codereview.entity.CodeReviewScan;
 import com.navneet.executespec.codereview.repository.CodeReviewIssueRepository;
 import com.navneet.executespec.codereview.repository.CodeReviewScanRepository;
+import com.navneet.executespec.cost.ReviewUsageProjection;
 import com.navneet.executespec.cost.RunCostTracker;
 import com.navneet.executespec.executioncontext.LlmExecutionPolicyFactory;
 import com.navneet.executespec.executioncontext.LlmExecutionReference;
@@ -119,6 +120,7 @@ public class CodeReviewService {
   private final CodeReviewAgent agent;
   private final WorkspaceInitService workspaceInitService;
   private final RunCostTracker costTracker;
+  private final ReviewUsageProjection usageProjection;
   private final SseBroadcaster broadcaster;
   private final ProjectRepoRepository projectRepoRepo;
   private final GitHubRepoService github;
@@ -157,13 +159,15 @@ public class CodeReviewService {
       ProjectRepository projectRepository,
       AppUserRepository appUserRepository,
       ObjectMapper objectMapper,
-      GeneratedSecretScanner secretScanner) {
+      GeneratedSecretScanner secretScanner,
+      ReviewUsageProjection usageProjection) {
     this.scanRepo = scanRepo;
     this.issueRepo = issueRepo;
     this.semgrep = semgrep;
     this.agent = agent;
     this.workspaceInitService = workspaceInitService;
     this.costTracker = costTracker;
+    this.usageProjection = usageProjection;
     this.broadcaster = broadcaster;
     this.projectRepoRepo = projectRepoRepo;
     this.github = github;
@@ -212,7 +216,8 @@ public class CodeReviewService {
         null,
         null,
         new ObjectMapper(),
-        new GeneratedSecretScanner());
+        new GeneratedSecretScanner(),
+        null);
   }
 
   /** No service-owned queue remains; retained as a no-op for source compatibility. */
@@ -553,7 +558,7 @@ public class CodeReviewService {
         RunEvent.log(
             channel,
             "scan",
-            staticResult.available()
+            staticResult.evidenceStatus() == SemgrepRunner.EvidenceStatus.COMPLETE
                 ? ("✓ Semgrep: "
                     + staticCount
                     + " findings across "
@@ -561,9 +566,11 @@ public class CodeReviewService {
                     + " files in "
                     + staticResult.durationMs()
                     + "ms")
-                : ("⚠ Semgrep unavailable ("
+                : ("⚠ Semgrep evidence "
+                    + staticResult.evidenceStatus()
+                    + " ("
                     + staticResult.unavailableReason()
-                    + ") — continuing with LLM-only pass")));
+                    + ") — continuing with qualified LLM pass")));
 
     // 3. LLM_RUNNING — augmentation pass
     requireStatusUpdate(reviewJobStore.updateCodeReviewStatus(lease, "LLM_RUNNING"));
@@ -614,6 +621,7 @@ public class CodeReviewService {
             // lower bound instead of asserting it as the repository's size.
             .scanCoverage(samples.coverage())
             .staticFindings(staticForAgent)
+            .staticEvidence(staticResult.evidenceStatus())
             .fileSamples(samples.samples())
             .provider(
                 confirmedProvider == null
@@ -660,7 +668,10 @@ public class CodeReviewService {
             result.totalFiles(),
             result.totalLoc(),
             result.coverage(),
-            result.durationMs());
+            result.durationMs(),
+            usageProjection == null
+                ? ReviewUsageProjection.Totals.unknown()
+                : usageProjection.forJob(lease.job()));
     if (!reviewJobStore.complete(lease)) throw new ReviewBackgroundJobStore.LeaseFencedException();
     String channel = "code-review-" + lease.job().subjectId();
     broadcaster.emit(
@@ -742,7 +753,8 @@ public class CodeReviewService {
       int totalFiles,
       int totalLoc,
       CodeReviewAgent.ScanCoverage coverage,
-      long durationMs) {
+      long durationMs,
+      ReviewUsageProjection.Totals usage) {
     CodeReviewScan row = scanRepo.findById(scanId).orElse(null);
     if (row == null) {
       log.warn("CodeReview row {} vanished mid-scan", scanId);
@@ -763,10 +775,9 @@ public class CodeReviewService {
     row.setFailureReason(null);
 
     // Cost attribution
-    var snap = costTracker.snapshot("code-review-" + scanId);
-    row.setCostUsd(snap.costUsd());
-    row.setTotalInputTokens((long) snap.inputTokens());
-    row.setTotalOutputTokens((long) snap.outputTokens());
+    row.setCostUsd(usage.costUsd());
+    row.setTotalInputTokens(usage.inputTokens());
+    row.setTotalOutputTokens(usage.outputTokens());
 
     // Persist issues — drop-and-replace so re-runs are clean.
     issueRepo.deleteAll(issueRepo.findByScanIdOrderBySeverityAscFilePathAscLineStartAsc(scanId));
@@ -835,14 +846,13 @@ public class CodeReviewService {
 
     // Render markdown report — chat surface + download endpoint use this verbatim.
     row.setReportMarkdown(
-        CodeReviewMarkdownRenderer.render(row, agentResult, persisted, droppedKeys.size()));
+        CodeReviewMarkdownRenderer.render(
+            row, agentResult, persisted, droppedKeys.size(), staticResult.evidenceStatus()));
     scanRepo.save(row);
 
     // RR-440 — free the cost-tracker per-scan bucket only AFTER the durable result/cost rows
-    // commit. finalizeRun removes the in-memory bucket; running it inside the transaction meant a
-    // commit failure (deadlock, constraint, outage) rolled back the persisted cost while the
-    // bucket was already gone, so a retry would publish zero spend even though provider cost
-    // occurred. Deferring to afterCommit keeps the bucket intact for a retry on rollback.
+    // commit. The local bucket is retired only for housekeeping; durable replay reads canonical
+    // attempt evidence and never depends on this JVM's accumulated state.
     finalizeCostBucketAfterCommit("code-review-" + scanId);
 
     return new CodeReviewSummary(
@@ -850,10 +860,8 @@ public class CodeReviewService {
   }
 
   /**
-   * RR-440 — release the transient cost bucket after the surrounding transaction commits, so a
-   * rollback leaves the bucket intact for the retry to re-snapshot. Falls back to an immediate free
-   * only when no transaction is active (the focused-test path), where there is nothing to roll
-   * back.
+   * Retire the local cost bucket after commit. Canonical usage remains authoritative on rollback
+   * and staged-result replay. Without a transaction (focused tests), retire immediately.
    */
   void finalizeCostBucketAfterCommit(String costRunId) {
     if (org.springframework.transaction.support.TransactionSynchronizationManager
@@ -1019,7 +1027,8 @@ public class CodeReviewService {
                 excerpt.content(),
                 scoreFile(relStr, excerpt.content()) + (hotPaths.contains(relStr) ? 50 : 0),
                 sequence++,
-                excerpt.disclosure());
+                excerpt.disclosure(),
+                excerpt.visibleRanges());
         best.add(candidate);
         if (best.size() > MAX_FILES_IN_PROMPT) best.poll();
       }
@@ -1035,7 +1044,8 @@ public class CodeReviewService {
             .thenComparing(Comparator.comparingLong(FileMeta::sequence)));
     List<CodeReviewAgent.FileSample> samples = new ArrayList<>(picked.size());
     for (FileMeta m : picked) {
-      samples.add(new CodeReviewAgent.FileSample(m.path(), m.lang(), m.content()));
+      samples.add(
+          new CodeReviewAgent.FileSample(m.path(), m.lang(), m.content(), m.visibleRanges()));
     }
     auditDisclosure(auditKey, picked);
     return new SampleResult(
@@ -1098,7 +1108,11 @@ public class CodeReviewService {
    * server-log-only descriptor of exactly what was retained (RR-435 — {@code disclosure} feeds the
    * audit line, never the prompt).
    */
-  record FileExcerpt(String content, int lineCount, String disclosure) {}
+  record FileExcerpt(
+      String content,
+      int lineCount,
+      String disclosure,
+      List<com.navneet.executespec.reviewjob.ReviewEvidenceScope.LineRange> visibleRanges) {}
 
   /**
    * Stream one candidate file, retaining at most {@link #MAX_BYTES_PER_FILE} characters while
@@ -1110,6 +1124,7 @@ public class CodeReviewService {
   private FileExcerpt readBoundedHead(Path p) throws IOException {
     StringBuilder head = new StringBuilder();
     int lines = 0;
+    int lastCompleteLine = 0;
     boolean truncated = false;
     try (var reader =
         new java.io.BufferedReader(
@@ -1124,6 +1139,7 @@ public class CodeReviewService {
         }
         if (lines > 1) head.append('\n');
         head.append(line);
+        if (head.length() <= MAX_BYTES_PER_FILE) lastCompleteLine = lines;
       }
     }
     if (head.length() > MAX_BYTES_PER_FILE) {
@@ -1131,10 +1147,17 @@ public class CodeReviewService {
       truncated = true;
     }
     if (truncated) head.append("\n\n…(truncated)\n");
-    int lastLine = truncated ? countLines(head) : lines;
-    String descriptor = lines == 0 ? "HEAD (empty)" : "HEAD L1-" + Math.max(1, lastLine);
+    String descriptor =
+        lastCompleteLine == 0 ? "HEAD (no complete lines)" : "HEAD L1-" + lastCompleteLine;
     return new FileExcerpt(
-        secretScanner.redactRecognizedSecrets(head.toString()), lines, descriptor);
+        secretScanner.redactRecognizedSecrets(head.toString()),
+        lines,
+        descriptor,
+        lastCompleteLine == 0
+            ? List.of()
+            : List.of(
+                new com.navneet.executespec.reviewjob.ReviewEvidenceScope.LineRange(
+                    1, lastCompleteLine)));
   }
 
   /**
@@ -1197,15 +1220,16 @@ public class CodeReviewService {
               .append("] …\n");
         }
         body.append(lineNo).append(": ").append(line).append('\n');
-        regionEnd = lineNo;
+        if (body.length() <= MAX_BYTES_PER_FILE) regionEnd = lineNo;
         // Close the region descriptor when this is the last line of the current window.
         if (lineNo == merged.get(idx)[1]) {
-          included.add(new int[] {regionStart, regionEnd});
+          if (regionEnd >= regionStart) included.add(new int[] {regionStart, regionEnd});
           regionStart = null;
         }
       }
     }
-    if (regionStart != null) included.add(new int[] {regionStart, regionEnd});
+    if (regionStart != null && regionEnd >= regionStart)
+      included.add(new int[] {regionStart, regionEnd});
     if (body.length() > MAX_BYTES_PER_FILE) {
       body.setLength(MAX_BYTES_PER_FILE);
       capped = true;
@@ -1217,15 +1241,14 @@ public class CodeReviewService {
             : included.stream().map(r -> "L" + r[0] + "-" + r[1]).collect(Collectors.joining(","));
     if (capped) descriptor = descriptor + "(+truncated)";
     return new FileExcerpt(
-        secretScanner.redactRecognizedSecrets(body.toString()), totalLines, descriptor);
-  }
-
-  /** Count newline-delimited lines in an already-built buffer (for a truncated head descriptor). */
-  private static int countLines(CharSequence s) {
-    if (s.length() == 0) return 0;
-    int lines = 1;
-    for (int i = 0; i < s.length(); i++) if (s.charAt(i) == '\n') lines++;
-    return lines;
+        secretScanner.redactRecognizedSecrets(body.toString()),
+        totalLines,
+        descriptor,
+        included.stream()
+            .map(
+                r ->
+                    new com.navneet.executespec.reviewjob.ReviewEvidenceScope.LineRange(r[0], r[1]))
+            .toList());
   }
 
   /** Skip rule for files we don't want walking into the prompt OR the LOC count. */
@@ -1395,7 +1418,13 @@ public class CodeReviewService {
    * selection reproduces the ordering the old full-list stable sort produced.
    */
   record FileMeta(
-      String path, String lang, String content, int score, long sequence, String disclosure) {}
+      String path,
+      String lang,
+      String content,
+      int score,
+      long sequence,
+      String disclosure,
+      List<com.navneet.executespec.reviewjob.ReviewEvidenceScope.LineRange> visibleRanges) {}
 
   record SampleResult(
       List<CodeReviewAgent.FileSample> samples,

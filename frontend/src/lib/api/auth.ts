@@ -1,3 +1,4 @@
+import {refreshSession} from './transport';
 import {
   AuthUser,
   LoginResponse,
@@ -25,7 +26,7 @@ export const authLogout = () => req<void>('/auth/logout', {method: 'DELETE'});
  * Used by the OAuth callback page: the backend no longer places any credential in the redirect URL
  * (RR-130 / RR-1334), it sets the refresh cookie and lets the SPA rotate it here.
  */
-export const authRefreshSession = () => req<LoginResponse>('/auth/refresh', {method: 'POST'});
+export const authRefreshSession = () => refreshSession();
 
 export const getMyPermissions = () =>
   req<import('@/hooks/useTierPermissions').TierPermissions>('/auth/me/permissions');

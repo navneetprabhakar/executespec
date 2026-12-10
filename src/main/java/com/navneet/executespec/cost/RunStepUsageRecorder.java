@@ -772,8 +772,11 @@ public class RunStepUsageRecorder {
 
   private static Map<String, Object> safeUsageMetadata(
       ChatResponse response, RunCostTracker.CallUsage usage) {
-    if (response == null || response.getMetadata() == null) return null;
+    if (response == null) return null; // Capability/cache operations have their own usage contract.
     Map<String, Object> safe = new LinkedHashMap<>();
+    safe.put("usage_reported", UsageAvailability.reported(response) ? 1 : 0);
+    if (usage != null) safe.put("accounted_cost_usd", usage.costUsd());
+    if (response.getMetadata() == null) return Map.copyOf(safe);
     putNumber(
         safe, "cache_read_input_tokens", response.getMetadata().get("cache_read_input_tokens"));
     putNumber(
@@ -790,8 +793,7 @@ public class RunStepUsageRecorder {
         safe,
         "provider_upstream_cost_usd",
         response.getMetadata().get("provider_upstream_cost_usd"));
-    if (usage != null) safe.put("accounted_cost_usd", usage.costUsd());
-    return safe.isEmpty() ? null : Map.copyOf(safe);
+    return Map.copyOf(safe);
   }
 
   private static void putNumber(Map<String, Object> target, String key, Object value) {

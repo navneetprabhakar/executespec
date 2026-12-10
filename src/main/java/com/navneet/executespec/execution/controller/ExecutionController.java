@@ -78,6 +78,7 @@ public class ExecutionController {
   private final SolutionExecutionService solutionExecService;
   private final SseBroadcaster broadcaster;
   private final JwtUtil jwtUtil;
+  private final com.navneet.executespec.sse.SseSubscriptionAccess subscriptionAccess;
   private final com.navneet.executespec.repo.GitHubRepoService gitHubRepoService;
   private final com.navneet.executespec.auth.repository.AppUserRepository appUserRepo;
 
@@ -378,17 +379,21 @@ public class ExecutionController {
       @PathVariable String id,
       @RequestParam(required = false) String token,
       @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
-      @AuthenticationPrincipal AppUserDetails principal) {
+      @AuthenticationPrincipal AppUserDetails principal,
+      @RequestHeader(value = "Authorization", required = false) String authorization) {
     String channel = SSE_RESOURCE_PREFIX + id;
-    if (token != null && !token.isBlank()) {
-      String userId = jwtUtil.validateSseToken(token, channel);
-      if (userId != null) return broadcaster.subscribe(channel, lastEventId);
-    }
-    if (principal == null) {
-      throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Valid SSE token or JWT required");
-    }
-    requireRunAccess(id, principal);
-    return broadcaster.subscribe(channel, lastEventId);
+    Runnable accessCheck =
+        subscriptionAccess.authorize(
+            token,
+            authorization,
+            channel,
+            "/api/executions/" + id + "/events",
+            principal,
+            current -> {
+              requireFeatureEnabled(current);
+              requireRunAccess(id, current);
+            });
+    return broadcaster.subscribe(channel, lastEventId, accessCheck);
   }
 
   private AppUser requireFeatureEnabled(AppUserDetails principal) {

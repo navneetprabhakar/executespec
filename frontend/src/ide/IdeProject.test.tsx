@@ -184,3 +184,28 @@ describe('IdeProject brownfield compose contract', () => {
     );
   });
 });
+
+it.each(['pending', 'failed'])(
+  'blocks submission when the current repository boundary is %s',
+  async (state) => {
+    api.getProjectRepos.mockImplementation(() =>
+      state === 'pending' ? new Promise(() => {}) : Promise.reject(new Error('synthetic outage')),
+    );
+    await renderProject();
+    const textarea = host.querySelector('textarea');
+    if (!textarea) throw new Error('Missing composer');
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      if (!setter) throw new Error('Missing textarea setter');
+      setter.call(textarea, 'Fix the linked repository');
+      textarea.dispatchEvent(new Event('input', {bubbles: true}));
+    });
+    const start = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Start work',
+    );
+    if (!start) throw new Error('Missing Start work button');
+    expect(start.disabled).toBe(true);
+    await act(async () => start.click());
+    expect(api.createRun).not.toHaveBeenCalled();
+  },
+);

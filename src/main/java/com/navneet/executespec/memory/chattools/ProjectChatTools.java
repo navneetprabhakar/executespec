@@ -1136,7 +1136,10 @@ public class ProjectChatTools {
           out.put("criticalOpen", critical);
           out.put("majorOpen", major);
           out.put(
-              "reportMarkdown", scan.getReportMarkdown() == null ? "" : scan.getReportMarkdown());
+              "reportMarkdown",
+              com.navneet.executespec.codereview.CodeReviewReportVisibility.forViewer(
+                  scan.getReportMarkdown() == null ? "" : scan.getReportMarkdown(),
+                  CostVisibilityPolicy.canViewRawCost(ctx.principal(), ctx.hostOrgId())));
           if (scan.getFinishedAt() != null) out.put("finishedAt", scan.getFinishedAt().toString());
           return out;
         });

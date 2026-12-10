@@ -130,3 +130,12 @@ an already-acknowledged pre-V348 report retains its exact historical spelling, i
 validated by trimmed case-insensitive `BREAKING`, and remains exact-cross-bound.
 APPROVE produces `APPROVAL_RESUMING` + READY for the leased dispatcher, while REJECT remains distinct
 from pre-approval CANCEL. `requirement.ir.gate.mode` remains `LEGACY`.
+
+## Final synthesis failure boundary (2026-12-10)
+
+Final synthesis runs the pre-round and policy/lease guard outside its recoverable provider
+failure catch. Wrapped terminal-control failures are rethrown through `LlmFailurePolicy`,
+so cancellation/authority denial cannot become a normal `done` response at this seam.
+Only the provider request is inside the fallback catch: output/sink failures propagate.
+Ordinary final provider failures retain the existing explanatory token and completion behavior.
+This does not qualify database settlement or repair independent stream-runner lifecycle gaps.

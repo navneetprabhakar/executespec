@@ -65,4 +65,46 @@ class RunAccessGuardProjectMemberTest {
     run.setCreatedByUserId("host-user");
     return run;
   }
+
+  @Test
+  void missingMembershipDoesNotGrantOrgWideRead() {
+    AppUser user = AppUser.builder().id("outsider").globalRole("USER").orgId("host-org").build();
+    assertThrows(
+        ResponseStatusException.class,
+        () -> guard.assertAccess(projectRun(), new AppUserDetails(user, null)));
+  }
+
+  @Test
+  void missingMembershipPreservesOwnerAccess() {
+    AppUser user = AppUser.builder().id("host-user").globalRole("USER").orgId("old-org").build();
+    assertDoesNotThrow(() -> guard.assertAccess(projectRun(), new AppUserDetails(user, null)));
+  }
+
+  @Test
+  void unknownRoleDoesNotGrantOrgWideRead() {
+    AppUser user = AppUser.builder().id("outsider").globalRole("USER").orgId("host-org").build();
+    var member =
+        com.navneet.executespec.auth.entity.OrgMember.builder()
+            .userId("outsider")
+            .orgId("host-org")
+            .orgRole("GUEST")
+            .build();
+    assertThrows(
+        ResponseStatusException.class,
+        () -> guard.assertAccess(projectRun(), new AppUserDetails(user, member)));
+  }
+
+  @Test
+  void recognizedRolesRetainOrgReadAccess() {
+    AppUser user = AppUser.builder().id("member").globalRole("USER").orgId("host-org").build();
+    for (String role : java.util.List.of("DEVELOPER", "ORG_ADMIN", "BILLING_ADMIN")) {
+      var member =
+          com.navneet.executespec.auth.entity.OrgMember.builder()
+              .userId("member")
+              .orgId("host-org")
+              .orgRole(role)
+              .build();
+      assertDoesNotThrow(() -> guard.assertAccess(projectRun(), new AppUserDetails(user, member)));
+    }
+  }
 }

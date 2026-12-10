@@ -105,3 +105,12 @@ The load balancer must strip/replace inbound forwarding headers and prevent dire
 
 - Scheduled cleanup job that flips PENDING invites past `expires_at` to EXPIRED (today the read path checks expiry on accept; a sweeper would keep the table tidy for analytics).
 - Per-tier monthly invite cap (today: paid-tier is the only gate; structure is in place to add a count).
+
+## Review report cost visibility (2026-12-10, B27)
+
+`CodeReviewReportVisibility` masks the generated billing footer for non-billing readers in
+detail/latest JSON, Markdown downloads, Project Chat and public shares. The existing owning-org
+`CostVisibilityPolicy` governs authenticated output; public share links grant no billing role.
+Authorized billing output, unrelated report content and API field shapes are preserved. Stored
+legacy reports receive the same footer transformation at read time. Existing access and credential
+publication checks remain in place.

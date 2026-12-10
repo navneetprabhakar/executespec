@@ -34,8 +34,8 @@ public class LlmUsageAuditService {
 
   private static final String RESOLVED_CTE =
       """
-WITH resolved AS (
-  SELECT i.physical_attempt_id AS id,
+WITH resolved_identity AS NOT MATERIALIZED (
+  SELECT i.physical_attempt_id AS id, i.started_at,
          COALESCE(u.created_at, i.started_at) AS created_at,
          i.llm_execution_context_id,
          i.correlation_id,
@@ -87,7 +87,8 @@ WITH resolved AS (
          COALESCE(turn_row.session_id, session_direct.id, session_source.id)
            AS resolved_session_id,
          CASE
-           WHEN u.attempt_status = 'SUCCESS' AND u.cost_usd >= 0 THEN u.cost_usd::numeric
+           WHEN u.attempt_status = 'SUCCESS' THEN
+             CASE WHEN %s THEN u.cost_usd::numeric ELSE NULL END
            WHEN jsonb_typeof(u.provider_usage_raw_json->'provider_upstream_cost_usd') = 'number'
                 AND (u.provider_usage_raw_json->>'provider_upstream_cost_usd')::numeric >= 0
              THEN (u.provider_usage_raw_json->>'provider_upstream_cost_usd')::numeric
@@ -116,9 +117,12 @@ WITH resolved AS (
     ON session_direct.id = i.run_id AND session_direct.org_id = i.org_id
   LEFT JOIN agent_session session_source
     ON session_source.id = i.source_id AND session_source.org_id = i.org_id
-  WHERE i.org_id = ? AND i.started_at >= ? AND i.started_at < ?
+  WHERE i.org_id = ?
+), resolved AS (
+  SELECT * FROM resolved_identity WHERE started_at >= ? AND started_at < ?
 )
-""";
+"""
+          .formatted(SuccessfulCostEvidence.SQL_KNOWN);
 
   private final JdbcTemplate jdbc;
 
@@ -384,12 +388,23 @@ LIMIT ? OFFSET ?
 SELECT COALESCE(SUM(b.ledger_cost), 0) AS ledger_cost,
        COALESCE(SUM(r.actual_cost_usd), 0) AS run_cost,
        COUNT(*) FILTER (WHERE r.actual_cost_usd IS NOT NULL) AS comparable_records,
-       COUNT(*) FILTER (WHERE r.actual_cost_usd IS NULL) AS missing_records,
+       COUNT(*) FILTER (WHERE r.actual_cost_usd IS NULL OR
+         EXISTS (SELECT 1 FROM resolved_identity whole
+          WHERE whole.resolved_run_id=b.run_id
+            AND (whole.started_at < ? OR whole.started_at >= ?))) AS missing_records,
+       COUNT(*) FILTER (WHERE %s) AS identity_mismatches,
        COALESCE(SUM(b.unknown_cost_attempts), 0) AS unknown_cost_attempts
 FROM by_run b
 LEFT JOIN pipeline_run r ON r.run_id = b.run_id AND r.org_id = ?
-""",
-            append(range(query), query.orgId()));
+"""
+                    .formatted(
+                        LlmUsageReconciliation.costMismatchSql(
+                            "b.ledger_cost", "r.actual_cost_usd")),
+            append(
+                range(query),
+                Timestamp.from(query.fromInclusive()),
+                Timestamp.from(query.toExclusive()),
+                query.orgId()));
     UsageSide ledger = new UsageSide(decimal(row, "ledger_cost"), 0, 0, 0, 0, 0);
     UsageSide runs = new UsageSide(decimal(row, "run_cost"), 0, 0, 0, 0, 0);
     return LlmUsageReconciliation.calculate(
@@ -403,9 +418,10 @@ LEFT JOIN pipeline_run r ON r.run_id = b.run_id AND r.org_id = ?
         longValue(row, "unknown_cost_attempts"),
         false,
         "Canonical known attempt cost matches pipeline_run.actual_cost_usd.",
-        "A run total is missing or a failed provider attempt has unreported cost; known cost is a"
-            + " lower bound.",
-        "No pipeline runs with recorded cost occurred in this report window.");
+        "A run total is missing, the window contains only part of a run, or cost is unknown; known"
+            + " cost is a lower bound.",
+        "No pipeline runs with recorded cost occurred in this report window.",
+        longValue(row, "identity_mismatches"));
   }
 
   private ReconciliationResult reconcileManagedEvents(LlmUsageAuditQuery query) {
@@ -414,7 +430,8 @@ LEFT JOIN pipeline_run r ON r.run_id = b.run_id AND r.org_id = ?
             """
 WITH ledger AS (
   SELECT u.id, u.input_tokens, u.output_tokens, u.reasoning_tokens,
-         u.cache_read_tokens, u.cache_write_tokens, u.cost_usd::numeric AS cost_usd
+         u.cache_read_tokens, u.cache_write_tokens,
+         CASE WHEN %s THEN u.cost_usd::numeric ELSE NULL END AS cost_usd
   FROM run_step_usage u
   WHERE u.org_id = ? AND u.created_at >= ? AND u.created_at < ?
     AND u.attempt_status = 'SUCCESS' AND u.key_source = 'PLATFORM'
@@ -477,9 +494,19 @@ SELECT COALESCE(SUM(p.cost_usd), 0) AS ledger_cost,
        COALESCE(SUM(p.managed_cache_write_tokens), 0) AS managed_cache_write_tokens,
        COUNT(*) FILTER (WHERE NOT p.ledger_only AND NOT p.managed_only) AS comparable_records,
        COUNT(*) FILTER (WHERE p.ledger_only) AS missing_records,
-       COUNT(*) FILTER (WHERE p.managed_only) AS comparison_only_records
+       COUNT(*) FILTER (WHERE p.managed_only) AS comparison_only_records,
+       COUNT(*) FILTER (WHERE NOT p.managed_only AND p.cost_usd IS NULL) AS unknown_cost_attempts,
+       COUNT(*) FILTER (WHERE NOT p.managed_only AND NOT p.ledger_only AND (
+         %s OR p.input_tokens IS DISTINCT FROM p.managed_input_tokens
+         OR p.output_tokens IS DISTINCT FROM p.managed_output_tokens
+         OR p.reasoning_tokens IS DISTINCT FROM p.managed_reasoning_tokens
+         OR p.cache_read_tokens IS DISTINCT FROM p.managed_cache_read_tokens
+         OR p.cache_write_tokens IS DISTINCT FROM p.managed_cache_write_tokens)) AS identity_mismatches
 FROM paired p
-""",
+"""
+                .formatted(
+                    SuccessfulCostEvidence.SQL_KNOWN,
+                    LlmUsageReconciliation.costMismatchSql("p.cost_usd", "p.managed_cost_usd")),
             query.orgId(),
             Timestamp.from(query.fromInclusive()),
             Timestamp.from(query.toExclusive()),
@@ -511,12 +538,13 @@ FROM paired p
         longValue(row, "comparable_records"),
         longValue(row, "missing_records"),
         longValue(row, "comparison_only_records"),
-        0,
+        longValue(row, "unknown_cost_attempts"),
         true,
         "Platform-key canonical attempts match managed-AI event cost and token totals.",
         "Some platform-key attempts have no comparable managed-AI event, or vice versa; this can"
             + " mean an unmanaged tier/model or a ledger gap.",
-        "Neither comparable platform-key attempts nor managed-AI events exist in this window.");
+        "Neither comparable platform-key attempts nor managed-AI events exist in this window.",
+        longValue(row, "identity_mismatches"));
   }
 
   private UsageRollup rollup(Map<String, Object> row) {

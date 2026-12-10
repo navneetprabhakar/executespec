@@ -1,3 +1,4 @@
+import {observeSession} from '@/lib/authSession';
 import {create} from 'zustand';
 
 export type SseConnectionStatus =
@@ -64,3 +65,14 @@ export const useSseStore = create<SseStore>((set) => ({
   clearEntries: () => set({entries: [], replayNotice: null}),
   bumpFileWrittenTick: () => set({fileWrittenTickAt: Date.now()}),
 }));
+
+observeSession((_token, identityChanged) => {
+  if (!identityChanged) return;
+  useSseStore.setState({
+    status: 'DISCONNECTED',
+    entries: [],
+    currentRunId: null,
+    replayNotice: null,
+    fileWrittenTickAt: 0,
+  });
+});

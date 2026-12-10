@@ -1,3 +1,4 @@
+import {beginSessionTransition} from '@/lib/authSession';
 import {act} from 'react';
 import {createRoot, type Root} from 'react-dom/client';
 import {createElement} from 'react';
@@ -201,5 +202,63 @@ describe('useSse — terminal stream closure', () => {
     expect(source.closed).toBe(true);
     expect(useSseStore.getState().status).toBe('DISCONNECTED');
     expect(FakeEventSource.instances).toHaveLength(1);
+  });
+});
+
+describe('SSE history ownership', () => {
+  it('discards old-run history after navigation', async () => {
+    let resolve!: (messages: Awaited<ReturnType<typeof api.getMessages>>) => void;
+    vi.mocked(api.getMessages).mockImplementationOnce(
+      () =>
+        new Promise((yes) => {
+          resolve = yes;
+        }),
+    );
+    await act(async () => {
+      root.render(createElement(Harness, {runId: 'old-run'}));
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      root.render(createElement(Harness, {runId: 'new-run'}));
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      resolve([
+        {
+          fromAgent: 'worker',
+          contentSummary: 'old-private-history',
+          sentAt: '2026-12-10T00:00:00Z',
+        },
+      ] as Awaited<ReturnType<typeof api.getMessages>>);
+      await flushMicrotasks();
+    });
+    expect(useSseStore.getState().currentRunId).toBe('new-run');
+    expect(JSON.stringify(useSseStore.getState().entries)).not.toContain('old-private-history');
+  });
+
+  it('closes a live stream and ignores late messages on identity transition', async () => {
+    vi.stubGlobal('localStorage', {removeItem: vi.fn()});
+    try {
+      await act(async () => {
+        root.render(createElement(Harness, {runId: 'old-actor-run'}));
+        await flushMicrotasks();
+      });
+      const source = FakeEventSource.instances[0];
+      await act(async () => {
+        beginSessionTransition();
+        source.onmessage?.({
+          data: JSON.stringify({type: 'LOG', payload: 'old-actor-secret'}),
+          lastEventId: '1',
+        } as MessageEvent);
+        source.onerror?.();
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(source.closed).toBe(true);
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(useSseStore.getState().entries).toEqual([]);
+      expect(useSseStore.getState().currentRunId).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

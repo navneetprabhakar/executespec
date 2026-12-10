@@ -1,5 +1,6 @@
 import {ExternalLink} from 'lucide-react';
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
+import {useSessionGeneration} from '@/hooks/useSessionGeneration';
 import {useNavigate} from 'react-router-dom';
 import {Button} from '@/signal/components/Primitives';
 import * as api from '@/lib/api';
@@ -16,47 +17,78 @@ import * as api from '@/lib/api';
  * the styling between the two chromes so each stays native.
  */
 export function PrCommentInbox({runId, variant}: {runId: string; variant: 'signal' | 'ide'}) {
+  const generation = useSessionGeneration();
+  return <ScopedPrCommentInbox key={`${generation}:${runId}`} runId={runId} variant={variant} />;
+}
+
+function ScopedPrCommentInbox({runId, variant}: {runId: string; variant: 'signal' | 'ide'}) {
   const navigate = useNavigate();
   const [comments, setComments] = useState<api.PrCommentInboxDto[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [reload, setReload] = useState(0);
+  const active = useRef(false);
+  const actionPending = useRef(false);
 
   useEffect(() => {
     let off = false;
+    active.current = true;
+    setError('');
     api
       .getPrComments(runId)
       .then((c) => {
         if (!off) setComments(c);
       })
       .catch(() => {
-        if (!off) setComments([]);
+        if (!off) setError('Review comments could not be loaded.');
       });
     return () => {
       off = true;
+      active.current = false;
     };
-  }, [runId]);
+  }, [runId, reload]);
 
   async function dismiss(rowId: number) {
+    if (!active.current || actionPending.current) return;
+    actionPending.current = true;
     setBusy(true);
+    setError('');
     try {
       await api.dismissPrComment(runId, rowId);
-      setComments(await api.getPrComments(runId));
+      if (!active.current) return;
+      const next = await api.getPrComments(runId);
+      if (active.current) setComments(next);
     } catch {
-      /* keep last state on failure */
+      if (active.current)
+        setError('The comment could not be dismissed. Retry to reconcile its status.');
     } finally {
-      setBusy(false);
+      actionPending.current = false;
+      if (active.current) setBusy(false);
     }
   }
   async function fix(rowId: number) {
+    if (!active.current || actionPending.current) return;
+    actionPending.current = true;
     setBusy(true);
+    setError('');
     try {
       const r = await api.applyPrComment(runId, rowId);
-      navigate(`/live/${r.applyRunId}`);
+      if (active.current) navigate(`/live/${r.applyRunId}`);
     } catch {
-      setBusy(false);
+      if (active.current)
+        setError('The fix outcome could not be confirmed. Reload comments before retrying.');
+      actionPending.current = false;
+      if (active.current) setBusy(false);
     }
   }
 
   const pending = (comments ?? []).filter((c) => c.status === 'PENDING');
+  if (error)
+    return (
+      <div role='alert'>
+        {error} <button onClick={() => setReload((n) => n + 1)}>Reload comments</button>
+      </div>
+    );
   if (comments === null || pending.length === 0) return null;
 
   const meta = (c: api.PrCommentInboxDto) =>

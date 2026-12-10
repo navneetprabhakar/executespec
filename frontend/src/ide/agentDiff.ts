@@ -9,6 +9,7 @@ const INLINE_DIFF_MAX_LINES = 2_500;
 /** Pure bounded diff shaping for the chat preview and contract tests. */
 export function boundedInlineDiff(payload: api.FileDiffPayload): {
   lines: DiffLine[];
+  content: string;
   truncated: boolean;
   note: string;
 } {
@@ -51,6 +52,7 @@ export function boundedInlineDiff(payload: api.FileDiffPayload): {
           : `Diff truncated to ${INLINE_DIFF_MAX_LINES.toLocaleString()} lines. Open Changed files for the full result.`;
   return {
     lines: lines.slice(0, INLINE_DIFF_MAX_LINES),
+    content: headLines,
     truncated,
     note,
   };

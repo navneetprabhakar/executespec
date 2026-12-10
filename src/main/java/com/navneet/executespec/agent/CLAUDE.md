@@ -399,3 +399,35 @@ validation-v3 graph gate. Empty/missing-task native payloads enter the existing 
 schema retry (`planner.outline.schema-repair`); a second empty result fails planning without scope
 collapse or entering a coherence patcher that cannot create tasks. Provider/auth/timeouts remain
 outside schema retry.
+
+## Provider failure classification (2026-12-10)
+
+`LlmFailurePolicy` owns the shared terminal-control distinction used by router retry and final
+chat synthesis. Cancellation, interruption (excluding socket timeout), provider-start fences,
+execution authority, BYOK context and projected budget denial are terminal even when wrapped.
+Retry uses typed HTTP status (429/5xx), Spring AI transient failures and transport failures;
+arbitrary exception text does not authorize another attempt. Existing dispatch admission,
+retry limits and route policies still apply. Tests use typed provider faults.
+
+### Gemini continuation and terminalization repair (2026-12-10)
+
+Opaque Gemini function-call signatures now travel on the originating AssistantMessage, with an
+exact requested-model key, through GeminiContinuation. A singleton tool-ID cache is no longer an
+authority for a later message. Unsigned messages and a different model receive no signature.
+Explicit context caching is separate and unchanged. Empty HTTP 200 bodies are handled inside the
+post-transport failure recorder, so a prepared attempt receives a failure terminal call without
+fabricating usage. The 26-test Gemini continuation/native-client cohort passes; qualification is
+synthetic messages and loopback HTTP, not live provider behavior or end-to-end ledger recovery.
+
+### Provider stream repair qualification — 2026-12-10
+
+B16/B17/B18 now pass the 36-test OpenAI-wire client/assembler/transport `verify` cohort.
+Incomplete streams cannot expose executable calls: both terminal reason and DONE are required;
+missing native finish_reason is also suppressed. Received usage is retained rather than replaced
+with zero. The byte reader bounds all bytes before UTF-8 decoding, so comments and framing consume
+the same budget and no line/event can grow beyond it. First-token wait races task completion and
+failure under the caller ceiling. A real executor task is interrupted and its registered input
+body is closed on exit, including late acquisition; tracing context is captured before dispatch.
+Synthetic regressions verify immediate 503 preservation, empty completion, and task/body shutdown
+before/after a first chunk. Live socket cancellation and provider accounting after disconnect are
+not proven. Streaming remains default OFF; no activation, provider spend or migration change.

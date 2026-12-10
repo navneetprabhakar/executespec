@@ -246,4 +246,14 @@ class LlmExecutionBudgetGateTest {
         true,
         1);
   }
+
+  @Test
+  void missingSuccessfulUsageClosesTokenOnlyBudgetBeforeReservation() {
+    when(context.getMaxInputTokens()).thenReturn(1000L);
+    when(usage.countUnknownSuccessfulUsageAttemptsByContextId("ctx-1")).thenReturn(1L);
+    assertThatThrownBy(() -> gate.reserveProviderCall(context, 100))
+        .isInstanceOf(LlmDispatchPolicyException.class);
+    verify(repository, never()).save(context);
+    verify(context, never()).recordProviderCallReservation(1L);
+  }
 }
