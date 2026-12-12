@@ -131,6 +131,9 @@ class LlmUsageCausalityMigrationIntegrationTest {
               + " key_source) VALUES ('missing-terminal','logical-missing','PRIMARY',1,'corr-3',"
               + " 'org-test','WORKER','PIPELINE_RUN','run-3','run-3','WorkerAgent','deepseek',"
               + " 'deepseek-v4','WORKHORSE','ORG')");
+      assertThat(upgrade.migrate().migrationsExecuted).isZero();
+      // Keep the historical upgrade check above. Today's reader needs the current schema.
+      flyway(dataSource, schema, null).migrate();
       var report =
           new LlmUsageAuditService(jdbc)
               .report(
@@ -151,7 +154,6 @@ class LlmUsageCausalityMigrationIntegrationTest {
                       && "PENDING_TERMINAL".equals(attempt.costStatus()));
       assertThat(report.reconciliation().managedAiEvents().status()).isEqualTo("MATCH");
 
-      assertThat(upgrade.migrate().migrationsExecuted).isZero();
     } finally {
       jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
     }

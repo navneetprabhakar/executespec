@@ -15,6 +15,7 @@ import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -44,7 +45,7 @@ class ChaosScenariosTest {
 
   @Container
   static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>("postgres:16-alpine")
+      new PostgreSQLContainer<>("pgvector/pgvector:pg16")
           .withDatabaseName("executespec_chaos")
           .withUsername("test")
           .withPassword("test");
@@ -67,6 +68,7 @@ class ChaosScenariosTest {
   }
 
   @Autowired private StateStore stateStore;
+  @Autowired private JdbcTemplate jdbc;
   @Autowired private SideEffectOutbox sideEffectOutbox;
   @Autowired private SideEffectOutboxRepository outboxRepo;
   @Autowired private StringRedisTemplate redis;
@@ -138,6 +140,12 @@ class ChaosScenariosTest {
             .toList();
 
     assertThat(entries).hasSize(1);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT payload->>'bucket' FROM side_effect_outbox WHERE id=?",
+                String.class,
+                entries.get(0).getId()))
+        .isEqualTo("test-bucket");
     assertThat(entries.get(0).getStatus()).isEqualTo("PENDING");
     assertThat(entries.get(0).getMaxAttempts()).isGreaterThan(1);
   }

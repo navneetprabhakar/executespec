@@ -386,7 +386,7 @@ repair so the acceptance contract does not retain rejected task ownership.
 
 For current Claude 5.5 classifier/accuracy metadata attempts only, the existing admitted Anthropic
 transport adds low effort and Sonnet `between_tools` or Haiku/Opus `disabled` thinking. Spring AI
-1.1.6 lacks the Sonnet enum, so the deadline-bound factory extends its serialized request in a
+1.1.8 lacks the Sonnet enum, so the deadline-bound factory extends its serialized request in a
 scoped interceptor. Worker/reviewer generation retains provider-default reasoning.
 
 `AnthropicVisibleResponse` collapses visible text/tool generations after each successful admitted

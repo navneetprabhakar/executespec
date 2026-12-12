@@ -5,6 +5,9 @@ import java.util.UUID;
 
 import jakarta.persistence.*;
 
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
+
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -29,6 +32,7 @@ public class SideEffectOutboxEntry {
   private String effectType;
 
   @Column(columnDefinition = "JSONB", nullable = false)
+  @JdbcTypeCode(SqlTypes.JSON)
   private String payload; // JSON string
 
   @Column(nullable = false)
@@ -71,9 +75,11 @@ public class SideEffectOutboxEntry {
   private Instant lastAttemptCompletedAt;
 
   @Column(name = "last_attempt_evidence", columnDefinition = "JSONB")
+  @JdbcTypeCode(SqlTypes.JSON)
   private String lastAttemptEvidence;
 
   @Column(name = "terminal_evidence", columnDefinition = "JSONB")
+  @JdbcTypeCode(SqlTypes.JSON)
   private String terminalEvidence;
 
   @Column(name = "created_at", nullable = false, updatable = false)

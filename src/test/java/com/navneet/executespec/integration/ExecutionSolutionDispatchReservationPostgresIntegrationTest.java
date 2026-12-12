@@ -215,6 +215,7 @@ class ExecutionSolutionDispatchReservationPostgresIntegrationTest extends Postgr
         .userRequest("exercise durable child dispatch")
         .status("PLANNING")
         .harnessVersion("v2")
+        .buildProtocolVersion("SHARED_KERNEL_V2")
         .sourceType("EXECUTION_VIEW_APPROVED")
         .sourceId(PREFIX + fixture.executionId())
         .createdByUserId(fixture.actorId())

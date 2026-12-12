@@ -4,8 +4,8 @@ ExecuteSpec is an experimental, spec-driven AI coding platform. It turns a natur
 request into a plan, executes coding tasks against one or more repositories, and records build,
 test, review, usage, and publication evidence.
 
-The backend is Java 21 / Spring Boot 3.5. The web application is React 18 / TypeScript / Vite
-and is packaged into the same JAR. PostgreSQL with pgvector and Redis provide persistent state
+The backend uses Java 21, Spring Boot 3.5.16 and Spring AI 1.1.8. The React 18 / TypeScript / Vite
+web application is packaged into the same JAR. PostgreSQL with pgvector and Redis provide persistent state
 and coordination.
 
 ## What is here

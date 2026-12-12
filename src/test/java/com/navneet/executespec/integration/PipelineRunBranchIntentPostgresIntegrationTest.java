@@ -28,7 +28,8 @@ class PipelineRunBranchIntentPostgresIntegrationTest extends PostgresIntegration
   void checkoutOnlyIsValidButPartialOrMismatchedPublicationAuthorityIsRejected() {
     String checkoutOnly = id();
     jdbc.update(
-        "INSERT INTO pipeline_run (run_id,status,checkout_branch) VALUES (?,?,?)",
+        "INSERT INTO pipeline_run (run_id,status,checkout_branch,build_protocol_version)"
+            + " VALUES (?,?,?,'SHARED_KERNEL_V2')",
         checkoutOnly,
         "QUEUED",
         "feature/source");
@@ -89,7 +90,8 @@ class PipelineRunBranchIntentPostgresIntegrationTest extends PostgresIntegration
     jdbc.update(
         "INSERT INTO pipeline_run"
             + " (run_id,status,branch_override,checkout_branch,publication_repo_full_name,"
-            + " publication_pr_number,publication_head_sha) VALUES (?,?,?,?,?,?,?)",
+            + " publication_pr_number,publication_head_sha,build_protocol_version)"
+            + " VALUES (?,?,?,?,?,?,?,'SHARED_KERNEL_V2')",
         runId,
         "QUEUED",
         "feature/pr-12",

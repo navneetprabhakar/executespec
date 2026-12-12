@@ -1517,11 +1517,8 @@ public class LlmRouter {
     boolean deprecatedTemperatureModel =
         ANTHROPIC_DEPRECATED_TEMP_MODELS.contains(r.model())
             || AnthropicModelOptions.shouldOmitTemperature(r.model());
-    // RL-2026-05-059 — FORCED tool-choice salvage. Spring AI's AnthropicChatOptions can't set
-    // tool_choice, so when the WorkerAgent Lever-B salvage requests it (toolChoice="required"),
-    // bypass to the low-level AnthropicApi with ToolChoiceAny (the model MUST emit a tool call).
-    // Fail-safe: null result → fall through to the normal AnthropicChatModel path, so this can
-    // never regress production Anthropic traffic and only runs on an already-failing salvage call.
+    // Keep the established single-turn ToolChoiceAny request for forced worker salvage.
+    // A missing result falls through to the normal model path unless dispatch was fenced.
     if ("required".equals(r.toolChoice())
         && !(r.model().startsWith("claude-sonnet-5-5")
             || r.model().startsWith("claude-haiku-5-5")

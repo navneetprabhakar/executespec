@@ -54,6 +54,7 @@ import com.navneet.executespec.security.InputSanitizer;
 import com.navneet.executespec.state.StateStore;
 import com.navneet.executespec.state.repository.PipelineRunRepository;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -101,7 +102,9 @@ class ExternalCollaboratorRunLifecyclePostgresIntegrationTest extends PostgresIn
   @Autowired ObjectMapper objectMapper;
   @Autowired PlatformTransactionManager transactionManager;
 
+  // Deleting the current-protocol parent cascades to its pending resume work.
   @BeforeEach
+  @AfterEach
   void cleanOwnedRows() {
     jdbc.update(
         "DELETE FROM llm_execution_context WHERE isolation_key LIKE ?", "org:" + PREFIX + "%");
@@ -153,8 +156,9 @@ class ExternalCollaboratorRunLifecyclePostgresIntegrationTest extends PostgresIn
                     INSERT INTO pipeline_run
                       (run_id,status,started_at,user_request,plan_json,credits_charged,
                        cost_estimate_high,created_by_user_id,org_id,billing_org_id,project_id,
-                       ai_provider,requested_provider)
-                    VALUES (?, 'PLANNING', ?, ?, ?, 3, 4.5, ?, ?, ?, ?, 'anthropic', 'anthropic')
+                       ai_provider,requested_provider,build_protocol_version)
+                    VALUES (?, 'PLANNING', ?, ?, ?, 3, 4.5, ?, ?, ?, ?, 'anthropic', 'anthropic',
+                            'SHARED_KERNEL_V2')
                     """,
                     runId,
                     Timestamp.from(Instant.now()),

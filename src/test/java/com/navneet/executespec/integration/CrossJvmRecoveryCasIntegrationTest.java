@@ -49,6 +49,7 @@ class CrossJvmRecoveryCasIntegrationTest extends PostgresIntegrationBase {
             .status("WORKING")
             .harnessVersion("v2")
             .runMode("BUILD")
+            .buildProtocolVersion("SHARED_KERNEL_V2")
             .resumeAttempts(0)
             .executionHeartbeat(staleHeartbeat)
             .tenantId("default")
