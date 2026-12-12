@@ -9,11 +9,13 @@ import java.util.UUID;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.navneet.executespec.contractsurface.BrownfieldHttpContractGuard;
 import com.navneet.executespec.deployment.DockerfileGenerator;
 import com.navneet.executespec.deployment.WorkspaceRestoreService;
 import com.navneet.executespec.deployment.analyzer.DeploymentPath;
 import com.navneet.executespec.deployment.credential.UserGcpCredentialProvider;
 import com.navneet.executespec.deployment.strategy.DeploymentStrategy;
+import com.navneet.executespec.integration.scm.PublicationAdmissionService;
 import com.navneet.executespec.sse.RunEvent;
 import com.navneet.executespec.sse.SseBroadcaster;
 import com.navneet.executespec.state.StateStore;
@@ -71,8 +73,8 @@ public class DeployEngineOrchestrator {
   private final StateStore stateStore;
   private final SseBroadcaster sseBroadcaster;
   private final ObjectMapper objectMapper;
-  private final com.navneet.executespec.deployment.credential.DeploymentCredentialRepository
-      credentialRepo;
+  private final PublicationAdmissionService admissionService;
+  private final BrownfieldHttpContractGuard contractGuard;
 
   /**
    * Initiate a Path A (Cloud Run Direct) deployment. Returns immediately with a PENDING deployment;
@@ -96,93 +98,102 @@ public class DeployEngineOrchestrator {
       String healthCheckPath,
       int appPort) {
 
-    // Guard: run must be COMPLETE or FAILED
+    // Match the controller publication boundary.
     PipelineRun run =
         stateStore
             .findRun(runId)
             .orElseThrow(() -> new IllegalArgumentException("Run not found: " + runId));
-    if (!"COMPLETE".equals(run.getStatus()) && !"FAILED".equals(run.getStatus())) {
-      throw new IllegalStateException(
-          "Can only deploy COMPLETE/FAILED runs. Current: " + run.getStatus());
+    if (!"COMPLETE".equals(run.getStatus())) {
+      throw new IllegalStateException("Can only deploy COMPLETE runs. Current: " + run.getStatus());
     }
 
-    // Guard: user must have GCP credentials
-    GoogleCredentials credentials = credentialProvider.getCredentialsOrThrow(userId);
-    String gcpProject =
-        credentialProvider
-            .getGcpProjectId(userId)
-            .orElseThrow(
-                () -> new IllegalStateException("No GCP project ID found for user credentials"));
+    var admission = admissionService.assertEligible(run);
+    boolean handedOff = false;
+    try {
+      Path workspace = workspaceRestore.ensureWorkspaceAvailable(runId);
+      admission.assertOwned();
+      if ("EXISTING".equalsIgnoreCase(String.valueOf(run.getRepoMode()))
+          || org.springframework.util.StringUtils.hasText(run.getSelectedRepoIds())
+          || contractGuard.hasBaseline(runId)) contractGuard.assertCompatible(runId);
+      admissionService.assertWorkspaceGenerationUnchanged(run, admission);
+      var credential = credentialProvider.resolveForDeployment(userId, run.getProjectId());
+      GoogleCredentials credentials = credential.credentials();
+      String gcpProject = credential.gcpProjectId();
 
-    // Guard: no concurrent deploy for same run
-    int active = deploymentRepo.countActiveByRunId(runId);
-    if (active > 0) {
-      throw new IllegalStateException(
-          "Deploy already in progress for this run. Wait for completion or failure.");
-    }
-
-    // Determine version and service name
-    int versionNum = deploymentRepo.countByRunId(runId) + 1;
-    String runId8 = runId.substring(0, Math.min(8, runId.length()));
-    String versionTag = runId8 + "-v" + versionNum;
-    String serviceName = "app-" + runId8;
-
-    // Create deployment record
-    Deployment deployment = new Deployment();
-    deployment.setId(UUID.randomUUID().toString());
-    deployment.setRunId(runId);
-    deployment.setUserId(userId);
-    deployment.setVersionTag(versionTag);
-    deployment.setDeploymentPath(DeploymentPath.CLOUD_RUN_DIRECT.name());
-    deployment.setStatus(DeployStatus.PENDING);
-    deployment.setServiceName(serviceName);
-    deployment.setGcpProject(gcpProject);
-    deployment.setGcpRegion(region);
-    // Parse manifest JSON to Map for JSONB storage
-    if (manifestJson != null && !manifestJson.isBlank()) {
-      try {
-        @SuppressWarnings("unchecked")
-        Map<String, Object> manifestMap = objectMapper.readValue(manifestJson, Map.class);
-        deployment.setManifestJson(manifestMap);
-      } catch (Exception e) {
-        log.warn("Failed to parse manifest JSON, storing as null: {}", e.getMessage());
+      // Guard: no concurrent deploy for same run
+      int active = deploymentRepo.countActiveByRunId(runId);
+      if (active > 0) {
+        throw new IllegalStateException(
+            "Deploy already in progress for this run. Wait for completion or failure.");
       }
+
+      // Determine version and service name
+      int versionNum = deploymentRepo.countByRunId(runId) + 1;
+      String runId8 = runId.substring(0, Math.min(8, runId.length()));
+      String versionTag = runId8 + "-v" + versionNum;
+      String serviceName = "app-" + runId8;
+
+      // Create deployment record
+      Deployment deployment = new Deployment();
+      deployment.setId(UUID.randomUUID().toString());
+      deployment.setRunId(runId);
+      deployment.setUserId(userId);
+      deployment.setVersionTag(versionTag);
+      deployment.setDeploymentPath(DeploymentPath.CLOUD_RUN_DIRECT.name());
+      deployment.setStatus(DeployStatus.PENDING);
+      deployment.setServiceName(serviceName);
+      deployment.setGcpProject(gcpProject);
+      deployment.setGcpRegion(region);
+      // Parse manifest JSON to Map for JSONB storage
+      if (manifestJson != null && !manifestJson.isBlank()) {
+        try {
+          @SuppressWarnings("unchecked")
+          Map<String, Object> manifestMap = objectMapper.readValue(manifestJson, Map.class);
+          deployment.setManifestJson(manifestMap);
+        } catch (Exception e) {
+          log.warn("Failed to parse manifest JSON, storing as null: {}", e.getMessage());
+        }
+      }
+      deployment.setHealthCheckPath(healthCheckPath);
+      deployment.setAppPort(appPort);
+      deployment.setCreatedAt(Instant.now().toString());
+      deployment.setTtlExpiresAt(Instant.now().plus(DEFAULT_TTL_DAYS, ChronoUnit.DAYS).toString());
+
+      // Required schema placeholders are replaced by the asynchronous build results.
+      deployment.setStrategy(Deployment.DeployStrategy.NODE);
+      deployment.setImageUri(PENDING_IMAGE_URI);
+      deployment.setCredentialId(credential.credentialId());
+
+      deploymentRepo.save(deployment);
+
+      // SSE: deployment started
+      sseBroadcaster.emit(
+          runId,
+          RunEvent.engineDeployStarted(runId, versionTag, DeploymentPath.CLOUD_RUN_DIRECT.name()));
+
+      // Run async pipeline
+      var snapshot = io.micrometer.context.ContextSnapshotFactory.builder().build().captureAll();
+      Thread.startVirtualThread(
+          snapshot.wrap(
+              () -> {
+                try (admission) {
+                  executePathA(
+                      deployment,
+                      credentials,
+                      gcpProject,
+                      region,
+                      envVars,
+                      run,
+                      workspace,
+                      admission);
+                }
+              }));
+      handedOff = true;
+
+      return deployment;
+    } finally {
+      if (!handedOff) admission.close();
     }
-    deployment.setHealthCheckPath(healthCheckPath);
-    deployment.setAppPort(appPort);
-    deployment.setCreatedAt(Instant.now().toString());
-    deployment.setTtlExpiresAt(Instant.now().plus(DEFAULT_TTL_DAYS, ChronoUnit.DAYS).toString());
-
-    // RR-1394: this row previously could not be persisted at all.
-    //  * `strategy` and `image_uri` are legacy NOT NULL columns (V1 baseline) but were only set
-    //    later in the async pipeline, after the row had to exist.
-    //  * `credential_id` is a foreign key to deployment_credential.id (V30) and was being given
-    //    the GCP *project string*, which is not an id in that table.
-    // The confirm endpoint therefore failed at persistence every time. Both columns now carry
-    // schema-valid placeholders that the pipeline overwrites with the real strategy and image
-    // once they are known, and credential_id resolves to the actual credential row (or stays
-    // null, which the FK permits, rather than pointing at a row that does not exist).
-    deployment.setStrategy(Deployment.DeployStrategy.NODE);
-    deployment.setImageUri(PENDING_IMAGE_URI);
-    deployment.setCredentialId(
-        credentialRepo
-            .findByUserIdAndProjectIdAndCloudProvider(userId, gcpProject, "gcp")
-            .or(() -> credentialRepo.findByUserIdAndCloudProvider(userId, "gcp"))
-            .map(com.navneet.executespec.deployment.credential.DeploymentCredential::getId)
-            .orElse(null));
-
-    deploymentRepo.save(deployment);
-
-    // SSE: deployment started
-    sseBroadcaster.emit(
-        runId,
-        RunEvent.engineDeployStarted(runId, versionTag, DeploymentPath.CLOUD_RUN_DIRECT.name()));
-
-    // Run async pipeline
-    Thread.startVirtualThread(
-        () -> executePathA(deployment, credentials, gcpProject, region, envVars));
-
-    return deployment;
   }
 
   private void executePathA(
@@ -190,7 +201,10 @@ public class DeployEngineOrchestrator {
       GoogleCredentials credentials,
       String gcpProject,
       String region,
-      Map<String, String> envVars) {
+      Map<String, String> envVars,
+      PipelineRun run,
+      Path workspace,
+      PublicationAdmissionService.Admission admission) {
     String runId = deployment.getRunId();
     String versionTag = deployment.getVersionTag();
 
@@ -199,13 +213,14 @@ public class DeployEngineOrchestrator {
       sseBroadcaster.emit(
           runId, RunEvent.enginePhase(runId, "WORKSPACE_RESTORE", "Restoring workspace..."));
 
-      Path workspace = workspaceRestore.ensureWorkspaceAvailable(runId);
+      admission.assertOwned();
       log.info("[{}] Workspace available: {}", versionTag, workspace);
 
       sseBroadcaster.emit(
           runId, RunEvent.enginePhase(runId, "DOCKERFILE_GENERATE", "Generating Dockerfile..."));
 
       DeploymentStrategy strategy = dockerfileGenerator.detectAndGenerate(workspace);
+      admissionService.assertWorkspaceGenerationUnchanged(run, admission);
       deployment.setStrategy(strategy.type());
       deployment.setDockerfilePath(workspace.resolve("Dockerfile").toString());
       deploymentRepo.save(deployment);
@@ -215,6 +230,7 @@ public class DeployEngineOrchestrator {
           RunEvent.enginePhase(
               runId, "INFRA_SETUP", "Setting up Artifact Registry and build bucket..."));
 
+      admission.assertOwned();
       imageBuilder.ensureBuildBucket(credentials, gcpProject, region);
       imageBuilder.ensureArtifactRegistryRepo(credentials, gcpProject, region, DEFAULT_AR_REPO);
 
@@ -222,6 +238,7 @@ public class DeployEngineOrchestrator {
       updateStatus(deployment, DeployStatus.BUILDING, "Building container image...");
       sseBroadcaster.emit(runId, RunEvent.engineBuilding(runId, versionTag));
 
+      admissionService.assertWorkspaceGenerationUnchanged(run, admission);
       UserImageBuilder.BuildResult buildResult =
           imageBuilder.build(
               credentials, gcpProject, region, workspace, versionTag, DEFAULT_AR_REPO);
@@ -236,6 +253,7 @@ public class DeployEngineOrchestrator {
       sseBroadcaster.emit(runId, RunEvent.engineDeploying(runId, versionTag));
 
       int port = deployment.getAppPort() != null ? deployment.getAppPort() : 8080;
+      admission.assertOwned();
       UserCloudRunDeployer.DeployResult deployResult =
           cloudRunDeployer.deploy(
               credentials,
@@ -247,6 +265,9 @@ public class DeployEngineOrchestrator {
               envVars,
               true);
 
+      // Persist the created resource identity even if the subsequent health probe fails.
+      deployment.setServiceUrl(deployResult.serviceUrl());
+      deployment.setRevisionName(deployResult.revisionName());
       updateStatus(deployment, DeployStatus.HEALTH_CHECK, "Running health checks...");
       sseBroadcaster.emit(
           runId, RunEvent.enginePhase(runId, "HEALTH_CHECK", "Checking service health..."));
@@ -255,11 +276,10 @@ public class DeployEngineOrchestrator {
           cloudRunDeployer.healthCheck(deployResult.serviceUrl(), deployment.getHealthCheckPath());
 
       if (!healthy) {
-        log.warn(
-            "[{}] Health check failed — marking as LIVE anyway (service may need warmup)",
-            versionTag);
+        throw new IllegalStateException("Deployment health check failed or unavailable");
       }
 
+      admission.assertOwned();
       deployment.markLive(deployResult.serviceUrl(), deployResult.revisionName());
       deploymentRepo.save(deployment);
 
@@ -296,7 +316,7 @@ public class DeployEngineOrchestrator {
       throw new IllegalStateException("Rollback only supported for CLOUD_RUN_DIRECT path");
     }
 
-    GoogleCredentials credentials = credentialProvider.getCredentialsOrThrow(userId);
+    GoogleCredentials credentials = recordedCredentials(d, userId);
     cloudRunDeployer.rollbackToRevision(
         credentials, d.getGcpProject(), d.getGcpRegion(), d.getServiceName(), d.getRevisionName());
 
@@ -321,7 +341,7 @@ public class DeployEngineOrchestrator {
       throw new IllegalStateException("Destroy only supported for CLOUD_RUN_DIRECT path");
     }
 
-    GoogleCredentials credentials = credentialProvider.getCredentialsOrThrow(userId);
+    GoogleCredentials credentials = recordedCredentials(d, userId);
 
     d.setStatus(DeployStatus.DESTROYING);
     deploymentRepo.save(d);
@@ -340,6 +360,15 @@ public class DeployEngineOrchestrator {
       deploymentRepo.save(d);
       throw new IOException("Failed to destroy deployment: " + e.getMessage(), e);
     }
+  }
+
+  private GoogleCredentials recordedCredentials(Deployment deployment, String userId) {
+    if (userId == null || !userId.equals(deployment.getUserId())) {
+      throw new IllegalStateException("Deployment credential owner does not match caller");
+    }
+    return credentialProvider
+        .resolveRecorded(userId, deployment.getCredentialId(), deployment.getGcpProject())
+        .credentials();
   }
 
   private void updateStatus(Deployment d, DeployStatus status, String message) {

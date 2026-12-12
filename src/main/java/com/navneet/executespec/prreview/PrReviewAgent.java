@@ -164,6 +164,7 @@ public class PrReviewAgent {
     AgentReview parsed;
     try {
       parsed = parseSubmission(submit.arguments());
+      PrReviewEvidenceFactory.validate(req.diff(), parsed);
     } catch (Exception e) {
       throw new PrReviewAgentException("malformed submitReview arguments: " + e.getMessage());
     }
@@ -256,6 +257,7 @@ public class PrReviewAgent {
   /** Convert the raw JSON args from the {@code submitReview} tool call into our typed shape. */
   private AgentReview parseSubmission(String argsJson) throws Exception {
     JsonNode root = objectMapper.readTree(argsJson);
+    com.navneet.executespec.reviewjob.ReviewSubmissionValidator.prReview(root);
     String verdict = root.path("verdict").asText("COMMENT").toUpperCase();
     if (!java.util.Set.of("APPROVE", "REQUEST_CHANGES", "COMMENT").contains(verdict)) {
       verdict = "COMMENT";

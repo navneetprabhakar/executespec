@@ -45,4 +45,19 @@ class GeneratedSecretScannerTest {
     assertThat(finding).isPresent();
     assertThat(finding.orElseThrow().category()).isEqualTo("ANTHROPIC_KEY");
   }
+
+  @Test
+  void redactionRemovesCompleteAndTruncatedPrivateMaterialWithoutChangingLineNumbers() {
+    String header = "-----BEGIN " + "PRIVATE KEY-----";
+    String end = "-----END " + "PRIVATE KEY-----";
+    for (String material :
+        new String[] {header + "\nSYNTHETIC_BODY_ONLY\n" + end, header + "\nSYNTHETIC_BODY_ONLY"}) {
+      String redacted = scanner.redactRecognizedSecrets(material);
+      assertThat(redacted).contains("[REDACTED_PRIVATE_KEY]").doesNotContain("SYNTHETIC_BODY_ONLY");
+      assertThat(redacted.chars().filter(c -> c == '\n').count())
+          .isEqualTo(material.chars().filter(c -> c == '\n').count());
+    }
+    assertThat(scanner.redactRecognizedSecrets(header + "\nexample placeholder material\n" + end))
+        .doesNotContain("example placeholder material");
+  }
 }

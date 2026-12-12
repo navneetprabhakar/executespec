@@ -5,6 +5,8 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {AgentConversation, AgentTopBar} from './agentPanels';
 import IdeAgent from './IdeAgent';
+import {actorStorageKey} from '@/lib/actorStorage';
+import {saveAgentComposerDraft} from './agentComposerDraft';
 
 (
   globalThis as typeof globalThis & {
@@ -39,10 +41,10 @@ const api = vi.hoisted(() => ({
 
 vi.mock('@/lib/api', () => api);
 
+const authState = vi.hoisted(() => ({
+  user: {id: undefined as string | undefined, globalRole: 'DEVELOPER', orgRole: 'DEVELOPER'},
+}));
 vi.mock('@/stores/useAuthStore', () => {
-  const authState = {
-    user: {globalRole: 'DEVELOPER', orgRole: 'DEVELOPER'},
-  };
   return {
     useAuthStore: (selector?: (state: typeof authState) => unknown) =>
       typeof selector === 'function' ? selector(authState) : authState,
@@ -308,6 +310,7 @@ describe('IdeAgent', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    authState.user.id = undefined;
     setHappyPathMocks();
     Object.defineProperty(Element.prototype, 'scrollIntoView', {
       configurable: true,
@@ -323,6 +326,34 @@ describe('IdeAgent', () => {
     host?.remove();
     root = null;
     host = null;
+  });
+
+  it('switches actor-owned drafts and rejects late history from the previous actor', async () => {
+    authState.user.id = 'actor-a';
+    saveAgentComposerDraft({actorKey: actorStorageKey({id: 'actor-a'})}, 'A_PRIVATE_DRAFT');
+    saveAgentComposerDraft({actorKey: actorStorageKey({id: 'actor-b'})}, 'B_PRIVATE_DRAFT');
+    let resolveOld!: (value: unknown) => void;
+    api.listAgentSessions.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveOld = resolve;
+      }),
+    );
+    ({host, root} = await renderAgent('/agent'));
+    expect(host.querySelector('textarea')?.value).toBe('A_PRIVATE_DRAFT');
+    authState.user.id = 'actor-b';
+    await act(async () =>
+      root?.render(
+        <MemoryRouter initialEntries={['/agent']}>
+          <Routes>
+            <Route path='/agent' element={<IdeAgent />} />
+          </Routes>
+        </MemoryRouter>,
+      ),
+    );
+    expect(host.querySelector('textarea')?.value).toBe('B_PRIVATE_DRAFT');
+    await act(async () => resolveOld([{...session, title: 'A_PRIVATE_HISTORY'}]));
+    expect(host.textContent).not.toContain('A_PRIVATE_HISTORY');
+    expect(host.querySelector('textarea')?.value).toBe('B_PRIVATE_DRAFT');
   });
 
   it('renders remote-sandbox chrome: top bar + inline gate, with internals behind settings', async () => {

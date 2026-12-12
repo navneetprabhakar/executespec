@@ -52,28 +52,27 @@ public class BrownfieldHttpContractGuard {
     Path snapshotPath = workspaceRoot.resolve(SNAPSHOT_RELATIVE);
     PipelineRun run = requireRun(runId);
     if (run.getBrownfieldHttpBaselineDigest() != null) return readDurableBaseline(run);
-    if (Files.exists(snapshotPath)) {
-      BaselineEnvelope existing = read(snapshotPath);
-      bindDurably(run, existing);
-      return existing;
-    }
+    // Repository-local context is a cache, never the authority for first admission.
     SpringHttpSurfaceSnapshot snapshot = extractor.extract(workspaceRoot);
     BaselineEnvelope envelope = new BaselineEnvelope(1, runId, snapshot);
     try {
       Files.createDirectories(snapshotPath.getParent());
-      Path temporary = snapshotPath.resolveSibling(snapshotPath.getFileName() + ".tmp");
-      objectMapper.writeValue(temporary.toFile(), envelope);
+      Path temporary = Files.createTempFile(snapshotPath.getParent(), "http-baseline-", ".tmp");
       try {
-        Files.move(
-            temporary,
-            snapshotPath,
-            StandardCopyOption.ATOMIC_MOVE,
-            StandardCopyOption.REPLACE_EXISTING);
-      } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
-        Files.move(temporary, snapshotPath, StandardCopyOption.REPLACE_EXISTING);
+        objectMapper.writeValue(temporary.toFile(), envelope);
+        try {
+          Files.move(
+              temporary,
+              snapshotPath,
+              StandardCopyOption.ATOMIC_MOVE,
+              StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+          Files.move(temporary, snapshotPath, StandardCopyOption.REPLACE_EXISTING);
+        }
+      } finally {
+        Files.deleteIfExists(temporary);
       }
-      bindDurably(run, envelope);
-      return envelope;
+      return bindDurably(run, envelope);
     } catch (IOException e) {
       throw new ContractCompatibilityException(
           "BROWNFIELD_BASELINE_PERSIST_FAILED", "Could not persist HTTP contract baseline", e);
@@ -314,15 +313,6 @@ public class BrownfieldHttpContractGuard {
         .normalize();
   }
 
-  private BaselineEnvelope read(Path path) {
-    try {
-      return objectMapper.readValue(path.toFile(), BaselineEnvelope.class);
-    } catch (IOException e) {
-      throw new ContractCompatibilityException(
-          "BROWNFIELD_BASELINE_INVALID", "HTTP contract baseline is unreadable", e);
-    }
-  }
-
   private PipelineRun requireRun(String runId) {
     return runRepository
         .findById(runId)
@@ -345,7 +335,23 @@ public class BrownfieldHttpContractGuard {
     try {
       BaselineEnvelope envelope =
           objectMapper.readValue(run.getBrownfieldHttpBaselineJson(), BaselineEnvelope.class);
-      if (!run.getBrownfieldHttpBaselineDigest().equals(envelope.snapshot().digest())) {
+      if (envelope == null
+          || envelope.schemaVersion() != 1
+          || envelope.snapshot() == null
+          || envelope.snapshot().schemaVersion() != 2) {
+        throw new ContractCompatibilityException(
+            "BROWNFIELD_BASELINE_INVALID", "HTTP contract baseline schema is unsupported");
+      }
+      if (!run.getRunId().equals(envelope.runId())) {
+        throw new ContractCompatibilityException(
+            "BROWNFIELD_BASELINE_IDENTITY_MISMATCH",
+            "HTTP contract baseline belongs to a different run");
+      }
+      var canonical =
+          SpringHttpSurfaceSnapshot.of(
+              envelope.snapshot().routes(), envelope.snapshot().configurationSources());
+      if (!canonical.digest().equals(envelope.snapshot().digest())
+          || !run.getBrownfieldHttpBaselineDigest().equals(canonical.digest())) {
         throw new ContractCompatibilityException(
             "BROWNFIELD_BASELINE_DIGEST_MISMATCH",
             "Durable HTTP contract baseline digest does not match its canonical routes");
@@ -353,19 +359,21 @@ public class BrownfieldHttpContractGuard {
       return envelope;
     } catch (ContractCompatibilityException known) {
       throw known;
-    } catch (IOException e) {
+    } catch (IOException | IllegalArgumentException | NullPointerException e) {
       throw new ContractCompatibilityException(
           "BROWNFIELD_BASELINE_INVALID", "Durable HTTP contract baseline is unreadable", e);
     }
   }
 
-  private void bindDurably(PipelineRun run, BaselineEnvelope envelope) {
+  private BaselineEnvelope bindDurably(PipelineRun run, BaselineEnvelope envelope) {
     try {
-      run.setBrownfieldHttpBaselineDigest(envelope.snapshot().digest());
-      run.setBrownfieldHttpBaselineJson(objectMapper.writeValueAsString(envelope));
-      run.setBrownfieldHttpCurrentDigest(envelope.snapshot().digest());
-      run.setBrownfieldHttpCompatibilityStatus("BASELINE");
-      runRepository.save(run);
+      int written =
+          runRepository.bindHttpBaselineIfAbsent(
+              run.getRunId(),
+              envelope.snapshot().digest(),
+              objectMapper.writeValueAsString(envelope));
+      // A concurrent first admission owns the baseline. Never merge a detached run over it.
+      return written == 1 ? envelope : readDurableBaseline(requireRun(run.getRunId()));
     } catch (IOException e) {
       throw new ContractCompatibilityException(
           "BROWNFIELD_BASELINE_PERSIST_FAILED",
@@ -376,10 +384,17 @@ public class BrownfieldHttpContractGuard {
 
   private void persistComparison(PipelineRun run, CompatibilityReport report) {
     try {
-      run.setBrownfieldHttpCurrentDigest(report.currentDigest());
-      run.setBrownfieldHttpCompatibilityStatus(report.compatible() ? "COMPATIBLE" : "BREAKING");
-      run.setBrownfieldHttpCompatibilityJson(objectMapper.writeValueAsString(report));
-      runRepository.save(run);
+      if (runRepository.updateHttpComparison(
+              run.getRunId(),
+              report.baselineDigest(),
+              report.currentDigest(),
+              report.compatible() ? "COMPATIBLE" : "BREAKING",
+              objectMapper.writeValueAsString(report))
+          != 1) {
+        throw new ContractCompatibilityException(
+            "BROWNFIELD_BASELINE_DIGEST_MISMATCH",
+            "HTTP contract baseline changed before comparison publication");
+      }
     } catch (IOException e) {
       throw new ContractCompatibilityException(
           "BROWNFIELD_RESULT_PERSIST_FAILED",

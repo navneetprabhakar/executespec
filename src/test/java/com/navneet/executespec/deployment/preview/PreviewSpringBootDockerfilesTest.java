@@ -20,6 +20,7 @@ class PreviewSpringBootDockerfilesTest {
     assertThat(dockerfile)
         .contains("COPY pom.xml .")
         .contains("mvn dependency:go-offline")
+        .contains("mv /root/.m2/repository /app/.m2", "ENV MAVEN_OPTS=-Dmaven.repo.local=/app/.m2")
         .contains("CMD [\"mvn\", \"spring-boot:run\", \"-DskipTests\", \"-q\"]")
         .doesNotContain("WORKDIR /app/backend");
   }

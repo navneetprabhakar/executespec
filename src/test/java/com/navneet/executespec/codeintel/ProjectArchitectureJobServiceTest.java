@@ -83,6 +83,7 @@ class ProjectArchitectureJobServiceTest {
         .thenReturn(route("gemini-architecture", AgentTier.PLANNING));
     when(store.createOrGet(
             any(),
+            eq(ArchitectureBudget.STANDARD_V1),
             eq("project-1"),
             eq("org-1"),
             eq("actor-1"),
@@ -222,6 +223,7 @@ class ProjectArchitectureJobServiceTest {
   void exactRouteCannotCoalesceDifferentActorAuthority() {
     when(store.createOrGet(
             any(),
+            eq(ArchitectureBudget.CONFIRMED_V1),
             eq("project-1"),
             eq("org-1"),
             eq("other-actor"),

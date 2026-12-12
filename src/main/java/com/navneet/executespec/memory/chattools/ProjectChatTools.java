@@ -833,6 +833,10 @@ public class ProjectChatTools {
             return out;
           }
 
+          var generation =
+              codeChunkStore.readyGeneration(ctx.projectId(), repoId, index.currentSourceSha());
+          if (generation.isEmpty())
+            return errorEnvelope("Code index changed. Use search_repo_files for lexical search.");
           int k = clampLimit(args, 8, 25);
           float[] qVec;
           try {
@@ -850,7 +854,7 @@ public class ProjectChatTools {
             return errorEnvelope("could not embed the query (embeddings unavailable)");
           }
           List<CodeChunkStore.RetrievedCodeChunk> hits =
-              codeChunkStore.nearest(ctx.projectId(), repoId, qVec, k);
+              codeChunkStore.nearest(generation.get(), qVec, k);
           ArrayNode arr = json.createArrayNode();
           for (CodeChunkStore.RetrievedCodeChunk h : hits) {
             ObjectNode row = arr.addObject();
@@ -1136,7 +1140,10 @@ public class ProjectChatTools {
           out.put("criticalOpen", critical);
           out.put("majorOpen", major);
           out.put(
-              "reportMarkdown", scan.getReportMarkdown() == null ? "" : scan.getReportMarkdown());
+              "reportMarkdown",
+              com.navneet.executespec.codereview.CodeReviewReportVisibility.forViewer(
+                  scan.getReportMarkdown() == null ? "" : scan.getReportMarkdown(),
+                  CostVisibilityPolicy.canViewRawCost(ctx.principal(), ctx.hostOrgId())));
           if (scan.getFinishedAt() != null) out.put("finishedAt", scan.getFinishedAt().toString());
           return out;
         });

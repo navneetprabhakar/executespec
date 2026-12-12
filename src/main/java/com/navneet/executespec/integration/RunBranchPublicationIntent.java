@@ -73,8 +73,12 @@ final class RunBranchPublicationIntent {
         run.getUserRequest(),
         run.getAiProvider(),
         run.getWorkerModel(),
-        run.getApprovedExecutionMode() == null ? "PRODUCTION" : run.getApprovedExecutionMode(),
-        true,
+        continuation == null && "PLANNING".equals(run.getStatus())
+            ? run.getExecutionMode()
+            : run.getApprovedExecutionMode() == null
+                ? "PRODUCTION"
+                : run.getApprovedExecutionMode(),
+        continuation != null || !"PLANNING".equals(run.getStatus()) || run.isSkipApproval(),
         run.getProjectId(),
         deserializeRepoIds(run.getSelectedRepoIds()),
         null,

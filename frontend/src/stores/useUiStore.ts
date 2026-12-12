@@ -1,3 +1,4 @@
+import {observeSession} from '@/lib/authSession';
 import {create} from 'zustand';
 
 export interface Toast {
@@ -135,3 +136,8 @@ export const useUiStore = create<UiStore>((set, get) => ({
 
   removeToast: (id) => set((state) => ({toasts: state.toasts.filter((t) => t.id !== id)})),
 }));
+
+observeSession((_token, identityChanged) => {
+  if (identityChanged)
+    useUiStore.setState({toasts: [], pendingNewRunConfig: null, currentProjectName: null});
+});

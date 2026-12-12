@@ -87,6 +87,7 @@ public class WorkspaceDiskCleanupJob {
   private final AgentProperties agentProperties;
   private final PipelineRunRepository runRepository;
   private final MeterRegistry meterRegistry;
+  private final com.navneet.executespec.deployment.WorkspaceDeletionGuard deletionGuard;
 
   /**
    * Runs daily at 03:30 — 30 minutes after the DB row sweep at 03:00 so we operate on fresh
@@ -136,7 +137,12 @@ public class WorkspaceDiskCleanupJob {
         }
 
         long size = directorySize(dir);
-        if (deleteRecursive(dir)) {
+        if (deletionGuard.deleteIfSafe(
+            name,
+            category == Category.ORPHAN,
+            () ->
+                classify(name, terminalCutoff, tombstoneCutoff) == category
+                    && deleteRecursive(dir))) {
           bytesReclaimed += size;
           switch (category) {
             case ORPHAN -> reapedOrphan++;
@@ -206,28 +212,19 @@ public class WorkspaceDiskCleanupJob {
     if (run == null) {
       return Category.ORPHAN;
     }
-    // Soft-deleted / archived past their retention window
-    if (run.getDeletedAt() != null && run.getDeletedAt().isBefore(tombstoneCutoff)) {
+    if (!isTerminalStatus(run.getStatus())
+        || run.isLocalExecutionRequested()
+        || run.getCompletedAt() == null
+        || run.getGcsArchivedAt() == null
+        || run.getGcsWorkspaceKey() == null
+        || run.getGcsWorkspaceKey().isBlank()) return Category.KEEP;
+    if (run.getDeletedAt() != null || run.getArchivedAt() != null) {
+      if ((run.getDeletedAt() != null && !run.getDeletedAt().isBefore(tombstoneCutoff))
+          || (run.getArchivedAt() != null && !run.getArchivedAt().isBefore(tombstoneCutoff)))
+        return Category.KEEP;
       return Category.TOMBSTONED;
     }
-    if (run.getArchivedAt() != null && run.getArchivedAt().isBefore(tombstoneCutoff)) {
-      return Category.TOMBSTONED;
-    }
-    // Terminal + old, but still in the regular retention window (DB sweeper will keep the row)
-    if (isTerminalStatus(run.getStatus())
-        && run.getCompletedAt() != null
-        && run.getCompletedAt().isBefore(terminalCutoff)) {
-      // Don't delete the disk if the workspace is still expected to live on local disk for GCS
-      // upload (the archiver runs separately; we want it to finish first).
-      if (run.getGcsArchivedAt() == null && run.getGcsWorkspaceKey() == null) {
-        // Workspace was never archived to GCS — assume the archiver decided this run wasn't
-        // worth keeping (failed runs / cancelled / etc.). Safe to reclaim local disk.
-        return Category.TERMINAL_OLD;
-      }
-      // Workspace already archived to GCS — the local disk copy is redundant.
-      return Category.TERMINAL_OLD;
-    }
-    return Category.KEEP;
+    return run.getCompletedAt().isBefore(terminalCutoff) ? Category.TERMINAL_OLD : Category.KEEP;
   }
 
   private static boolean isTerminalStatus(String status) {

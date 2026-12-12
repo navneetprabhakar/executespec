@@ -1,5 +1,16 @@
+import {useSessionGeneration} from '@/hooks/useSessionGeneration';
+import {sessionGeneration} from '@/lib/authSession';
+import {actorStorageKey} from '@/lib/actorStorage';
+import {useAuthStore} from '@/stores/useAuthStore';
 import {type UIEvent, useCallback, useEffect, useMemo, useReducer, useRef, useState} from 'react';
-import {useLocation, useNavigate, useParams, useSearchParams} from 'react-router-dom';
+import {
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+  type To,
+  type NavigateOptions,
+} from 'react-router-dom';
 import * as api from '@/lib/api';
 import {
   actionFromTurn,
@@ -77,7 +88,23 @@ const EMPTY_REPO_BOUNDARY: RepoBoundaryState = {
 };
 
 export default function IdeAgent() {
-  const navigate = useNavigate();
+  const generation = useSessionGeneration();
+  const actorKey = useAuthStore((state) => actorStorageKey(state.user));
+  return (
+    <ActorAgent key={`${generation}:${actorKey}`} actorKey={actorKey} generation={generation} />
+  );
+}
+
+function ActorAgent({actorKey, generation}: {actorKey: string; generation: number}) {
+  const routeNavigate = useNavigate();
+  const navigate = useCallback(
+    (to: To | number, options?: NavigateOptions) => {
+      if (generation !== sessionGeneration()) return;
+      if (typeof to === 'number') routeNavigate(to);
+      else routeNavigate(to, options);
+    },
+    [generation, routeNavigate],
+  );
   const location = useLocation();
   const {projectId, runId} = useParams();
   const [searchParams] = useSearchParams();
@@ -206,6 +233,7 @@ export default function IdeAgent() {
   }, [settingsOpen]);
 
   const scope = useMemo(() => ({projectId, runId}), [projectId, runId]);
+  const draftScope = useMemo(() => ({...scope, actorKey}), [scope, actorKey]);
   const selected = useMemo(() => {
     const candidate = state.sessions.find((session) => session.id === state.selectedId) ?? null;
     if (!candidate) return null;
@@ -218,20 +246,20 @@ export default function IdeAgent() {
   // one, and an already-populated composer is never clobbered.
   const draftScopeRef = useRef<string | null>(null);
   useEffect(() => {
-    const key = agentComposerDraftKey(scope);
+    const key = agentComposerDraftKey(draftScope);
     if (draftScopeRef.current === key) return;
     draftScopeRef.current = key;
     if (state.input) return;
-    const draft = loadAgentComposerDraft(scope);
+    const draft = loadAgentComposerDraft(draftScope);
     if (draft) dispatch({type: 'input:set', input: draft});
-  }, [scope, state.input]);
+  }, [draftScope, state.input]);
 
   // Persist the draft as it changes; an emptied composer (message sent, or the
   // user cleared it) removes the stored value. Text only — attachments are
   // never persisted — and the module fails open on any storage error.
   useEffect(() => {
-    saveAgentComposerDraft(scope, state.input);
-  }, [scope, state.input]);
+    saveAgentComposerDraft(draftScope, state.input);
+  }, [draftScope, state.input]);
 
   useEffect(() => {
     setSelectedProvider(selected?.defaultProvider ?? '');
@@ -712,7 +740,7 @@ export default function IdeAgent() {
     if (!projectId || !handoffId) return;
     if (handoffHandledRef.current === handoffId) return;
     handoffHandledRef.current = handoffId;
-    const handoff = consumeAgentProjectHandoff(handoffId);
+    const handoff = consumeAgentProjectHandoff(handoffId, actorKey);
     if (!handoff) {
       dispatch({type: 'error', error: 'The project handoff expired. Start again from the agent.'});
       navigate(`/projects/${projectId}/agent`, {replace: true});
@@ -722,7 +750,7 @@ export default function IdeAgent() {
     if (handoff.provider) setSelectedProvider(handoff.provider);
     if (handoff.model) setSelectedModel(handoff.model);
     navigate(`/projects/${projectId}/agent`, {replace: true});
-  }, [navigate, projectId, searchParams]);
+  }, [actorKey, navigate, projectId, searchParams]);
 
   useEffect(() => {
     const routed = location.state as {
@@ -1194,13 +1222,16 @@ export default function IdeAgent() {
 
   const openCanonicalProjectCreation = () => {
     if (projectContextDisabledReason) return;
-    const handoff = createAgentProjectHandoff({
-      sourceSessionId: state.selectedId,
-      draft: state.input,
-      provider: selectedProvider || null,
-      model: selectedModel || null,
-      returnPath: projectId ? `/projects/${projectId}/agent` : '/agent',
-    });
+    const handoff = createAgentProjectHandoff(
+      {
+        sourceSessionId: state.selectedId,
+        draft: state.input,
+        provider: selectedProvider || null,
+        model: selectedModel || null,
+        returnPath: projectId ? `/projects/${projectId}/agent` : '/agent',
+      },
+      actorKey,
+    );
     navigate(`/projects?agentProjectHandoff=${encodeURIComponent(handoff.id)}`);
   };
 

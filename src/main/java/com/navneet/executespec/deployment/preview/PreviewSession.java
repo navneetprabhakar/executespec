@@ -76,6 +76,26 @@ public record PreviewSession(
         generation);
   }
 
+  public PreviewSession withExpiry(Instant expiry) {
+    return new PreviewSession(
+        runId,
+        composeProjectName,
+        projectType,
+        previewMode,
+        databaseType,
+        status,
+        url,
+        hostPort,
+        errorMessage,
+        startedAt,
+        expiry,
+        cloudRunServiceName,
+        imageUri,
+        buildOutput,
+        dockerfile,
+        workspaceGeneration);
+  }
+
   /** Backward-compatible constructor without build diagnostics. */
   public PreviewSession(
       String runId,

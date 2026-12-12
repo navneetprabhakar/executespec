@@ -76,7 +76,17 @@ class PublicationRealGitPartialEffectPostgresTest {
     DriverManagerDataSource dataSource = dataSource();
     JdbcTemplate bootstrapJdbc = new JdbcTemplate(dataSource);
     bootstrapJdbc.execute("CREATE EXTENSION IF NOT EXISTS vector");
-    Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
+    var migrated =
+        Flyway.configure()
+            .dataSource(dataSource)
+            .locations("classpath:db/migration")
+            .load()
+            .migrate();
+    System.out.println(
+        "RECOVERY_PROOF "
+            + System.getenv("RECOVERY_PROOF_ID")
+            + " V"
+            + migrated.targetSchemaVersion);
     JdbcTemplate jdbc =
         new JdbcTemplate(new SingleConnectionDataSource(dataSource.getConnection(), true));
 
@@ -179,7 +189,12 @@ VALUES (?,?,'T1',0,1,'BUILD_TASK','ACCEPTED','/tmp/real-git-publication',repeat(
     PublicationAdmissionService.Admission admission =
         new PublicationAdmissionService.Admission(
             generation, "PUBLICATION_ELIGIBLE", lease, required);
-    GitTool git = new GitTool(mock(StringRedisTemplate.class));
+    GitTool git =
+        new GitTool(
+            mock(StringRedisTemplate.class),
+            new com.navneet.executespec.security.ArtifactPublicationGuard(
+                new com.navneet.executespec.config.AgentProperties(),
+                new com.navneet.executespec.security.GeneratedSecretScanner()));
     setWorkspaceRoot(git, workspaceRoot);
     PublicationDispatchService dispatcher = new PublicationDispatchService(store);
 

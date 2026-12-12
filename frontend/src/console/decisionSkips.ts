@@ -20,7 +20,7 @@
  * throwing into a render.
  */
 
-const KEY = 'es:decisions:skipped:v1';
+const KEY = 'es:decisions:skipped:v2:';
 const MAX_ENTRIES = 200;
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -29,9 +29,9 @@ export interface DecisionSkip {
   at: number;
 }
 
-function read(): DecisionSkip[] {
+function read(actorKey: string): DecisionSkip[] {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = localStorage.getItem(KEY + actorKey);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -49,41 +49,49 @@ function read(): DecisionSkip[] {
   }
 }
 
-function write(entries: DecisionSkip[]): void {
+function write(entries: DecisionSkip[], actorKey: string): void {
   try {
-    localStorage.setItem(KEY, JSON.stringify(entries));
+    localStorage.setItem(KEY + actorKey, JSON.stringify(entries));
   } catch {
     // A full or unavailable store must not break triage; the row simply stays visible.
   }
 }
 
 /** Current skips, newest first, with expired entries dropped. */
-export function loadSkips(now: number = Date.now()): DecisionSkip[] {
-  const fresh = read()
-    .filter((e) => now - e.at < MAX_AGE_MS)
+export function loadSkips(now: number = Date.now(), actorKey = 'anonymous'): DecisionSkip[] {
+  const fresh = read(actorKey)
+    .filter((e) => e.at <= now && now - e.at < MAX_AGE_MS)
     .sort((a, b) => b.at - a.at)
     .slice(0, MAX_ENTRIES);
   return fresh;
 }
 
-export function skipDecision(runId: string, now: number = Date.now()): DecisionSkip[] {
-  if (!runId) return loadSkips(now);
-  const next = [{runId, at: now}, ...loadSkips(now).filter((e) => e.runId !== runId)].slice(
-    0,
-    MAX_ENTRIES,
-  );
-  write(next);
+export function skipDecision(
+  runId: string,
+  now: number = Date.now(),
+  actorKey = 'anonymous',
+): DecisionSkip[] {
+  if (!runId) return loadSkips(now, actorKey);
+  const next = [
+    {runId, at: now},
+    ...loadSkips(now, actorKey).filter((e) => e.runId !== runId),
+  ].slice(0, MAX_ENTRIES);
+  write(next, actorKey);
   return next;
 }
 
-export function unskipDecision(runId: string, now: number = Date.now()): DecisionSkip[] {
-  const next = loadSkips(now).filter((e) => e.runId !== runId);
-  write(next);
+export function unskipDecision(
+  runId: string,
+  now: number = Date.now(),
+  actorKey = 'anonymous',
+): DecisionSkip[] {
+  const next = loadSkips(now, actorKey).filter((e) => e.runId !== runId);
+  write(next, actorKey);
   return next;
 }
 
-export function clearSkips(): DecisionSkip[] {
-  write([]);
+export function clearSkips(actorKey = 'anonymous'): DecisionSkip[] {
+  write([], actorKey);
   return [];
 }
 

@@ -8,8 +8,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.LinkedHashSet;
-import java.util.Set;
 
 import com.navneet.executespec.security.SafeWorkspacePath;
 
@@ -88,8 +86,7 @@ public final class PreviewArtifactWriter {
    * file is kept verbatim first, then the ExecuteSpec security block is appended. Appending last is
    * deliberate — {@code .dockerignore} evaluates patterns in order and a later pattern wins, so a
    * customer re-include (e.g. {@code *} then {@code !secret.pem}) can never pull a credential or a
-   * control directory back into the build context. Generated pattern lines already present in the
-   * customer file are skipped to avoid noise.
+   * control directory back into the build context. Only an identical final block is reused.
    *
    * <p>The customer's original bytes are preserved to {@code .dockerignore.user} (mirroring the
    * docker-compose backup convention) so the run workspace deliverable can be restored.
@@ -142,24 +139,8 @@ public final class PreviewArtifactWriter {
     if (existing == null || existing.isBlank()) {
       return generated;
     }
-    Set<String> existingPatterns = new LinkedHashSet<>();
-    for (String line : existing.split("\n", -1)) {
-      String trimmed = line.strip();
-      if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
-        existingPatterns.add(trimmed);
-      }
-    }
-    StringBuilder out = new StringBuilder();
-    out.append(existing.stripTrailing()).append("\n\n").append(MERGE_MARKER).append('\n');
-    for (String line : generated.split("\n", -1)) {
-      String trimmed = line.strip();
-      // Keep comments/blank lines from the generated block for readability; skip pattern lines the
-      // customer already declared so the merged file does not repeat them.
-      if (!trimmed.isEmpty() && !trimmed.startsWith("#") && existingPatterns.contains(trimmed)) {
-        continue;
-      }
-      out.append(line).append('\n');
-    }
-    return out.toString();
+    String block = MERGE_MARKER + "\n" + generated.stripTrailing();
+    if (existing.stripTrailing().endsWith("\n" + block)) return existing;
+    return existing.stripTrailing() + "\n\n" + block + "\n";
   }
 }

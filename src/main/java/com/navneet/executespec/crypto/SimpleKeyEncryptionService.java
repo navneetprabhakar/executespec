@@ -71,6 +71,9 @@ public class SimpleKeyEncryptionService {
   @PostConstruct
   void init() {
     if (!cryptoProperties.isEnabled()) {
+      if (cryptoProperties.isRequireEncryption()) {
+        throw new IllegalStateException("Required encryption cannot be disabled");
+      }
       log.warn("[Crypto] Encryption DISABLED via config — all API keys stored as plaintext");
       passthrough = true;
       return;

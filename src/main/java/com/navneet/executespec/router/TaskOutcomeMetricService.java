@@ -245,8 +245,7 @@ public class TaskOutcomeMetricService {
     EffectiveRouteProjection effective = effectiveRoutes.forTask(runId, outcome.taskId());
     return switch (effective.attribution()) {
       case LEDGER -> new RouteKey(effective.provider(), effective.model());
-      case MIXED -> null;
-      case UNATTRIBUTED -> new RouteKey(outcome.dispatchedProvider(), outcome.dispatchedModel());
+      case MIXED, UNATTRIBUTED -> null;
     };
   }
 

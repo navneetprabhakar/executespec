@@ -24,16 +24,14 @@ class PreviewGarbageCollectorTest {
   void onlyTheNodeThatAtomicallyClaimsAnExpiredPreviewTearsItDown() {
     PreviewRegistry won = expired("won");
     PreviewRegistry lost = expired("lost");
-    when(registry.findByStatusAndExpiresAtBeforeOrderByExpiresAtAsc(
-            eq("active"), any(Instant.class), any(Pageable.class)))
-        .thenReturn(List.of(won, lost));
-    when(registry.claimExpiredForGc(eq("won"), any(Instant.class))).thenReturn(1);
-    when(registry.claimExpiredForGc(eq("lost"), any(Instant.class))).thenReturn(0);
+    when(registry.reapable(any(Pageable.class))).thenReturn(List.of(won, lost));
+    when(registry.claimTeardown(eq("won"), any(java.util.UUID.class), eq(false))).thenReturn(1);
+    when(registry.claimTeardown(eq("lost"), any(java.util.UUID.class), eq(false))).thenReturn(0);
 
     collector.collectExpired();
 
-    verify(deployment).teardownClaimed("won");
-    verify(deployment, never()).teardownClaimed("lost");
+    verify(deployment).teardownClaimed(eq("won"), any(java.util.UUID.class));
+    verify(deployment, never()).teardownClaimed(eq("lost"), any(java.util.UUID.class));
   }
 
   private static PreviewRegistry expired(String id) {

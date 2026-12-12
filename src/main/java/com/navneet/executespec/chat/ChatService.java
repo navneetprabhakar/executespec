@@ -163,6 +163,8 @@ public class ChatService {
    * Append a user message, call the LLM, append the reply, save. Throws if the run isn't terminal
    * (chat only makes sense after the run is done) or the message cap is hit.
    */
+  @org.springframework.transaction.annotation.Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
   public SendResult send(String runId, String userMessage) {
     if (userMessage == null || userMessage.isBlank()) {
       throw new IllegalArgumentException("message is required");
@@ -186,6 +188,36 @@ public class ChatService {
               + " chat messages per run exceeded. Submit a new run to continue.");
     }
 
+    var token = java.util.UUID.randomUUID();
+    String prior = run.getChatHistoryJson();
+    String status = run.getStatus();
+    if (runRepo.reserveChat(runId, status, prior, token) != 1)
+      throw new IllegalStateException(
+          "Chat changed or another turn is in progress. Refresh and retry.");
+    try {
+      var result = answer(runId, safeUserMessage, run, history, userCount);
+      history.add(new ChatMessage("user", safeUserMessage));
+      history.add(new ChatMessage("assistant", result.reply()));
+      if (runRepo.finishChat(runId, status, prior, token, serialize(history), history.size()) != 1)
+        throw new IllegalStateException(
+            "Chat changed before this reply could be saved. Refresh and retry.");
+      return result;
+    } catch (RuntimeException | Error failure) {
+      try {
+        runRepo.releaseChat(runId, token);
+      } catch (RuntimeException cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+      throw failure;
+    }
+  }
+
+  private SendResult answer(
+      String runId,
+      String safeUserMessage,
+      PipelineRun run,
+      List<ChatMessage> history,
+      long userCount) {
     // A deterministic plan-contract rejection is already fully answered by server-owned run
     // evidence. Do not spend another provider call merely to paraphrase it: besides wasting
     // tokens, a model can reinterpret the umbrella PLANNER_UNAVAILABLE status as an outage even
@@ -194,11 +226,6 @@ public class ChatService {
     var deterministicAnswer = RunChatDeterministicAnswer.answer(run, safeUserMessage);
     if (deterministicAnswer.isPresent()) {
       String reply = contextSanitizer.sanitizeOutput(deterministicAnswer.get());
-      history.add(new ChatMessage("user", safeUserMessage));
-      history.add(new ChatMessage("assistant", reply));
-      run.setChatHistoryJson(serialize(history));
-      run.setChatMessageCount(history.size());
-      runRepo.save(run);
       return new SendResult(reply, (int) userCount + 1, MAX_USER_MESSAGES, true, null);
     }
 
@@ -284,13 +311,6 @@ public class ChatService {
           safeFailure);
       throw new RuntimeException("Chat failed: " + safeFailure);
     }
-
-    // Persist: append both messages + bump counter.
-    history.add(new ChatMessage("user", safeUserMessage));
-    history.add(new ChatMessage("assistant", reply));
-    run.setChatHistoryJson(serialize(history));
-    run.setChatMessageCount(history.size());
-    runRepo.save(run);
 
     return new SendResult(
         reply,

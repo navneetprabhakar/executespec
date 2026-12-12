@@ -21,7 +21,7 @@ class AgentSessionHistoryServiceTest {
 
   @Test
   void clearDeletesTranscriptButRetainsSessionAndReturnsCounts() {
-    AgentSessionReadService reads = mock(AgentSessionReadService.class);
+    AgentSessionLifecycleService reads = mock(AgentSessionLifecycleService.class);
     AgentSessionRepository sessions = mock(AgentSessionRepository.class);
     AgentTurnRepository turns = mock(AgentTurnRepository.class);
     AgentActionEventRepository events = mock(AgentActionEventRepository.class);
@@ -30,7 +30,7 @@ class AgentSessionHistoryServiceTest {
     AppUserDetails user = mock(AppUserDetails.class);
     AgentSession session =
         AgentSession.builder().id("s1").title("old").updatedAt(Instant.MIN).build();
-    when(reads.requireSession("s1", user)).thenReturn(session);
+    when(reads.requireIdleForHistoryReset("s1", user)).thenReturn(session);
     when(turns.countBySessionId("s1")).thenReturn(3L);
     when(events.countBySessionId("s1")).thenReturn(7L);
 
@@ -48,14 +48,14 @@ class AgentSessionHistoryServiceTest {
 
   @Test
   void ownershipFailureStopsBeforeAnyDelete() {
-    AgentSessionReadService reads = mock(AgentSessionReadService.class);
+    AgentSessionLifecycleService reads = mock(AgentSessionLifecycleService.class);
     AgentSessionRepository sessions = mock(AgentSessionRepository.class);
     AgentTurnRepository turns = mock(AgentTurnRepository.class);
     AgentActionEventRepository events = mock(AgentActionEventRepository.class);
     AgentSessionHistoryService service =
         new AgentSessionHistoryService(reads, sessions, turns, events);
     AppUserDetails user = mock(AppUserDetails.class);
-    when(reads.requireSession("s1", user))
+    when(reads.requireIdleForHistoryReset("s1", user))
         .thenThrow(new ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN));
 
     org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.clear("s1", user))
@@ -67,7 +67,7 @@ class AgentSessionHistoryServiceTest {
 
   @Test
   void repeatedClearIsIdempotentAfterTranscriptAlreadyGone() {
-    AgentSessionReadService reads = mock(AgentSessionReadService.class);
+    AgentSessionLifecycleService reads = mock(AgentSessionLifecycleService.class);
     AgentSessionRepository sessions = mock(AgentSessionRepository.class);
     AgentTurnRepository turns = mock(AgentTurnRepository.class);
     AgentActionEventRepository events = mock(AgentActionEventRepository.class);
@@ -75,7 +75,7 @@ class AgentSessionHistoryServiceTest {
         new AgentSessionHistoryService(reads, sessions, turns, events);
     AppUserDetails user = mock(AppUserDetails.class);
     AgentSession session = AgentSession.builder().id("s1").build();
-    when(reads.requireSession("s1", user)).thenReturn(session);
+    when(reads.requireIdleForHistoryReset("s1", user)).thenReturn(session);
     when(turns.countBySessionId("s1")).thenReturn(0L);
     when(events.countBySessionId("s1")).thenReturn(0L);
 

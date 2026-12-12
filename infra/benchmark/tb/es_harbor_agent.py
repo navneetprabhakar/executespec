@@ -114,6 +114,7 @@ class ExecuteSpecAgent(BaseAgent):
             }
         ]
         run_id = None
+        handled_calls = set()
         tools = 0
         final = None
         # Mint the one end-to-end deadline before auth/network setup so setup/queue time counts.
@@ -137,41 +138,53 @@ class ExecuteSpecAgent(BaseAgent):
 
                 url = f"{self.base}/api/runs/{run_id}/events?token={sse_token}"
                 headers = {"Accept": "text/event-stream", "Last-Event-ID": "0"}
-                async with client.stream("GET", url, headers=headers, timeout=None) as resp:
-                    buf = []
-                    async for line in resp.aiter_lines():
-                        if line == "":  # frame boundary
-                            ev = self._parse_frame(buf)
-                            buf = []
-                            if not ev:
-                                continue
-                            etype = ev.get("type")
-                            if etype == "TOOL_CALL":
-                                frame = json.loads(ev["payload"])
-                                call_id, tname = frame["callId"], frame["name"]
-                                targs = frame.get("args", {})
-                                if isinstance(targs, str):
-                                    try:
-                                        targs = json.loads(targs)
-                                    except Exception:
-                                        targs = {}
-                                tools += 1
-                                step = self._add_tool_call_step(call_id, tname, targs)
-                                env_result = await self._exec_tool(
-                                    tname,
-                                    targs,
-                                    environment,
-                                    frame.get("absoluteDeadlineEpochMs"),
-                                    frame.get("shutdownReserveMs", 0),
-                                )
-                                self._attach_tool_result(step, call_id, env_result)
-                                await self._post(client, f"/api/runs/{run_id}/tool-results", token,
-                                                 {"callId": call_id, "result": env_result})
-                            elif etype == "COMPLETE":
-                                final = ev.get("payload")
-                                break
-                        else:
-                            buf.append(line)
+                remaining = absolute_deadline_epoch_ms / 1000 - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("Deadline expired before stream admission")
+                async with asyncio.timeout(remaining):
+                    async with client.stream("GET", url, headers=headers, timeout=None) as resp:
+                        if resp.status_code != 200:
+                            raise RuntimeError(f"Event stream HTTP {resp.status_code}")
+                        buf = []
+                        async for line in resp.aiter_lines():
+                            if line == "":  # frame boundary
+                                ev = self._parse_frame(buf)
+                                buf = []
+                                if not ev:
+                                    continue
+                                etype = ev.get("type")
+                                if etype == "TOOL_CALL":
+                                    frame = json.loads(ev["payload"])
+                                    call_id, tname = frame["callId"], frame["name"]
+                                    if not call_id or call_id in handled_calls:
+                                        raise RuntimeError("Missing or repeated tool call identity")
+                                    handled_calls.add(call_id)
+                                    targs = frame.get("args", {})
+                                    if isinstance(targs, str):
+                                        try:
+                                            targs = json.loads(targs)
+                                        except Exception:
+                                            targs = {}
+                                    tools += 1
+                                    step = self._add_tool_call_step(call_id, tname, targs)
+                                    env_result = await self._exec_tool(
+                                        tname,
+                                        targs,
+                                        environment,
+                                        frame.get("absoluteDeadlineEpochMs"),
+                                        frame.get("shutdownReserveMs", 0),
+                                    )
+                                    self._attach_tool_result(step, call_id, env_result)
+                                    await self._post(client, f"/api/runs/{run_id}/tool-results", token,
+                                                     {"callId": call_id, "result": env_result})
+                                elif etype == "COMPLETE":
+                                    final = ev.get("payload") or None
+                                    break
+                            else:
+                                buf.append(line)
+
+                if final is None:
+                    raise RuntimeError("Event stream ended without COMPLETE evidence")
 
                 self.logger.info(f"[es] run={run_id} terminal={final} tools={tools}")
                 # populate context cost/tokens from the run cost snapshot

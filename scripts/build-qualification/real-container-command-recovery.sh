@@ -18,9 +18,21 @@ filesystem_saga_migration="src/main/resources/db/migration/V397__journal_workspa
 reconciliation_failure_migration="src/main/resources/db/migration/V398__persist_terminal_reconciliation_failures.sql"
 log_file="${output_dir}/maven-test.log"
 
+output_dir="$(cd "${output_dir}" && pwd)"
 cd "${repo_root}"
+printf '%s\n' '{"schemaVersion":1,"status":"FAILED"}' > "${output_dir}/summary.json"
+report="target/surefire-reports/TEST-com.navneet.executespec.sandbox.${test_class}.xml"
+source_digest() {
+  python3 scripts/build-qualification/recovery_report.py source
+}
+source_before="$(source_digest)"
+image="executespec/sandbox-toolchain:litmus-20260802"
+image_id="$(docker image inspect "${image}" --format '{{.Id}}')"
+[[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
+export RECOVERY_IMAGE_ID="$image_id"
 export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@21}"
 
+export RECOVERY_PROOF_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 if ! mvn -q -Pintegration -Dtest="${test_class}" test 2>&1 | tee "${log_file}"; then
   jq -n \
     --arg status "FAILED" \
@@ -31,12 +43,12 @@ if ! mvn -q -Pintegration -Dtest="${test_class}" test 2>&1 | tee "${log_file}"; 
   exit 1
 fi
 
-report="target/surefire-reports/TEST-com.navneet.executespec.sandbox.${test_class}.xml"
+
+migration_head="$(python3 scripts/build-qualification/recovery_report.py "$report" crashWindowsConvergeWithoutLateSuccessAndReplacementOwnerDestroysUnknownRuntime "$RECOVERY_PROOF_ID")"
+[[ "$source_before" == "$(source_digest)" ]]
 cp "${report}" "${output_dir}/"
 
 git_diff_sha="$(git diff --binary | shasum -a 256 | awk '{print $1}')"
-image="executespec/sandbox-toolchain:litmus-20260802"
-image_id="$(docker image inspect "${image}" --format '{{.Id}}')"
 docker_version="$(docker version --format '{{.Server.Version}}')"
 report_sha="$(shasum -a 256 "${report}" | awk '{print $1}')"
 source_sha="$(shasum -a 256 "${test_source}" | awk '{print $1}')"
@@ -59,7 +71,7 @@ jq -n \
   --arg dockerServerVersion "${docker_version}" \
   --arg image "${image}" \
   --arg imageId "${image_id}" \
-  --arg migrationHead "V398" \
+  --arg sourceSha256 "$source_before" --arg migrationHead "$migration_head" \
   --arg migrationSha256 "${migration_sha}" \
   --arg publicationMigrationSha256 "${publication_migration_sha}" \
   --arg cleanupMigrationSha256 "${cleanup_migration_sha}" \
@@ -82,6 +94,7 @@ jq -n \
     dockerServerVersion: $dockerServerVersion,
     containerImage: $image,
     containerImageId: $imageId,
+    sourceSha256:$sourceSha256,
     migrationHead: $migrationHead,
     migrationSha256: $migrationSha256,
     publicationMigrationSha256: $publicationMigrationSha256,

@@ -1,12 +1,10 @@
 package com.navneet.executespec.deployment.preview.engine;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 import com.navneet.executespec.deployment.preview.PreviewProperties;
+import com.navneet.executespec.testgen.BoundedProcess;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,6 +56,7 @@ public class BuildCachePruneJob {
           cacheOut.replaceAll("\\s+", " ").trim());
     }
 
+    if (Thread.currentThread().isInterrupted()) return;
     String imgOut =
         exec(
             List.of(
@@ -80,18 +79,12 @@ public class BuildCachePruneJob {
   private String exec(List<String> cmd) {
     try {
       ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
-      Process p = pb.start();
-      StringBuilder sb = new StringBuilder();
-      try (BufferedReader br =
-          new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-        String line;
-        while ((line = br.readLine()) != null) sb.append(line).append('\n');
-      }
-      if (!p.waitFor(120, TimeUnit.SECONDS)) {
-        p.destroyForcibly();
+      var result = BoundedProcess.runTail(pb, Duration.ofSeconds(120), 8000);
+      if (!result.finished() || result.exitCode() != 0) {
+        log.warn("Build cache command failed or timed out (exit={})", result.exitCode());
         return null;
       }
-      return sb.toString();
+      return result.output();
     } catch (Exception e) {
       log.warn("build-cache prune failed: {}", e.getMessage());
       return null;

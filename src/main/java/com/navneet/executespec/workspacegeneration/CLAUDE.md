@@ -382,3 +382,27 @@ A manifest-only bootstrap can resolve the existing Python adapter from the decla
 and an authoritative `requirements.txt`, `pyproject.toml`, or `setup.cfg` output, even when task
 prose omits language names. This fallback applies only after path/prose classification is unresolved;
 explicit conflicting source types, unknown project labels, and arbitrary outputs remain unqualified.
+
+## Repair migration V404 and recovery evidence (2026-12-11)
+
+V404 restores provisioned-remote identity equality as a CHECK and requires complete, exact-length
+Git object IDs for PREPARED repository receipts. It validates existing rows; inconsistent historical
+receipts stop migration and require evidence-led reconciliation, never rewriting applied history.
+Environment receipts remain append-only while their parent attempt exists. Their delete guard now
+permits the existing FK cascade after an authorized parent deletion; independent parent retention
+holds still apply. `PublicationRetentionRepairPostgresIntegrationTest` applies V390/V392/V396/V404
+against PostgreSQL with minimal dependency tables and checks these boundaries, not whole-schema boot.
+
+Unavailable disposable verification carries achieved proof NONE, which never qualifies as a
+required acceptance strength. Receipt test execution/counts describe the workspace test component;
+required-runtime execution is recorded separately. Missing runtime proof cannot become acceptance.
+
+Recovery selects pre-dispatch obligations from durable checkpoint identity and pending archive
+steps, not the transient state overwritten during takeover. Both ROLLING_BACK and retryable
+RECOVERY_FAILED can therefore retain their original no-checkpoint/archive obligations. Exact leases,
+checkpoint generations and conservative uncertain-side-effect handling remain mandatory.
+
+The local full-schema boot cohort now persists both unavailable factory results through the real
+lifecycle and PostgreSQL receipt constraints: NONE proof and Python runtime unavailable with two
+completed workspace tests. Both retain VERIFYING and the original accepted frontier. External
+execution and filesystem generation attestation are substituted; this is not live sandbox qualification.

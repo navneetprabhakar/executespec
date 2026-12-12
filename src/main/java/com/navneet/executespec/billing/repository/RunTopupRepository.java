@@ -46,7 +46,7 @@ public interface RunTopupRepository extends JpaRepository<RunTopup, UUID> {
 
   Optional<RunTopup> findByGatewayOrderId(String gatewayOrderId);
 
-  @Modifying
+  @Modifying(clearAutomatically = true, flushAutomatically = true)
   @Query(
       "UPDATE RunTopup r SET r.gatewayPaymentId = :paymentId, r.remaining = r.quantity, "
           + "r.status = 'ACTIVE', r.expiresAt = null, r.updatedAt = :now "
@@ -56,7 +56,7 @@ public interface RunTopupRepository extends JpaRepository<RunTopup, UUID> {
       @Param("paymentId") String paymentId,
       @Param("now") Instant now);
 
-  @Modifying
+  @Modifying(clearAutomatically = true, flushAutomatically = true)
   @Query(
       "UPDATE RunTopup r SET r.gatewayPaymentId = :paymentId, r.remaining = 0, "
           + "r.status = 'CREDITED', r.expiresAt = null, r.updatedAt = :now "
@@ -79,9 +79,9 @@ public interface RunTopupRepository extends JpaRepository<RunTopup, UUID> {
    */
   @Modifying(clearAutomatically = true, flushAutomatically = true)
   @Query(
-      "UPDATE RunTopup r SET r.gatewayOrderId = :sessionId, r.gatewayPaymentId = :paymentId, "
+      "UPDATE RunTopup r SET r.gatewayPaymentId = :paymentId, "
           + "r.remaining = 0, r.status = 'CREDITED', r.expiresAt = null, r.updatedAt = :now "
-          + "WHERE r.id = :id AND r.status = 'PENDING'")
+          + "WHERE r.id = :id AND r.gatewayOrderId = :sessionId AND r.status = 'PENDING'")
   int claimPendingStripeTopup(
       @Param("id") UUID id,
       @Param("sessionId") String sessionId,

@@ -13,11 +13,14 @@ import com.navneet.executespec.cost.RunCostTracker;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import lombok.RequiredArgsConstructor;
 
 @Component
+@Transactional(propagation = Propagation.MANDATORY)
 @RequiredArgsConstructor
 class AgentStreamTurnLifecycle {
 
@@ -30,15 +33,15 @@ class AgentStreamTurnLifecycle {
       String assistantSummary,
       RunCostTracker.Snapshot cost,
       String status) {
+    if ("STREAMING".equals(status)) {
+      throw new IllegalArgumentException("Completion requires a terminal turn status");
+    }
     AgentTurn turn =
         turnRepo
-            .findById(ctx.turnId())
+            .findByIdForUpdate(ctx.turnId())
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "turn not found"));
-    // RR-489 — settle a stream turn at most once. A callback, client retry or provider/emitter
-    // race can re-enter complete(); without this compare-and-set from STREAMING the same provider
-    // spend was appended to the usage ledger and completion event stream on every call. This is an
-    // application-level CAS; a hard cross-JVM guarantee still requires a unique (source_type,
-    // source_id) ledger constraint (migration, deferred).
+    // The database row lock serializes every terminal contender, including recovery.
+    // The facade's transaction commits the turn, usage projection and terminal event together.
     if (!"STREAMING".equals(turn.getStatus())) {
       return;
     }
@@ -70,30 +73,18 @@ class AgentStreamTurnLifecycle {
 
   void fail(
       AgentSessionService.StreamTurnContext ctx, String message, RunCostTracker.Snapshot cost) {
-    turnRepo
-        .findById(ctx.turnId())
-        .ifPresent(
-            turn -> {
-              // RR-489/RR-1453 — only settle a STREAMING turn: the terminal transition and its
-              // usage-ledger row must fire once even if fail() is retried, and a paid failure must
-              // still record its spend rather than persist zero.
-              if (!"STREAMING".equals(turn.getStatus())) {
-                return;
-              }
-              turn.setStatus("ERROR");
-              setAssistantContent(
-                  turn, AgentText.firstNonBlank(message, turn.getAssistantSummary()));
-              if (cost != null) {
-                turn.setInputTokens(cost.inputTokens());
-                turn.setOutputTokens(cost.outputTokens());
-                turn.setReasoningTokens(cost.reasoningTokens());
-                turn.setCostUsd(cost.costUsd());
-              }
-              turnRepo.save(turn);
-              if (hasSpend(cost)) {
-                recordUsage(ctx, cost);
-              }
-            });
+    AgentTurn turn = turnRepo.findByIdForUpdate(ctx.turnId()).orElse(null);
+    if (turn == null || !"STREAMING".equals(turn.getStatus())) return;
+    turn.setStatus("ERROR");
+    setAssistantContent(turn, AgentText.firstNonBlank(message, turn.getAssistantSummary()));
+    if (cost != null) {
+      turn.setInputTokens(cost.inputTokens());
+      turn.setOutputTokens(cost.outputTokens());
+      turn.setReasoningTokens(cost.reasoningTokens());
+      turn.setCostUsd(cost.costUsd());
+    }
+    turnRepo.save(turn);
+    if (hasSpend(cost)) recordUsage(ctx, cost);
     Map<String, Object> payload = new LinkedHashMap<>();
     payload.put("message", message == null ? "" : message);
     if (cost != null) {
@@ -146,29 +137,22 @@ class AgentStreamTurnLifecycle {
       String partialSummary,
       RunCostTracker.Snapshot cost) {
     String exactPartial = blankToNull(partialSummary);
-    turnRepo
-        .findById(ctx.turnId())
-        .ifPresent(
-            turn -> {
-              if ("STREAMING".equals(turn.getStatus())) {
-                turn.setStatus("CANCELLED");
-                setAssistantContent(
-                    turn,
-                    AgentText.firstNonBlank(
-                        exactPartial == null ? "Stream disconnected." : exactPartial,
-                        turn.getAssistantSummary()));
-                if (cost != null) {
-                  turn.setInputTokens(cost.inputTokens());
-                  turn.setOutputTokens(cost.outputTokens());
-                  turn.setReasoningTokens(cost.reasoningTokens());
-                  turn.setCostUsd(cost.costUsd());
-                }
-                turnRepo.save(turn);
-                if (hasSpend(cost)) {
-                  recordUsage(ctx, cost);
-                }
-              }
-            });
+    AgentTurn turn = turnRepo.findByIdForUpdate(ctx.turnId()).orElse(null);
+    if (turn == null || !"STREAMING".equals(turn.getStatus())) return;
+    turn.setStatus("CANCELLED");
+    setAssistantContent(
+        turn,
+        AgentText.firstNonBlank(
+            exactPartial == null ? "Stream disconnected." : exactPartial,
+            turn.getAssistantSummary()));
+    if (cost != null) {
+      turn.setInputTokens(cost.inputTokens());
+      turn.setOutputTokens(cost.outputTokens());
+      turn.setReasoningTokens(cost.reasoningTokens());
+      turn.setCostUsd(cost.costUsd());
+    }
+    turnRepo.save(turn);
+    if (hasSpend(cost)) recordUsage(ctx, cost);
     Map<String, Object> payload = new LinkedHashMap<>();
     payload.put("message", "client disconnected");
     payload.put("partial", exactPartial != null);

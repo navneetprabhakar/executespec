@@ -20,19 +20,21 @@
 
 export const AGENT_COMPOSER_DRAFT_MAX_CHARS = 20_000;
 
-const KEY_PREFIX = 'es:agent-draft:v1:';
+const KEY_PREFIX = 'es:agent-draft:v2:';
 
 /** Route scope of the agent surface — mirrors IdeAgent's `{projectId, runId}`. */
 export interface AgentDraftScope {
+  actorKey?: string;
   projectId?: string | null;
   runId?: string | null;
 }
 
 /** Stable storage key for a scope: run beats project beats the global surface. */
 export function agentComposerDraftKey(scope: AgentDraftScope): string {
-  if (scope.runId) return `${KEY_PREFIX}run:${scope.runId}`;
-  if (scope.projectId) return `${KEY_PREFIX}project:${scope.projectId}`;
-  return `${KEY_PREFIX}global`;
+  const prefix = `${KEY_PREFIX}${scope.actorKey ?? 'anonymous'}:`;
+  if (scope.runId) return `${prefix}run:${scope.runId}`;
+  if (scope.projectId) return `${prefix}project:${scope.projectId}`;
+  return `${prefix}global`;
 }
 
 function storage(): Storage | null {

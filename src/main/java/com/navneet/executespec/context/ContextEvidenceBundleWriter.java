@@ -4,8 +4,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.LinkedHashSet;
@@ -91,8 +89,10 @@ public class ContextEvidenceBundleWriter {
 
     ObjectNode sources = root.putObject("sources");
     sources.put(
-        "contextDocumentSha256", sha256(readSource(contextDir.resolve("CODEBASE_CONTEXT.md"))));
-    sources.put("decisionsSha256", sha256(readSource(contextDir.resolve("decisions.md"))));
+        "contextDocumentSha256",
+        sha256(readSource(projectPath, contextDir.resolve("CODEBASE_CONTEXT.md"))));
+    sources.put(
+        "decisionsSha256", sha256(readSource(projectPath, contextDir.resolve("decisions.md"))));
     String repoHeadSha = resolveRepoHeadSha(projectPath);
     if (repoHeadSha != null) sources.put("repoHeadSha", repoHeadSha);
     RepoStateFingerprint repoState = resolveRepoState(projectPath);
@@ -122,19 +122,11 @@ public class ContextEvidenceBundleWriter {
     putList(handoff, "failures", input.failures());
     putList(handoff, "doNotRepeat", input.doNotRepeat());
 
-    Path temp = contextDir.resolve(FILE_NAME + ".tmp-" + safeRunId(runId));
-    Files.writeString(
-        temp,
+    WorkspaceArtifactStore.replace(
+        projectPath,
+        target,
         objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(root) + "\n",
-        StandardCharsets.UTF_8,
-        StandardOpenOption.CREATE,
-        StandardOpenOption.TRUNCATE_EXISTING,
-        StandardOpenOption.WRITE);
-    try {
-      Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-    } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-      Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-    }
+        8 * 1024 * 1024);
     return target;
   }
 
@@ -152,7 +144,8 @@ public class ContextEvidenceBundleWriter {
     }
     Path target = contextDir.resolve(FILE_NAME);
     try {
-      JsonNode root = objectMapper.readTree(Files.readString(target));
+      JsonNode root =
+          objectMapper.readTree(WorkspaceArtifactStore.read(projectPath, target, 8 * 1024 * 1024));
       if (root == null || root.path("schemaVersion").asInt(-1) != SCHEMA_VERSION) {
         return Optional.empty();
       }
@@ -166,8 +159,8 @@ public class ContextEvidenceBundleWriter {
       if (!Files.isRegularFile(contextSource) || !Files.isRegularFile(decisionsSource)) {
         return Optional.empty();
       }
-      String contextHash = sha256(readSource(contextSource));
-      String decisionsHash = sha256(readSource(decisionsSource));
+      String contextHash = sha256(readSource(projectPath, contextSource));
+      String decisionsHash = sha256(readSource(projectPath, decisionsSource));
       if (!contextHash.equals(sources.path("contextDocumentSha256").asText())
           || !decisionsHash.equals(sources.path("decisionsSha256").asText())) {
         return Optional.empty();
@@ -207,8 +200,11 @@ public class ContextEvidenceBundleWriter {
     deduped.forEach(array::add);
   }
 
-  private static String readSource(Path path) throws IOException {
-    return Files.exists(path) ? Files.readString(path, StandardCharsets.UTF_8) : "";
+  private static String readSource(Path workspace, Path path) throws IOException {
+    SafeWorkspacePath.requireWithin(workspace, path);
+    return Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        ? WorkspaceArtifactStore.read(workspace, path, 8 * 1024 * 1024)
+        : "";
   }
 
   private static String cap(String value, int max) {
@@ -331,7 +327,8 @@ public class ContextEvidenceBundleWriter {
    */
   private static long streamInto(MessageDigest digest, Path file, long cap) {
     long total = 0L;
-    try (java.io.InputStream in = Files.newInputStream(file)) {
+    try (java.io.InputStream in =
+        Files.newInputStream(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
       byte[] buffer = new byte[STATE_READ_BUFFER];
       while (total < cap) {
         int want = (int) Math.min(buffer.length, cap - total);

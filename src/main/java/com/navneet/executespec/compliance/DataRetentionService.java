@@ -62,12 +62,7 @@ public class DataRetentionService {
    */
   private static final int ARCHIVED_RUN_PURGE_DAYS = 90;
 
-  /**
-   * RR-090 — how long erasure waits for a user's just-cancelled live runs to reach a terminal
-   * status before recording a durable retry obligation. {@code cancel()} flips the run to {@code
-   * CANCELLED} synchronously, so this is a safety margin for a run that raced in or a cancel that
-   * threw, not the common path.
-   */
+  /** Maximum wait for cancellation after durable intent has been recorded. */
   private static final Duration ERASURE_SETTLE_TIMEOUT = Duration.ofSeconds(10);
 
   /** Poll interval while waiting for cancelled runs to terminalise. */
@@ -124,33 +119,18 @@ public class DataRetentionService {
   }
 
   /**
-   * Settles then erases a user's runs (GDPR / Article-17 right-to-erasure).
+   * Settles and tombstones terminal runs. Physical storage deletion is a separate operation.
    *
-   * <p>RR-090 (2026-07-21) — this used to merely SKIP live runs and log "erasure INCOMPLETE",
-   * leaving the obligation unmet with no follow-up. It now actually completes:
-   *
-   * <ol>
-   *   <li><b>Cancel first.</b> Every one of the user's live (non-terminal) runs is settled through
-   *       the real cancellation path, {@link RunLifecycleService#cancel(String)} — which atomically
-   *       flips the run to {@code CANCELLED}, signals the plan gate, interrupts the pipeline future
-   *       and closes opened PRs. This is not a status hack; it is the same operation the cancel
-   *       endpoint uses.
-   *   <li><b>Wait bounded.</b> {@link #awaitTerminal(String)} then confirms the runs have reached a
-   *       terminal status, up to {@link #ERASURE_SETTLE_TIMEOUT}. Because {@code cancel()} is
-   *       synchronous this is usually immediate.
-   *   <li><b>Erase.</b> Terminal rows (now including the just-cancelled ones) are tombstoned via
-   *       the terminal-status allowlist, so nothing live is tombstoned out from under an active
-   *       worker.
-   *   <li><b>Track the remainder.</b> If any run still cannot be confirmed terminal within the
-   *       bound, a durable {@link PendingErasureObligation} is recorded so the daily sweep retries
-   *       it ({@link #retryPendingErasures()}) — the incompleteness is a tracked, retryable state,
-   *       not a dropped log line. When nothing remains live, any prior obligation is cleared.
-   * </ol>
+   * <p>Record an attempt before reading live runs. Request cancellation through {@link
+   * RunLifecycleService#cancel(String)}, wait up to {@link #ERASURE_SETTLE_TIMEOUT} and tombstone
+   * only confirmed terminal runs. Only the current attempt may clear the obligation after
+   * settlement. Interrupted passes are retried by {@link #retryPendingErasures()}.
    *
    * @param userId user requesting erasure
    * @return outcome carrying the tombstoned count and any runs still live after the settle window
    */
   public ErasureResult eraseUserData(String userId) {
+    var attempt = obligationStore.begin(userId);
     // 1. Settle live runs through the real cancellation path before erasing anything.
     List<PipelineRun> live =
         runRepository.findNonTerminalByUserId(userId, PipelineRunRepository.TERMINAL_STATUSES);
@@ -175,10 +155,10 @@ public class DataRetentionService {
     // 3. Tombstone the terminal rows (includes the runs cancelled in step 1).
     int deleted = obligationStore.softDeleteTerminal(userId);
 
-    // 4. Record or clear the durable obligation so incompleteness is retried, not dropped.
+    // 4. Update or clear the existing obligation so incompleteness is retried, not dropped.
     if (stillLive > 0) {
       obligationStore.recordObligation(
-          userId, stillLive, "runs did not terminalise within the settle window");
+          userId, attempt, stillLive, "runs did not terminalise within the settle window");
       log.warn(
           "[DataRetention] GDPR erasure INCOMPLETE for user {}: cancelled {} run(s), tombstoned {}"
               + " terminal run(s), but {} run(s) are still live. A durable erasure obligation was"
@@ -188,9 +168,11 @@ public class DataRetentionService {
           deleted,
           stillLive);
     } else {
-      obligationStore.clearObligation(userId);
+      if (!obligationStore.clearObligation(userId, attempt)) {
+        throw new IllegalStateException("Run settlement superseded or incomplete");
+      }
       log.info(
-          "[DataRetention] GDPR erasure complete for user {}: cancelled {} live run(s), tombstoned"
+          "[DataRetention] Run tombstones settled for user {}: cancelled {} live run(s), tombstoned"
               + " {} terminal run(s).",
           userId,
           cancelled,

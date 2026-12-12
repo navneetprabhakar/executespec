@@ -7,6 +7,8 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.function.Supplier;
 
+import com.navneet.executespec.security.ArtifactPublicationGuard;
+
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.MergeCommand;
 import org.eclipse.jgit.api.MergeResult;
@@ -39,7 +41,10 @@ public class GitTool {
 
   private final StringRedisTemplate redis;
 
-  public GitTool(StringRedisTemplate redis) {
+  private final ArtifactPublicationGuard publicationGuard;
+
+  public GitTool(StringRedisTemplate redis, ArtifactPublicationGuard publicationGuard) {
+    this.publicationGuard = publicationGuard;
     this.redis = redis;
   }
 
@@ -678,7 +683,7 @@ public class GitTool {
       String wsPath = Path.of(workspaceRoot, runId).toAbsolutePath().normalize().toString();
       ProcessBuilder pb =
           com.navneet.executespec.repo.GitProcessAuth.git(
-              pat, java.util.List.of("-C", wsPath, "push", repoUrl, "main"));
+              pat, pushRefArgs(wsPath, repoUrl, "main", null));
       pb.redirectErrorStream(true);
       Process p = pb.start();
       String output = new String(p.getInputStream().readAllBytes());
@@ -716,18 +721,35 @@ public class GitTool {
    * divergent remote (a re-run over a branch a human advanced) is rejected as non-fast-forward
    * rather than clobbered. Either way, no {@code --force}.
    */
-  private static java.util.List<String> pushRefArgs(
-      String dir, String remote, String branch, String expectedRemoteSha) {
+  private String scannedRef(String dir, String source, String branch) throws IOException {
+    String destination = "refs/heads/" + branch;
+    if (!org.eclipse.jgit.lib.Repository.isValidRefName(destination))
+      throw new IOException("Invalid destination");
+    try (Git git = Git.open(Path.of(dir).toFile());
+        var walk = new org.eclipse.jgit.revwalk.RevWalk(git.getRepository())) {
+      var ref = git.getRepository().exactRef(source);
+      if (ref == null || ref.getObjectId() == null)
+        throw new IOException("Missing publication source");
+      var commit = walk.parseCommit(ref.getObjectId());
+      publicationGuard.assertCommitSafe(
+          git.getRepository(), commit.name(), commit.getTree().name());
+      return commit.name() + ":" + destination;
+    }
+  }
+
+  private java.util.List<String> pushRefArgs(
+      String dir, String remote, String branch, String expectedRemoteSha) throws IOException {
+    String pinned = scannedRef(dir, "refs/heads/" + branch, branch);
     if (expectedRemoteSha != null && !expectedRemoteSha.isBlank()) {
       return java.util.List.of(
           "-C",
           dir,
           "push",
           remote,
-          branch,
+          pinned,
           "--force-with-lease=" + branch + ":" + expectedRemoteSha.trim());
     }
-    return java.util.List.of("-C", dir, "push", remote, branch);
+    return java.util.List.of("-C", dir, "push", remote, pinned);
   }
 
   /**
@@ -800,9 +822,15 @@ public class GitTool {
 
       // Push the branch to remote — RR-1668: force-with-lease pinned to the cloned SHA, or a plain
       // non-forced push for a fresh branch. Never an unconditional --force.
-      ProcessBuilder push =
-          com.navneet.executespec.repo.GitProcessAuth.git(
-              pat, pushRefArgs(wsPath, repoUrl, branchName, expectedRemoteSha));
+      ProcessBuilder push;
+      try {
+        push =
+            com.navneet.executespec.repo.GitProcessAuth.git(
+                pat, pushRefArgs(wsPath, repoUrl, branchName, expectedRemoteSha));
+      } catch (IOException | RuntimeException rejected) {
+        checkoutMainOrWarn(wsPath, branchName);
+        throw rejected;
+      }
       push.redirectErrorStream(true);
       Process p2 = push.start();
       String out2 = new String(p2.getInputStream().readAllBytes());
@@ -983,7 +1011,8 @@ public class GitTool {
       ProcessBuilder push =
           com.navneet.executespec.repo.GitProcessAuth.git(
               pat,
-              java.util.List.of("-C", repoDir, "push", remoteUrl, "HEAD:refs/heads/" + branchName));
+              java.util.List.of(
+                  "-C", repoDir, "push", remoteUrl, scannedRef(repoDir, "HEAD", branchName)));
       push.redirectErrorStream(true);
       Process pp = push.start();
       String pushOut = new String(pp.getInputStream().readAllBytes());
@@ -1220,11 +1249,17 @@ public class GitTool {
 
       // Push the branch to remote — RR-1668: force-with-lease pinned to the cloned SHA, or a plain
       // non-forced push for a fresh branch. Never an unconditional --force.
-      ProcessBuilder push =
-          com.navneet.executespec.repo.GitProcessAuth.git(
-              appPassword,
-              "x-bitbucket-api-token-auth",
-              pushRefArgs(wsPath, cloneUrl, branchName, expectedRemoteSha));
+      ProcessBuilder push;
+      try {
+        push =
+            com.navneet.executespec.repo.GitProcessAuth.git(
+                appPassword,
+                "x-bitbucket-api-token-auth",
+                pushRefArgs(wsPath, cloneUrl, branchName, expectedRemoteSha));
+      } catch (IOException | RuntimeException rejected) {
+        checkoutMainOrWarn(wsPath, branchName);
+        throw rejected;
+      }
       push.redirectErrorStream(true);
       Process p2 = push.start();
       String out2 = new String(p2.getInputStream().readAllBytes());

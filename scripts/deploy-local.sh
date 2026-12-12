@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
-# deploy-local.sh — run the Build & Deploy pipeline from a workstation when GitHub
-# Actions minutes are exhausted. Mirrors .github/workflows/deploy.yml step-for-step
+# deploy-local.sh — explicit operator-managed deployment from a workstation.
+# GitHub Actions performs build/test checks only and does not deploy.
 # (build JAR → upload to GCS → env-patch + swap JAR + systemctl restart over IAP SSH
 # → health check → provider-key verify), but authenticates with your LOCAL gcloud
-# (Workload Identity is CI-only) instead of the CI service account.
+# credentials rather than a GitHub Actions service account.
 #
 # SAFETY
 #   --dry-run is the default. It runs ONLY read-only checks (instance list, bucket
@@ -23,7 +23,7 @@
 #   GCP_PROJECT               default: executespecv1
 #   GCE_ZONE                  default: us-east4-b
 #
-# NOT mirrored here (auxiliary + idempotent in CI; the VM already has them):
+# Not provisioned by this operator script (the target VM must already have them):
 #   validator-toolchain install, design-system rsync, docker-image prune, Slack notify.
 set -euo pipefail
 
@@ -49,14 +49,7 @@ while (($#)); do
   esac
 done
 
-# `--sha` NAMES the artifact and is what lands in CURRENT_SHA / RUNNING_SHA and
-# the JAR filename. It does NOT check anything out — the build below packages
-# this working tree. So if the tree is not actually at that commit, the deploy
-# ships one commit's code under another commit's label, and the deploy
-# workflow's RUNNING_SHA check cannot detect it because that marker is written
-# FROM the label. (2026-08-06: shipped pre-merge code as the merge commit
-# exactly this way; only a content diff of the served CSS bundle caught it.)
-# Resolve to a full sha and prove HEAD matches before anything is built.
+# Build from this exact commit. --skip-build reuses only a locally verified candidate.
 if [ -n "$SHA" ]; then
   SHA="$(git rev-parse --verify "${SHA}^{commit}" 2>/dev/null)" || {
     echo "unknown commit: $SHA" >&2; exit 2; }
@@ -102,64 +95,39 @@ echo "  bucket=$BUCKET  public_url=$PUBLIC_URL"
 echo "  gcloud account=$(gcloud config get-value account 2>/dev/null)  (global default project=$(gcloud config get-value project 2>/dev/null), overridden to $GCP_PROJECT for this run)"
 echo "──────────────────────────────────────────────────────────"
 
-# ── 0. Read-only preflight (always; also IS the dry-run) ──────────────────────
-echo "[preflight] compute instance…"
-GC compute instances list --project "$GCP_PROJECT" --filter="name=$INSTANCE" \
-  --format="table(name,zone,status)" || { echo "  cannot list instance"; exit 1; }
-echo "[preflight] deploy bucket…"
-gsutil ls "$BUCKET/releases/" >/dev/null 2>&1 && echo "  bucket readable: $BUCKET" || { echo "  cannot read $BUCKET"; exit 1; }
-echo "  CURRENT_SHA on $ENVNAME: $(gsutil cat "$BUCKET/CURRENT_SHA" 2>/dev/null || echo '?')"
-gsutil -q stat "$BUCKET/config/api-keys" 2>/dev/null && echo "  config/api-keys: present" || echo "  config/api-keys: MISSING (runs would 401)"
-
-if [ "$MODE" = "dry-run" ]; then
-  echo "[dry-run] SSH/IAP probe (read-only echo)…"
-  "${SSH_BASE[@]}" --command="echo SSH_OK; cat /opt/app/RUNNING_SHA 2>/dev/null; sudo systemctl is-active executespec 2>/dev/null" 2>/dev/null \
-    && echo "[dry-run] SSH/IAP OK" || echo "[dry-run] SSH/IAP FAILED (perms or IAP) — fix before --deploy"
-  echo "[dry-run] complete — nothing was changed. Re-run with: CONFIRM_DEPLOY=YES $0 --deploy"
-  exit 0
-fi
-
-# ── Real deploy from here ─────────────────────────────────────────────────────
-[ "${CONFIRM_DEPLOY:-}" = "YES" ] || { echo "Refusing to deploy without CONFIRM_DEPLOY=YES"; exit 3; }
-
-# ── 0. The artifact must actually BE the commit it is labelled with ───────────
-HEAD_SHA="$(git rev-parse HEAD)"
-if [ "$SHA" != "$HEAD_SHA" ]; then
-  cat >&2 <<EOF
-Refusing to deploy: --sha does not match this checkout.
-
-  --sha  $SHA
-  HEAD   $HEAD_SHA
-
---sha only LABELS the artifact; the build packages the working tree. Deploying
-now would ship HEAD's code stamped with the --sha label, and RUNNING_SHA would
-agree with the label rather than the contents.
-
-Fix:  git fetch origin && git checkout <branch> && git pull --ff-only
-Then re-run. Override only if you know the JAR is already correct:
-  ALLOW_SHA_MISMATCH=YES $0 --deploy --sha $SHA
-EOF
-  [ "${ALLOW_SHA_MISMATCH:-}" = "YES" ] || exit 4
-  echo "[warn] ALLOW_SHA_MISMATCH=YES — proceeding with a label that does not match HEAD"
-fi
-
-# A dirty tree means the artifact is not any commit, labelled or otherwise.
-if ! git diff --quiet HEAD -- src frontend pom.xml 2>/dev/null; then
-  echo "Refusing to deploy: uncommitted changes under src/, frontend/ or pom.xml." >&2
-  git status --short -- src frontend pom.xml >&2 | head -10
-  echo "Commit, stash, or re-run with ALLOW_DIRTY_TREE=YES to override." >&2
-  [ "${ALLOW_DIRTY_TREE:-}" = "YES" ] || exit 5
-  echo "[warn] ALLOW_DIRTY_TREE=YES — the JAR will not match any commit"
-fi
-echo "[verify] checkout is at $SHA, tree clean — artifact will match its label"
-
-# ── 1. Build frontend + JAR (mirrors deploy.yml) ──────────────────────────────
+# ── 0. Materialize an isolated candidate from the named commit ─────────────────
+[[ "$SHA" =~ ^[0-9a-f]{40}$ && "$SHA" == "$(git rev-parse HEAD)" ]] || { echo "Check out the selected commit before deployment" >&2; exit 4; }
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+JAR="$BUILD_DIR/app.jar"
+CACHE_DIR="$(git rev-parse --git-common-dir)/deploy-candidates/$SHA"
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  echo "[build] frontend…"; (cd frontend && npm ci && npm run build)
-  echo "[build] JAR (skip tests — PR-gated)…"; mvn -B -q -DskipTests package
+  mkdir "$BUILD_DIR/source"
+  git archive --format=tar "$SHA" | tar -xf - -C "$BUILD_DIR/source"
+  (
+    cd "$BUILD_DIR/source"
+    (cd frontend && npm ci && npm run build)
+    mvn -B -q -DskipTests clean package
+    jars=(target/*.jar)
+    [ "${#jars[@]}" -eq 1 ] && [ -f "${jars[0]}" ] || {
+      echo "Expected exactly one built JAR" >&2; exit 5;
+    }
+    cp "${jars[0]}" "$JAR"
+  )
+  JAR_SHA256="$(shasum -a 256 "$JAR" | awk '{print $1}')"
+  mkdir -p "$CACHE_DIR"
+  cp "$JAR" "$CACHE_DIR/.$$.jar"
+  mv "$CACHE_DIR/.$$.jar" "$CACHE_DIR/$JAR_SHA256.jar"
+  printf '%s %s\n' "$SHA" "$JAR_SHA256" > "$CACHE_DIR/.$$.manifest"
+  mv "$CACHE_DIR/.$$.manifest" "$CACHE_DIR/manifest"
+else
+  read -r source_sha JAR_SHA256 < "$CACHE_DIR/manifest"
+  [[ "$source_sha" = "$SHA" && "$JAR_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 5
+  cp "$CACHE_DIR/$JAR_SHA256.jar" "$JAR"
+  [ "$(shasum -a 256 "$JAR" | awk '{print $1}')" = "$JAR_SHA256" ] || {
+    echo "Cached artifact digest mismatch" >&2; exit 5;
+  }
 fi
-JAR="$(ls target/*.jar | head -1)"; echo "[build] JAR: $JAR"
-JAR_SHA256="$(shasum -a 256 "$JAR" | awk '{print $1}')"
 DEPLOY_ATTEMPT_ID="local-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
 # ── 2. Upload immutable candidate; do not publish CURRENT_SHA before activation ─
@@ -175,7 +143,7 @@ fi
 PREVIOUS_CURRENT_SHA="$(gsutil cat "$BUCKET/CURRENT_SHA" 2>/dev/null | tr -d '\r\n' || true)"
 PREVIOUS_CURRENT_GENERATION="$(gsutil stat "$BUCKET/CURRENT_SHA" 2>/dev/null | awk '/Generation:/ { print $2; exit }' || true)"
 
-# ── 3. Write env-patch.sh (verbatim from deploy.yml) ──────────────────────────
+# ── 3. Write env-patch.sh ──────────────────────────
 cat > /tmp/env-patch.sh << 'SCRIPT'
 #!/bin/bash
 ENV_FILE="/opt/app/executespec.env"
@@ -248,7 +216,7 @@ OBSERVED_MARKER="$("${SSH_BASE[@]}" --command='sudo cat /opt/app/RUNNING_RELEASE
   printf 'Activation not proven (ssh=%s).\nexpected:\n%s\nobserved:\n%s\n' "$ACTIVATION_EXIT" "$EXPECTED_MARKER" "${OBSERVED_MARKER:-missing}" >&2
   exit 7
 }
-# ── 5. Wait + health check (mirrors deploy.yml) ───────────────────────────────
+# ── 5. Wait + health check ───────────────────────────────
 echo "[health] waiting 45s for boot…"; sleep 45
 for i in $(seq 1 20); do
   RESULT="$("${SSH_BASE[@]}" --command="rm -f /tmp/health.json; HTTP=\$(curl -s -o /tmp/health.json -w '%{http_code}' http://localhost:8080/actuator/health); echo \"http=\$HTTP body=\$(cat /tmp/health.json 2>/dev/null)\"" 2>/dev/null || echo SSH_FAIL)"

@@ -8,7 +8,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -73,39 +75,75 @@ final class OpenAiWireStreamTransport {
     // socket read timeout: a route that accepts the request and then goes silent is caught in
     // seconds instead of burning the whole window.
     var executor = Executors.newVirtualThreadPerTaskExecutor();
-    CompletableFuture<Void> pump =
-        CompletableFuture.runAsync(
-            () ->
-                client
-                    .post()
-                    .uri(completionsPath)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .header("Authorization", "Bearer " + apiKey)
-                    .header("Accept", "text/event-stream")
-                    .body(body)
-                    .exchange(
-                        (clientRequest, clientResponse) -> {
-                          var status = clientResponse.getStatusCode();
-                          if (status.isError()) {
-                            throw errorFor(clientResponse.getStatusCode(), clientResponse);
-                          }
-                          assembler.consume(
-                              clientResponse.getBody(),
-                              () -> {
-                                lastChunkNanos.set(System.nanoTime());
-                                firstChunk.complete(null);
-                              });
-                          return null;
-                        }),
-            executor);
+    CompletableFuture<Void> pump = new CompletableFuture<>();
+    AtomicReference<InputStream> activeBody = new AtomicReference<>();
+    AtomicBoolean stopped = new AtomicBoolean();
+    Runnable read =
+        io.micrometer.context.ContextSnapshotFactory.builder()
+            .build()
+            .captureAll()
+            .wrap(
+                (Runnable)
+                    () ->
+                        client
+                            .post()
+                            .uri(completionsPath)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .header("Authorization", "Bearer " + apiKey)
+                            .header("Accept", "text/event-stream")
+                            .body(body)
+                            .exchange(
+                                (clientRequest, clientResponse) -> {
+                                  InputStream input = clientResponse.getBody();
+                                  activeBody.set(input);
+                                  if (stopped.get()) {
+                                    input.close();
+                                    throw new IllegalStateException(
+                                        "OpenAI-wire stream cancelled before body read");
+                                  }
+                                  if (clientResponse.getStatusCode().isError()) {
+                                    throw errorFor(clientResponse.getStatusCode(), clientResponse);
+                                  }
+                                  assembler.consume(
+                                      input,
+                                      () -> {
+                                        lastChunkNanos.set(System.nanoTime());
+                                        firstChunk.complete(null);
+                                      });
+                                  return null;
+                                }));
+    var task =
+        executor.submit(
+            () -> {
+              try {
+                read.run();
+                pump.complete(null);
+              } catch (Throwable failure) {
+                pump.completeExceptionally(failure);
+              }
+            });
 
     try {
-      awaitFirstToken(firstChunk, pump, ttft);
+      long remaining = total.toNanos() - (System.nanoTime() - startedNanos);
+      awaitFirstToken(
+          firstChunk, pump, Duration.ofNanos(Math.max(1, Math.min(ttft.toNanos(), remaining))));
       awaitCompletion(pump, startedNanos, lastChunkNanos, total, interChunk);
     } catch (RuntimeException e) {
       throw rethrow(e);
     } finally {
-      executor.shutdown();
+      stopped.set(true);
+      task.cancel(true);
+      InputStream input = activeBody.getAndSet(null);
+      if (input != null) {
+        try {
+          input.close();
+        } catch (java.io.IOException closeFailure) {
+          log.warn(
+              "OpenAI-wire stream close failed errorClass={}",
+              closeFailure.getClass().getSimpleName());
+        }
+      }
+      executor.shutdownNow();
     }
 
     // OpenAI documents that an interrupted or cancelled stream may never deliver the final usage
@@ -123,9 +161,8 @@ final class OpenAiWireStreamTransport {
   private static void awaitFirstToken(
       CompletableFuture<Void> firstChunk, CompletableFuture<Void> pump, Duration ttft) {
     try {
-      firstChunk.get(ttft.toSeconds(), TimeUnit.SECONDS);
+      CompletableFuture.anyOf(firstChunk, pump).get(ttft.toNanos(), TimeUnit.NANOSECONDS);
     } catch (TimeoutException noFirstToken) {
-      pump.cancel(true);
       throw new IllegalStateException(
           "OpenAI-wire stream produced no tokens within "
               + ttft.toSeconds()
@@ -135,7 +172,6 @@ final class OpenAiWireStreamTransport {
       throw rethrow(failed);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
-      pump.cancel(true);
       throw new IllegalStateException("OpenAI-wire stream interrupted awaiting first token");
     }
   }
@@ -147,26 +183,24 @@ final class OpenAiWireStreamTransport {
       Duration total,
       Duration interChunk) {
     while (true) {
+      long now = System.nanoTime();
+      long totalRemaining = total.toNanos() - (now - startedNanos);
+      long chunkRemaining = interChunk.toNanos() - (now - lastChunkNanos.get());
+      if (!pump.isDone() && totalRemaining <= 0) {
+        throw new IllegalStateException("OpenAI-wire stream exceeded its total ceiling");
+      }
+      if (!pump.isDone() && chunkRemaining <= 0) {
+        throw new IllegalStateException("OpenAI-wire stream exceeded its inter-chunk ceiling");
+      }
       try {
-        pump.get(1, TimeUnit.SECONDS);
+        pump.get(Math.max(1, Math.min(totalRemaining, chunkRemaining)), TimeUnit.NANOSECONDS);
         return;
       } catch (TimeoutException stillStreaming) {
-        long now = System.nanoTime();
-        if (now - startedNanos > total.toNanos()) {
-          pump.cancel(true);
-          throw new IllegalStateException(
-              "OpenAI-wire stream exceeded its " + total.toSeconds() + "s ceiling");
-        }
-        if (now - lastChunkNanos.get() > interChunk.toNanos()) {
-          pump.cancel(true);
-          throw new IllegalStateException(
-              "OpenAI-wire stream stalled for more than " + interChunk.toSeconds() + "s");
-        }
+        // Re-read the last-chunk clock: another chunk may have renewed the idle deadline.
       } catch (ExecutionException failed) {
         throw rethrow(failed);
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
-        pump.cancel(true);
         throw new IllegalStateException("OpenAI-wire stream interrupted mid-stream");
       }
     }

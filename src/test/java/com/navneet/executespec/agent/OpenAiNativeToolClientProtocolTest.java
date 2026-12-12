@@ -81,4 +81,17 @@ class OpenAiNativeToolClientProtocolTest {
     assertThat(output.getText()).contains("tool call(s) suppressed");
     assertThat(response.getMetadata().getUsage().getCompletionTokens()).isEqualTo(20);
   }
+
+  @Test
+  void absentTerminationSuppressesCallsButRetainsUsage() throws Exception {
+    ChatResponse response =
+        parse(
+            """
+            {"choices":[{"message":{"tool_calls":[{"id":"synthetic","type":"function",
+            "function":{"name":"readFile","arguments":"{}"}}]}}],
+            "usage":{"prompt_tokens":7,"completion_tokens":3}}
+            """);
+    assertThat(response.getResult().getOutput().getToolCalls()).isEmpty();
+    assertThat(response.getMetadata().getUsage().getCompletionTokens()).isEqualTo(3);
+  }
 }

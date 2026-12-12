@@ -7,12 +7,10 @@ import com.navneet.executespec.auth.security.JwtUtil;
 import com.navneet.executespec.auth.security.RunAccessGuard;
 import com.navneet.executespec.sse.SseBroadcaster;
 
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import lombok.RequiredArgsConstructor;
@@ -27,6 +25,7 @@ public class SseController {
   private final SseBroadcaster broadcaster;
   private final RunAccessGuard guard;
   private final JwtUtil jwtUtil;
+  private final com.navneet.executespec.sse.SseSubscriptionAccess subscriptionAccess;
 
   /**
    * Generate a short-lived SSE-scoped token for a specific run. This avoids exposing the full
@@ -51,34 +50,22 @@ public class SseController {
       @RequestParam(required = false) String token,
       @RequestParam(name = "lastEventId", required = false) String lastEventIdParam,
       @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
-      @AuthenticationPrincipal AppUserDetails userDetails) {
+      @AuthenticationPrincipal AppUserDetails userDetails,
+      @RequestHeader(value = "Authorization", required = false) String authorization) {
     // Browser EventSource normally sends Last-Event-ID as a header. Custom reconnect clients
     // (including the CLI's token-refresh path) cannot always preserve that header, so accept the
     // equivalent query parameter as a bounded compatibility path. The header remains authoritative
     // when both are present.
     String effectiveLastEventId =
         lastEventId != null && !lastEventId.isBlank() ? lastEventId : lastEventIdParam;
-    // Prefer scoped SSE token validation
-    if (token != null && !token.isBlank()) {
-      String userId = jwtUtil.validateSseToken(token, runId);
-      if (userId != null) {
-        log.debug(
-            "SSE subscription for run {} via scoped token (user={}, lastEventId={})",
+    Runnable accessCheck =
+        subscriptionAccess.authorize(
+            token,
+            authorization,
             runId,
-            userId,
-            effectiveLastEventId);
-        return broadcaster.subscribe(runId, effectiveLastEventId);
-      }
-      // Fall through to full JWT check if SSE token is invalid
-    }
-
-    // Fallback: full JWT (backward compat during frontend migration)
-    if (userDetails == null) {
-      throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Valid SSE token or JWT required");
-    }
-    guard.requireRunAccess(runId, userDetails);
-    log.debug(
-        "SSE subscription for run {} via full JWT (lastEventId={})", runId, effectiveLastEventId);
-    return broadcaster.subscribe(runId, effectiveLastEventId);
+            "/api/runs/" + runId + "/events",
+            userDetails,
+            current -> guard.requireRunAccess(runId, current));
+    return broadcaster.subscribe(runId, effectiveLastEventId, accessCheck);
   }
 }

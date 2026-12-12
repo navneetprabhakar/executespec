@@ -243,4 +243,18 @@ class ActivityEventEmitterTest {
       appender.stop();
     }
   }
+
+  @Test
+  void failedFeedDoesNotSuppressAudit() {
+    when(feedRepo.save(any())).thenThrow(new RuntimeException());
+    emitter.emit(
+        UUID.randomUUID(),
+        ActivityEventType.MEMBER_ROLE_CHANGED,
+        UUID.randomUUID(),
+        "PROJECT",
+        "p",
+        "changed",
+        null);
+    verify(auditService).record(any());
+  }
 }

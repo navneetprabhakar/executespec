@@ -29,7 +29,11 @@ class ContinuationApprovalRecoveryServiceTest {
   private final PipelineRunRepository runs = mock(PipelineRunRepository.class);
   private final ValidationReportRepository reports = mock(ValidationReportRepository.class);
   private final ContinuationApprovalRecoveryService recovery =
-      new ContinuationApprovalRecoveryService(tasks, runs, reports);
+      new ContinuationApprovalRecoveryService(
+          tasks,
+          runs,
+          reports,
+          mock(org.springframework.transaction.PlatformTransactionManager.class));
 
   @BeforeEach
   void configure() {
@@ -65,7 +69,7 @@ class ContinuationApprovalRecoveryServiceTest {
     when(tasks.findByContinuationApprovalStatusAndContinuationApprovalUpdatedAtBefore(
             eq("QUEUED"), any()))
         .thenReturn(List.of(task));
-    when(runs.findById(task.getRunId()))
+    when(runs.findByIdForTaskContinuation(task.getRunId()))
         .thenReturn(
             Optional.of(
                 PipelineRun.builder()
@@ -100,7 +104,7 @@ class ContinuationApprovalRecoveryServiceTest {
     when(tasks.findByContinuationApprovalStatusAndContinuationApprovalUpdatedAtBefore(
             eq("QUEUED"), any()))
         .thenReturn(List.of(task));
-    when(runs.findById(task.getRunId()))
+    when(runs.findByIdForTaskContinuation(task.getRunId()))
         .thenReturn(
             Optional.of(
                 PipelineRun.builder()

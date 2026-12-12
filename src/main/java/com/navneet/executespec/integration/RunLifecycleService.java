@@ -437,11 +437,7 @@ public class RunLifecycleService {
     // the executor's mid-task checkpoint write (deferred follow-up) would populate them
     // precisely. Today we record the timestamp + bump pause_count so support tooling can
     // diagnose state, and let resume re-plan + pick up from disk state.
-    run.setPauseRequested(true);
-    run.setStatus("PAUSED");
-    run.setPausedAt(java.time.Instant.now());
-    run.setPauseCount(run.getPauseCount() + 1);
-    runRepo.save(run);
+    if (runRepo.claimPause(runId, Instant.now()) != 1) return false;
 
     // Interrupt the pipeline thread. V374 dispatch fences observe PAUSED before another provider
     // or tool call; the in-flight candidate rolls back while the last accepted generation remains
@@ -479,8 +475,7 @@ public class RunLifecycleService {
       // Stamp a custom reason BEFORE cancel() so cancel's own
       // default doesn't overwrite the operator's message.
       if (reason != null && !reason.isBlank() && run.getFailureReason() == null) {
-        run.setFailureReason("Halted by SUPER_ADMIN: " + reason);
-        runRepo.save(run);
+        runRepo.annotateActiveHalt(runId, "Halted by SUPER_ADMIN: " + reason);
       }
       if (cancel(runId)) {
         halted.add(runId);
@@ -575,10 +570,9 @@ public class RunLifecycleService {
 
     // Reset the pause flag so the executor doesn't immediately re-pause; bump
     // counters; flip status back to WORKING so the UI un-greys.
-    run.setPauseRequested(false);
-    run.setResumedAt(java.time.Instant.now());
-    run.setStatus("WORKING");
-    runRepo.save(run);
+    if (runRepo.claimPausedResume(runId, Instant.now()) != 1) {
+      return RunOrchestrator.ResumeOutcome.NOT_PAUSED;
+    }
     broadcaster.emit(runId, RunEvent.runStatus(runId, "WORKING"));
     broadcaster.emit(runId, RunEvent.log(runId, "resume", "Resuming from checkpoint"));
 
@@ -814,12 +808,14 @@ public class RunLifecycleService {
    * active-run map. Rejection removes the pre-registered handle as well.
    */
   void dispatchRegistered(String runId, Runnable operation) {
+    Runnable captured =
+        io.micrometer.context.ContextSnapshotFactory.builder().build().captureAll().wrap(operation);
     AtomicReference<FutureTask<Void>> registeredTask = new AtomicReference<>();
     FutureTask<Void> task =
         new FutureTask<>(
             () -> {
               try {
-                operation.run();
+                captured.run();
               } finally {
                 controlPort.removeActiveRun(runId, registeredTask.get());
               }
@@ -1320,14 +1316,6 @@ public class RunLifecycleService {
               + " instead. Submit a fresh run once local execution is available.");
     }
 
-    final com.navneet.executespec.state.entity.AgentTask taskBeforeCorrection =
-        override != null
-            ? objectMapper.convertValue(task, com.navneet.executespec.state.entity.AgentTask.class)
-            : null;
-    final String runStatusBeforeCorrection = run.getStatus();
-    final String runReasonBeforeCorrection = run.getStatusReason();
-    final Instant runCompletedBeforeCorrection = run.getCompletedAt();
-    final String runReviewBeforeCorrection = run.getReviewJson();
     // RR-1564: snapshot the run's already-consumed continuation ledger BEFORE the approved retry is
     // appended, so the seeded escalation counters accumulate prior usage instead of resetting to a
     // constant 1 on every human approval.
@@ -1641,13 +1629,8 @@ public class RunLifecycleService {
       pool.executor().execute(future);
     } catch (RuntimeException dispatchFailure) {
       controlPort.removeActiveRun(runId, future);
-      restoreRetryAdmissionState(
-          task,
-          taskBeforeCorrection,
-          run,
-          runStatusBeforeCorrection,
-          runReasonBeforeCorrection,
-          runCompletedBeforeCorrection);
+      restoreUnqueuedContinuationHistory(
+          task, override, priorContinuationActionsJson, dispatchFailure);
       releaseContinuationApprovalClaimPreservingFailure(task, override, dispatchFailure);
       throw dispatchFailure;
     }
@@ -2058,25 +2041,31 @@ public class RunLifecycleService {
     }
   }
 
-  private void restoreRetryAdmissionState(
+  private void restoreUnqueuedContinuationHistory(
       AgentTask task,
-      AgentTask taskBefore,
-      PipelineRun run,
-      String runStatus,
-      String runReason,
-      Instant runCompletedAt) {
-    if (task != null && taskBefore != null) {
-      task.setStatus(taskBefore.getStatus());
-      task.setStartedAt(taskBefore.getStartedAt());
-      task.setCompletedAt(taskBefore.getCompletedAt());
-      task.setContinuationActionsJson(taskBefore.getContinuationActionsJson());
-      taskRepo.saveAndFlush(task);
-    }
-    if (run != null) {
-      run.setStatus(runStatus);
-      run.setStatusReason(runReason);
-      run.setCompletedAt(runCompletedAt);
-      runRepo.saveAndFlush(run);
+      RetryProviderOverride override,
+      String priorHistory,
+      RuntimeException dispatchFailure) {
+    // No run status or task status was changed before submission. Restoring detached snapshots
+    // here would undo unrelated cancellation/recovery. Only our exact unqueued history is ours to
+    // unwind.
+    if (task == null || override == null) return;
+    try {
+      if (taskRepo.replaceClaimedContinuationHistory(
+              task.getTaskId(),
+              override.approvalId(),
+              override.proposalDigest(),
+              task.getContinuationActionsJson(),
+              priorHistory)
+          == 1) {
+        task.setContinuationActionsJson(priorHistory);
+      }
+    } catch (RuntimeException restoreFailure) {
+      dispatchFailure.addSuppressed(restoreFailure);
+      log.error(
+          "Unqueued continuation history rollback requires recovery task={}",
+          task.getTaskId(),
+          restoreFailure);
     }
   }
 
@@ -2146,8 +2135,17 @@ public class RunLifecycleService {
       action.put("usedLimit", 1);
       action.put("maxLimit", 1);
       action.put("attempt", actions.size());
-      task.setContinuationActionsJson(objectMapper.writeValueAsString(actions));
-      taskRepo.saveAndFlush(task);
+      String replacement = objectMapper.writeValueAsString(actions);
+      if (taskRepo.replaceClaimedContinuationHistory(
+              task.getTaskId(),
+              override.approvalId(),
+              override.proposalDigest(),
+              task.getContinuationActionsJson(),
+              replacement)
+          != 1) {
+        throw new IllegalStateException("Continuation history claim was superseded");
+      }
+      task.setContinuationActionsJson(replacement);
       broadcaster.emit(
           task.getRunId(),
           RunEvent.continuationAction(
@@ -2222,8 +2220,17 @@ public class RunLifecycleService {
       attempt.put("lastCallIndex", evidence.lastCallIndex());
       ArrayNode ids = attempt.putArray("physicalAttemptIds");
       evidence.physicalAttemptIds().forEach(ids::add);
-      task.setContinuationActionsJson(objectMapper.writeValueAsString(actions));
-      taskRepo.saveAndFlush(task);
+      String replacement = objectMapper.writeValueAsString(actions);
+      if (taskRepo.replaceClaimedContinuationHistory(
+              taskKey,
+              task.getContinuationApprovalId(),
+              proposalDigest,
+              task.getContinuationActionsJson(),
+              replacement)
+          != 1) {
+        throw new IllegalStateException("Approved continuation evidence was superseded");
+      }
+      task.setContinuationActionsJson(replacement);
     } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
       throw new IllegalStateException(
           "Could not persist approved continuation attempt evidence", malformed);
@@ -2501,44 +2508,41 @@ public class RunLifecycleService {
             .beginReviewRetry(
                 durableRunRootContext(runId, workspace), runId, operationProvider, operationModel);
 
-    validationReportRepository
-        .findByRunId(runId)
-        .ifPresent(
-            existing -> {
-              log.info(
-                  "RunOrchestrator reReview: deleting existing validation_report id={} for"
-                      + " run={}",
-                  existing.getId(),
-                  runId);
-              validationReportRepository.delete(existing);
-            });
-    run.setStatus("REVIEWING");
-    run.setStatusReason(null);
-    run.setCompletedAt(null);
-    run.setReviewJson(null);
-    runRepo.save(run);
-    broadcaster.emit(runId, RunEvent.runStatus(runId, "REVIEWING"));
-
+    java.util.UUID reviewAttempt = java.util.UUID.randomUUID();
+    boolean admitted = false;
     try {
-      pool.submit(
+      if (runRepo.claimReviewAttempt(runId, run.getStatus(), run.getCompletedAt(), reviewAttempt)
+          != 1) {
+        throw new IllegalStateException("Re-review admission was superseded");
+      }
+      admitted = true;
+      // Keep prior validation evidence until the existing atomic report upsert publishes a
+      // replacement.
+      broadcaster.emit(runId, RunEvent.runStatus(runId, "REVIEWING"));
+      dispatchRegistered(
+          runId,
           () -> {
             RunLlmOperationLifecycleService.PhaseLease activeReview = reviewOperation;
             try {
-              runReReviewBlocking(runId, activeReview);
+              runReReviewBlocking(runId, activeReview, reviewAttempt);
               activeReview = null;
             } catch (Exception e) {
               log.error("RunOrchestrator reReview run={} failed unexpectedly", runId, e);
               try {
                 var stuck = runRepo.findById(runId).orElse(null);
                 if (stuck != null && "REVIEWING".equals(stuck.getStatus())) {
-                  stuck.setStatus("PARTIAL");
-                  stuck.setStatusReason("RE_REVIEW_FAILED");
-                  stuck.setCompletedAt(Instant.now());
-                  runRepo.save(stuck);
-                  broadcaster.emit(runId, RunEvent.complete(runId, "PARTIAL", "RE_REVIEW_FAILED"));
+                  if (runRepo.settleReviewStatus(
+                          runId, "PARTIAL", "RE_REVIEW_FAILED", Instant.now(), reviewAttempt)
+                      == 1) {
+                    broadcaster.emit(
+                        runId, RunEvent.complete(runId, "PARTIAL", "RE_REVIEW_FAILED"));
+                  }
                 }
-              } catch (Exception ignored) {
-                // give up — operator can hit the endpoint again
+              } catch (Exception settlementFailure) {
+                log.error(
+                    "Re-review failure settlement requires recovery run={}",
+                    runId,
+                    settlementFailure);
               }
             } finally {
               runOperationLifecycle.closeQuietly(runId, activeReview);
@@ -2549,7 +2553,18 @@ public class RunLifecycleService {
             }
           });
     } catch (RuntimeException dispatchFailure) {
-      requireRunOperationLifecycle().fail(reviewOperation, "RE_REVIEW_DISPATCH_FAILED");
+      try {
+        if (admitted)
+          runRepo.settleReviewStatus(
+              runId, "PARTIAL", "RE_REVIEW_FAILED", Instant.now(), reviewAttempt);
+      } catch (RuntimeException settlementFailure) {
+        dispatchFailure.addSuppressed(settlementFailure);
+      }
+      try {
+        requireRunOperationLifecycle().fail(reviewOperation, "RE_REVIEW_DISPATCH_FAILED");
+      } catch (RuntimeException operationFailure) {
+        dispatchFailure.addSuppressed(operationFailure);
+      }
       throw dispatchFailure;
     }
   }
@@ -2560,10 +2575,15 @@ public class RunLifecycleService {
    * persists the new terminal status.
    */
   private void runReReviewBlocking(
-      String runId, RunLlmOperationLifecycleService.PhaseLease reviewOperation) {
+      String runId,
+      RunLlmOperationLifecycleService.PhaseLease reviewOperation,
+      java.util.UUID reviewAttempt) {
     var run = runRepo.findById(runId).orElse(null);
     if (run == null) {
       throw new IllegalStateException("re-review run disappeared mid-flight: " + runId);
+    }
+    if (!"REVIEWING".equals(run.getStatus()) || !reviewAttempt.equals(run.getReviewAttemptId())) {
+      throw new IllegalStateException("Re-review attempt is no longer current");
     }
     // RR-486 — reconstruct the run's immutable routing authority instead of silently defaulting to
     // OpenAI, and bind org overrides + the exact pin so the refreshed reviewer spends the SAME
@@ -2605,11 +2625,12 @@ public class RunLifecycleService {
           "RunOrchestrator reReview: workspace {} missing for run {}, marking PARTIAL",
           workspace,
           runId);
-      run.setStatus("PARTIAL");
-      run.setStatusReason("RE_REVIEW_NO_WORKSPACE");
-      run.setCompletedAt(Instant.now());
-      runRepo.save(run);
-      broadcaster.emit(runId, RunEvent.complete(runId, "PARTIAL", "RE_REVIEW_NO_WORKSPACE"));
+      boolean settled =
+          runRepo.settleReviewStatus(
+                  runId, "PARTIAL", "RE_REVIEW_NO_WORKSPACE", Instant.now(), reviewAttempt)
+              == 1;
+      if (settled)
+        broadcaster.emit(runId, RunEvent.complete(runId, "PARTIAL", "RE_REVIEW_NO_WORKSPACE"));
       requireRunOperationLifecycle().fail(reviewOperation, "RE_REVIEW_NO_WORKSPACE");
       RunModelOverrides.clear(); // RR-486
       return;
@@ -2657,44 +2678,50 @@ public class RunLifecycleService {
                           .readOnly(true)
                           .allowBuildManifestCreation(false)
                           .build()));
-      persistenceWriter.persistReview(runId, reviewResult);
+      persistenceWriter.persistReview(runId, reviewResult, reviewAttempt);
     } catch (Exception e) {
       reviewFailed = true;
       log.warn("RunOrchestrator reReview run={} reviewer failed: {}", runId, e.getMessage());
       reviewResult = RunOrchestrator.reviewerFailedResult(e);
-      persistenceWriter.persistReviewFailure(runId, e);
+      persistenceWriter.persistReviewFailure(runId, e, reviewAttempt);
     } finally {
       requireRunOperationLifecycle().finishReviewAndClear(reviewOperation, reviewFailed);
     }
 
     ExecutionResult execResult = persistenceWriter.reconstructExecResultFromTasks(runId);
 
+    boolean validationFailed = false;
     try {
       ReviewerResult finalReview = reviewResult;
       acceptedVerification.execute(
           rootCtx,
           "RE_REVIEW_VALIDATION",
           disposableContext ->
-              validationKickoff.generateValidationReport(
-                  disposableContext,
-                  execResult,
-                  finalReview,
-                  reviewPlan,
-                  List.of(),
-                  "re-review-validation"));
+              validationKickoff
+                  .generateValidationReport(
+                      disposableContext,
+                      execResult,
+                      finalReview,
+                      reviewPlan,
+                      List.of(),
+                      "re-review-validation")
+                  .orElseThrow(
+                      () -> new IllegalStateException("Re-review validation produced no report")));
     } catch (Exception e) {
+      validationFailed = true;
       log.warn(
           "RunOrchestrator reReview run={} report generation failed: {}", runId, e.getMessage());
     }
 
     RunOrchestrator.StatusAndReason terminal =
-        RunOrchestrator.resolveTerminalStatus(execResult, reviewResult);
-    var refreshed = runRepo.findById(runId).orElse(run);
-    refreshed.setStatus(terminal.status());
-    refreshed.setStatusReason(terminal.reason());
-    refreshed.setCompletedAt(Instant.now());
-    runRepo.save(refreshed);
-    broadcaster.emit(runId, RunEvent.complete(runId, terminal.status(), terminal.reason()));
+        validationFailed
+            ? new RunOrchestrator.StatusAndReason("PARTIAL", "RE_REVIEW_FAILED")
+            : RunOrchestrator.resolveTerminalStatus(execResult, reviewResult);
+    if (runRepo.settleReviewStatus(
+            runId, terminal.status(), terminal.reason(), Instant.now(), reviewAttempt)
+        == 1) {
+      broadcaster.emit(runId, RunEvent.complete(runId, terminal.status(), terminal.reason()));
+    }
     RunModelOverrides.clear(); // RR-486 — release the bound route on this pool thread
     log.info(
         "RunOrchestrator reReview run={} done status={} reason={} reviewerVerdict={}",

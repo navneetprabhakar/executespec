@@ -1,10 +1,6 @@
 package com.navneet.executespec.deployment.engine;
 
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.util.Map;
 
 import com.google.api.gax.core.FixedCredentialsProvider;
@@ -26,7 +22,16 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class UserCloudRunDeployer {
 
-  private final HttpClient httpClient = HttpClient.newHttpClient();
+  private final DeploymentHealthProbe healthProbe;
+
+  public UserCloudRunDeployer() {
+    this(new DeploymentHealthProbe());
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  public UserCloudRunDeployer(DeploymentHealthProbe healthProbe) {
+    this.healthProbe = healthProbe;
+  }
 
   /** Deploy (create or update) a Cloud Run service in the user's project. */
   public DeployResult deploy(
@@ -188,44 +193,9 @@ public class UserCloudRunDeployer {
     }
   }
 
-  /**
-   * Health check: GET service URL, expect status < 500. Retries 5 times with exponential backoff
-   * for cold-start tolerance.
-   */
+  /** A bounded 2xx-only health result; unavailable and failed probes both refuse LIVE. */
   public boolean healthCheck(String serviceUrl, String healthCheckPath) {
-    String url = serviceUrl;
-    if (healthCheckPath != null && !healthCheckPath.isBlank()) {
-      url =
-          serviceUrl.endsWith("/")
-              ? serviceUrl + healthCheckPath.substring(1)
-              : serviceUrl + healthCheckPath;
-    }
-
-    int[] delays = {5, 10, 15, 20, 30};
-    for (int attempt = 0; attempt < delays.length; attempt++) {
-      try {
-        HttpRequest req = HttpRequest.newBuilder().uri(URI.create(url)).GET().build();
-        HttpResponse<Void> resp = httpClient.send(req, HttpResponse.BodyHandlers.discarding());
-
-        if (resp.statusCode() < 500) {
-          log.info("Health check passed: {} → {}", url, resp.statusCode());
-          return true;
-        }
-        log.warn("Health check attempt {}: {} → {}", attempt + 1, url, resp.statusCode());
-      } catch (Exception e) {
-        log.warn("Health check attempt {}: {} → {}", attempt + 1, url, e.getMessage());
-      }
-
-      if (attempt < delays.length - 1) {
-        try {
-          Thread.sleep(delays[attempt] * 1000L);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          return false;
-        }
-      }
-    }
-    return false;
+    return healthProbe.healthy(serviceUrl, healthCheckPath);
   }
 
   private boolean serviceExists(ServicesClient client, String fullName) {

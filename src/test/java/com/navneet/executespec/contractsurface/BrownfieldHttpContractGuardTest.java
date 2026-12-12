@@ -288,6 +288,54 @@ class BrownfieldHttpContractGuardTest {
     assertThat(run.getBrownfieldHttpCompatibilityStatus()).isEqualTo("COMPATIBLE");
   }
 
+  @Test
+  void firstAdmissionExtractsSourceInsteadOfTrustingLocalContext() throws Exception {
+    bindRun("fresh-run");
+    writeController("/actual");
+    Path local = workspace.resolve(BrownfieldHttpContractGuard.SNAPSHOT_RELATIVE);
+    Files.createDirectories(local.getParent());
+    Files.writeString(local, "synthetic obsolete cache");
+    var result = guard.captureBaselineIfAbsent("fresh-run", workspace);
+    assertThat(result.snapshot().keys())
+        .containsExactly(new RouteKey("POST", "/simulation/actual"));
+  }
+
+  @Test
+  void storedDigestMustMatchCanonicalContentNotOnlyTheEnvelopeField() throws Exception {
+    var run = bindRun("digest-run");
+    writeController("/actual");
+    guard.captureBaselineIfAbsent("digest-run", workspace);
+    var json = new ObjectMapper();
+    var document =
+        (com.fasterxml.jackson.databind.node.ObjectNode)
+            json.readTree(run.getBrownfieldHttpBaselineJson());
+    ((com.fasterxml.jackson.databind.node.ObjectNode) document.path("snapshot"))
+        .put("digest", "f".repeat(64));
+    run.setBrownfieldHttpBaselineDigest("f".repeat(64));
+    run.setBrownfieldHttpBaselineJson(json.writeValueAsString(document));
+    assertThatThrownBy(() -> guard.captureBaselineIfAbsent("digest-run", workspace))
+        .isInstanceOf(ContractCompatibilityException.class)
+        .extracting(error -> ((ContractCompatibilityException) error).code())
+        .isEqualTo("BROWNFIELD_BASELINE_DIGEST_MISMATCH");
+  }
+
+  @Test
+  void unsupportedBaselineSchemaFailsClosedOnRead() throws Exception {
+    var run = bindRun("schema-run");
+    writeController("/actual");
+    guard.captureBaselineIfAbsent("schema-run", workspace);
+    var json = new ObjectMapper();
+    var document =
+        (com.fasterxml.jackson.databind.node.ObjectNode)
+            json.readTree(run.getBrownfieldHttpBaselineJson());
+    document.put("schemaVersion", 99);
+    run.setBrownfieldHttpBaselineJson(json.writeValueAsString(document));
+    assertThatThrownBy(() -> guard.captureBaselineIfAbsent("schema-run", workspace))
+        .isInstanceOf(ContractCompatibilityException.class)
+        .extracting(error -> ((ContractCompatibilityException) error).code())
+        .isEqualTo("BROWNFIELD_BASELINE_INVALID");
+  }
+
   private void writeController(String methodPath) throws Exception {
     write(
         """
@@ -303,6 +351,30 @@ class BrownfieldHttpContractGuardTest {
   private PipelineRun bindRun(String runId) {
     PipelineRun run = PipelineRun.builder().runId(runId).build();
     when(runRepository.findById(runId)).thenReturn(java.util.Optional.of(run));
+    when(runRepository.bindHttpBaselineIfAbsent(
+            org.mockito.ArgumentMatchers.eq(runId),
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anyString()))
+        .thenAnswer(
+            call -> {
+              if (run.getBrownfieldHttpBaselineDigest() != null) return 0;
+              run.setBrownfieldHttpBaselineDigest(call.getArgument(1));
+              run.setBrownfieldHttpBaselineJson(call.getArgument(2));
+              return 1;
+            });
+    when(runRepository.updateHttpComparison(
+            org.mockito.ArgumentMatchers.eq(runId),
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anyString()))
+        .thenAnswer(
+            call -> {
+              run.setBrownfieldHttpCurrentDigest(call.getArgument(2));
+              run.setBrownfieldHttpCompatibilityStatus(call.getArgument(3));
+              run.setBrownfieldHttpCompatibilityJson(call.getArgument(4));
+              return 1;
+            });
     return run;
   }
 

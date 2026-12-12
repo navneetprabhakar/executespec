@@ -61,9 +61,8 @@ terraform init
 terraform apply            # ~1 min to create; bootstrap runs ~3-5 min after boot
 terraform output -raw load_balancer_ip   # Cloudflare A-record target
 
-# Optional app deploy path after GitHub secrets are configured:
-#   push to branch `benchmark`, or run Build & Deploy with target_env=benchmark.
-# The workflow deploys the built JAR directly to benchmark-instance over IAP/SCP.
+# GitHub Actions runs build/test checks only; pushing benchmark does not deploy.
+# App deployment is an explicit operator-managed activity (see step 3 below).
 
 # 2. SSH in (IAP tunnel — no public SSH). `terraform output ssh_command` prints this:
 gcloud compute ssh benchmark-instance --zone us-east4-a --project executespecv1 --tunnel-through-iap
@@ -165,3 +164,21 @@ python3 -m pytest -q infra/benchmark/tb/test_tb_bench_bridge.py \
 
 These use fakes and temp directories. They prove script logic only — never Harbor behaviour,
 real GCS behaviour, official verifier acceptance, or campaign health.
+
+### Submission boundary
+
+Use Python 3.11 or newer for the async adapter. Official campaigns require a positive
+EXPECTED_TASK_COUNT. Harbor runs locally until profile, attempts, trajectories and the
+sealed manifest pass. submit-tb.sh checks the seal against the declared profile again before
+upload. The Harbor validator is required. Dry runs skip dashboard authentication and upload.
+Frozen versions are operator declarations. Independently check installed versions and the
+dataset roster before any public submission.
+
+Before publication supply `TB_ROSTER_FILE` outside the job directory and
+`TB_ROSTER_SHA256` from the independently frozen dataset. The JSON object contains
+`suite`, `dataset_version`, `agent_version`, `container_image_digest` (SHA-256)
+and a unique `tasks` array of task names. Keep the original
+`$TB_DIR/es-tb-official-$JOB_NAME.yaml` for comparison against the sealed hash. Do not derive
+it from trial results. The upload wrapper measures the Harbor distribution version
+using its adjacent Python interpreter and compares it to `HARBOR_VERSION` twice.
+The operator still owns the provenance of the roster and image digest.

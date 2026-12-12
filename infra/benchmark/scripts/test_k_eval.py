@@ -1145,3 +1145,12 @@ def test_official_result_rejects_duplicate_category_rows(tmp_path):
         json.dumps({"submitted_ids": ["a"], "resolved_ids": ["a", "a"]}))
     with pytest.raises(SystemExit, match="duplicate ids"):
         k_eval.load_results(result)
+
+
+def test_campaign_dispatch_is_limited_to_reserved_remainder(tmp_path):
+    ledger = k_eval.CampaignBudget(tmp_path / "budget.json", None, "2", "2", 2)
+    assert k_eval.dispatch_cap(ledger.reserve("a")) == {"enforceHardCap": True, "hardCapUsd": 2}
+    ledger.settle("a", "1.85")
+    assert k_eval.dispatch_cap(ledger.reserve("b")) == {"enforceHardCap": True, "hardCapUsd": 0.15}
+    almost = k_eval.Decimal("0.1999999999999999999")
+    assert k_eval.Decimal(str(k_eval.dispatch_cap(almost)["hardCapUsd"])) <= almost

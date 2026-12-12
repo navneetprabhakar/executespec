@@ -153,6 +153,32 @@ class TaskAcceptanceVerifierTest {
   }
 
   @Test
+  void unavailableDisposableEnvironmentProducesAStructurallyPersistableReceipt() {
+    org.mockito.Mockito.doThrow(
+            new DisposableVerificationWorkspaceService.DisposableVerificationException(
+                DisposableVerificationWorkspaceService.FailureKind.MATERIALIZATION_FAILED,
+                "synthetic unavailable workspace"))
+        .when(disposableWorkspaces)
+        .execute(any(), any(), any());
+    var result =
+        verifier.verify(
+            verificationContext(context), optionalTests(), List.of("src/main/App.java"));
+    assertThat(result.outcome()).isEqualTo("UNAVAILABLE");
+    assertThat(result.achievedProofStrength()).isEqualTo("NONE");
+    WorkspaceGenerationVerificationValidator.validate(result);
+  }
+
+  @Test
+  void unavailablePythonRuntimeRetainsCompletedWorkspaceTests() throws Exception {
+    var result = UnavailableVerificationReceiptFixture.pythonRuntimeUnavailable(workspace);
+    assertThat(result.outcome()).isEqualTo("UNAVAILABLE");
+    assertThat(result.testsExecuted()).isTrue();
+    assertThat(result.testsPassed()).isEqualTo(2);
+    assertThat(result.evidenceJson()).contains("\"runtimeContractExecuted\":false");
+    WorkspaceGenerationVerificationValidator.validate(result);
+  }
+
+  @Test
   void rejectsAZeroDiffGenerationEvenWhenTheBuildPasses() {
     when(testCommands.resolve(any(Path.class))).thenReturn(Optional.empty());
 

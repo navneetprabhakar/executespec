@@ -15,7 +15,7 @@
  *                the executing state.  (This submits + approves a REAL run, which
  *                clones the repo, builds, tests, and opens a real PR — intended.)
  *   • WAIT     — polls GET /api/runs/{runId} (not recording) until the run is
- *                terminal (COMPLETE / COMPLETED / PARTIAL).
+ *                terminal (COMPLETE / COMPLETED).
  *   • Phase B  — beats 6→7: the same run's verdict (Signals + score), the Code tab
  *                diff (real Material icons in the file tree), then back to /home.
  *   • STITCH   — ffmpeg concat A+B (crossfade at the seam) → one VP9 clip.
@@ -23,7 +23,7 @@
  * Output: website/media/hero.webm  (autoplay loop muted on the marketing site).
  *
  * Usage (from anywhere; paths are resolved relative to this file):
- *   node tooling/recording/record-hero.mjs
+ *   ES_RECORDING_MAX_USD=1 node tooling/recording/record-hero.mjs
  * Env overrides (all optional):
  *   APP_URL=http://localhost:5173  API_URL=http://localhost:8080
  *   ES_EMAIL=admin@executespec.ai  ES_PASSWORD=...   (login to mint the JWT)
@@ -42,7 +42,9 @@
  *
  * See README.md in this directory.
  */
-import {chromium} from 'playwright';
+import {randomUUID, createHash} from 'node:crypto';
+import {writeFileSync, readFileSync, renameSync} from 'node:fs';
+import {validateMode, validateCuts, requireRun, boundedSubmission, checkBudget, recordingCap, acceptedGeneration} from './recording-policy.mjs';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {dirname, resolve} from 'node:path';
@@ -82,17 +84,23 @@ const MAX_SLOWDOWN = Number(process.env.MAX_SLOWDOWN || 1.3); // ≤1.3× stretc
 const W = 1280;
 const H = 800;
 
-const RAW_DIR = resolve(__dirname, '.video-out'); // Playwright writes raw phase .webms here
+const recording = randomUUID();
+const RAW_DIR = resolve(__dirname, '.video-out', recording); // Playwright writes raw phase .webms here
 const OUT_DIR = resolve(REPO_ROOT, 'website', 'media');
-const OUT_FILE = resolve(OUT_DIR, 'hero.webm');
+const OUT_FILE = resolve(RAW_DIR, 'hero.webm');
 const PHASE_B_ONLY_FILE = resolve(OUT_DIR, 'hero-phase-b-only.webm');
 const RAW_A = resolve(RAW_DIR, 'phaseA.webm');
 const RAW_B = resolve(RAW_DIR, 'phaseB.webm');
 
-const HAS_FFMPEG = !process.env.NO_FFMPEG && which('ffmpeg');
+const debug = process.env.NO_FFMPEG === '1';
+const HEAD_TRIM = Number(process.env.HEAD_TRIM ?? 1);
+validateMode(REUSE_RUN_ID, SKIP_PHASE_A, debug, RUN_TIMEOUT_MS, TARGET_MIN_S, TARGET_MAX_S, HEAD_TRIM, MAX_SPEEDUP, MAX_SLOWDOWN);
+let cap = SKIP_PHASE_A ? null : recordingCap(process.env.ES_RECORDING_MAX_USD);
+const HAS_FFMPEG = !debug && which('ffmpeg');
+const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 
-const TERMINAL = ['COMPLETE', 'COMPLETED', 'PARTIAL'];
-const TERMINAL_BAD = ['FAILED', 'ERROR', 'CANCELLED'];
+const TERMINAL = ['COMPLETE', 'COMPLETED'];
+const TERMINAL_BAD = ['FAILED', 'ERROR', 'CANCELLED', 'PARTIAL'];
 
 // ───────────────────────────── helpers ─────────────────────────────
 function which(bin) {
@@ -115,10 +123,11 @@ async function mintToken() {
 
 async function fetchRun(token, runId) {
   const r = await fetch(`${API}/api/runs/${runId}`, {
+    signal: AbortSignal.timeout(10000),
     headers: {Authorization: `Bearer ${token}`},
   });
   if (!r.ok) throw new Error(`getRun ${runId}: ${r.status}`);
-  return r.json();
+  return requireRun(await r.json(), runId, PROJECT_ID);
 }
 
 /**
@@ -372,7 +381,7 @@ async function closePhase(ctx, page, target) {
 
 // ──────────────────────── PHASE A: intro → submit → gate → approve ────────────────────────
 // Records beats 1→5. Submits a REAL run + approves it. Returns {runId, deadAir}.
-async function recordPhaseA(browser, token) {
+async function recordPhaseA(browser, token, onSubmitted) {
   console.log('\n════════ PHASE A — workspace → architecture → describe → gate → approve ════════');
   const {ctx, page, rig, mark, recClock} = await openPhase(browser, token, RAW_A);
   const {step, gotoClean, caption, hold, glideToXY, pulseXY, centerOf, ensureOverlay} = rig;
@@ -474,9 +483,9 @@ async function recordPhaseA(browser, token) {
   }
   await hold(450);
 
-  // 4) Submit — click Submit run; the surface routes to /live/{runId}; capture id.
+  // 4) Submit — click Submit run; the surface routes to /plan/{runId}; capture id.
   let runId = '';
-  await caption('You approve the plan before a single token is spent.');
+  await caption('Review the plan before execution.');
   await hold(500);
   const submitBtn = page.locator('button.ide-btn', {hasText: 'Submit run'}).first();
   const sp = await centerOf(submitBtn);
@@ -485,14 +494,34 @@ async function recordPhaseA(browser, token) {
     await hold(160);
     await pulseXY(sp.x, sp.y);
   }
-  // Click + wait for the navigation to /live/{id} (IdeProject.submit navigates there).
-  await Promise.all([
-    page.waitForURL(/\/live\/[0-9a-f-]+/i, {timeout: 20000}).catch(() => {}),
+  // Bind the actual create receipt before navigation so cleanup survives a route failure.
+  const isCreate = url => url.pathname === '/api/runs' &&
+    [new URL(APP).origin, new URL(API).origin].includes(url.origin);
+  let submitted = false;
+  await page.route(isCreate, async route => {
+    const request = route.request();
+    if (request.method() !== 'POST') return route.continue();
+    if (submitted) return route.abort();
+    submitted = true;
+    let body;
+    try {
+      body = boundedSubmission(request.postDataJSON(), PROJECT_ID, RUN_SPEC, cap);
+    } catch (error) {
+      console.error(error.message);
+      return route.abort();
+    }
+    cap = body.userCostCap;
+    return route.continue({postData: JSON.stringify(body)});
+  });
+  const [response] = await Promise.all([
+    page.waitForResponse(r => isCreate(new URL(r.url())) && r.request().method() === 'POST', {timeout: 20000}),
     submitBtn.click(),
   ]);
-  const m = page.url().match(/\/live\/([0-9a-f-]+)/i);
-  runId = m ? m[1] : '';
-  if (!runId) throw new Error(`PHASE A: submit did not navigate to /live/{id} (url=${page.url()})`);
+  if (!response.ok()) throw new Error('Run creation failed ' + response.status());
+  runId = (await response.json()).runId;
+  if (typeof runId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(runId)) throw new Error('Invalid run receipt');
+  onSubmitted(runId);
+  await page.waitForURL(url => url.pathname === `/plan/${runId}`, {timeout: 20000});
   console.log(`[rig] submitted run → ${runId}`);
   mark('beat4 submitted');
 
@@ -530,9 +559,7 @@ async function recordPhaseA(browser, token) {
   await page.goto(`${APP}/plan/${runId}`, {waitUntil: 'domcontentloaded'});
   await ensureOverlay();
   await page.evaluate(() => window.__rig && window.__rig.showCover && window.__rig.showCover());
-  await page
-    .waitForFunction(() => document.body.innerText.includes('Tasks ·'), {timeout: 20000})
-    .catch(() => {});
+  await page.locator('.ide-card').nth(1).waitFor({state: 'visible', timeout: 20000});
   await hold(300); // let the gate paint settle under the cover
   const deadEnd = recClock() - 0.1; // still inside the solid-dark region
   console.log(`[rig] DEADAIR_END ${deadEnd.toFixed(2)}`);
@@ -551,6 +578,9 @@ async function recordPhaseA(browser, token) {
     settle: 1200,
   });
 
+  const plan = await fetchRun(token, runId);
+  if (plan.status !== 'AWAITING_APPROVAL') throw new Error('Plan gate changed');
+  checkBudget(plan, cap);
   // Click Approve (charges credits, kicks off real execution).
   const approveBtn = page.locator('button.ide-btn', {hasText: 'Approve'}).first();
   const ap = await centerOf(approveBtn, 8000);
@@ -559,10 +589,17 @@ async function recordPhaseA(browser, token) {
   await hold(160);
   await pulseXY(ap.x, ap.y);
   await hold(160);
-  await Promise.all([
-    page.waitForURL(/\/live\/[0-9a-f-]+/i, {timeout: 15000}).catch(() => {}),
-    approveBtn.click(),
+  const [approval] = await Promise.all([
+    page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return [new URL(APP).origin, new URL(API).origin].includes(url.origin) &&
+        url.pathname === `/api/runs/${runId}/approve` && response.request().method() === 'POST';
+    }, {timeout: 15000}),
+    approveBtn.click({timeout: 15000}),
   ]);
+  if (!approval.ok() || approval.request().postDataJSON()?.approved !== true)
+    throw new Error('Plan approval failed');
+  await page.waitForURL(url => url.pathname === `/live/${runId}`, {timeout: 15000});
   mark('beat4 approved');
 
   // 5) Build + test — a short glimpse of the executing/live state (no idle minutes).
@@ -614,8 +651,7 @@ async function recordPhaseB(browser, token, runId) {
   await gotoClean(`/result/${runId}`, '.ide-rtabs', 700);
   // wait for the score / signals to populate
   await page
-    .waitForFunction(() => /\d+\s*\/\s*100/.test(document.body.innerText), {timeout: 12000})
-    .catch(() => {});
+    .waitForFunction(() => /\d+\s*\/\s*100/.test(document.body.innerText), null, {timeout: 12000});
   mark('beat6 verdict');
   await step({
     caption: 'Then a verdict you can trust — real signals, not an LLM’s opinion.',
@@ -638,7 +674,7 @@ async function recordPhaseB(browser, token, runId) {
     settle: 600,
     action: async (t) => {
       await t.click();
-      await page.waitForSelector('.ide-split-files .ide-tree-item', {timeout: 8000}).catch(() => {});
+      await page.waitForSelector('.ide-split-files .ide-tree-item', {timeout: 8000});
     },
   });
   // Open a CHANGED source file so the green/red diff is on screen — not an unchanged
@@ -662,16 +698,18 @@ async function recordPhaseB(browser, token, runId) {
     }
   }
   const fp = fileTarget ? await centerOf(fileTarget, 4000) : null;
+  if (!fp) throw new Error("No changed file visible");
   if (fp) {
     await glideToXY(fp.x, fp.y, 600);
     await hold(150);
     await pulseXY(fp.x, fp.y);
-    await fileTarget.click().catch(() => {});
+    await fileTarget.click();
     await hold(700);
     // The viewer defaults to the Diff tab for ADDED/MODIFIED files; if a Diff toggle
     // is present, click it to guarantee the green additions are showing.
     const diffToggle = page.locator('.ide-split-main').getByText('Diff', {exact: true}).first();
-    if (await diffToggle.count()) await diffToggle.click().catch(() => {});
+    await diffToggle.click({timeout: 5000});
+    await page.waitForSelector('.ide-split-main .ide-code-row.add, .ide-split-main .ide-code-row.del', {timeout: 8000});
   }
   await hold(1900); // dwell on the file tree (Material icons) + diff viewer
   mark('beat6 code diff');
@@ -719,7 +757,7 @@ function phaseAFilter(dur, deadAir) {
   // Normalise + sort + clamp the dead-air spans.
   const spans = (deadAir || [])
     .map(([s, e]) => [Math.max(0, s), Math.min(dur, e)])
-    .filter(([s, e]) => e - s > 0.5)
+    .filter(([s, e]) => e > s)
     .sort((a, b) => a[0] - b[0]);
   if (spans.length === 0) {
     return {filter: `[0:v]${SCALE},${NORM}[a]`, outLabel: 'a'};
@@ -757,8 +795,7 @@ function stitch(deadAirIn = []) {
   // before the dark cover/SPA paints (≈0.7s in). Drop the opening HEAD_TRIM seconds —
   // beat 1's content only starts after the gotoClean reveal, so this is invisible but
   // kills the loop-seam flash. Merge it into the dead-air spans the cutter removes.
-  const HEAD_TRIM = Number(process.env.HEAD_TRIM || 1.0);
-  const deadAir = [[0, HEAD_TRIM], ...(deadAirIn || [])];
+  const deadAir = validateCuts(dA, [...(HEAD_TRIM ? [[0, HEAD_TRIM]] : []), ...deadAirIn]);
   const cut = deadAir.reduce((acc, [s, e]) => acc + Math.max(0, Math.min(dA, e) - Math.max(0, s)), 0);
   const aDur = Math.max(0, dA - cut); // Phase A length after cutting dead-air + head
   const offset = Math.max(0, aDur - XF);
@@ -882,11 +919,11 @@ async function main() {
   console.log(`[rig] app=${APP} api=${API}`);
   console.log(`[rig] project=${PROJECT_ID}`);
   console.log(`[rig] ffmpeg: ${HAS_FFMPEG ? HAS_FFMPEG : 'NOT AVAILABLE'}`);
-  if (!HAS_FFMPEG) {
+  if (!HAS_FFMPEG && !debug) {
     throw new Error('ffmpeg is required for the two-phase stitch. Install it (brew install ffmpeg) or set NO_FFMPEG=1 to ship Phase A only (debug).');
   }
 
-  rmSync(RAW_DIR, {recursive: true, force: true});
+  const {chromium} = await import("playwright");
   mkdirSync(RAW_DIR, {recursive: true});
   mkdirSync(OUT_DIR, {recursive: true});
 
@@ -894,13 +931,14 @@ async function main() {
   console.log(`[rig] token minted (len=${token.length})`);
 
   const browser = await chromium.launch({headless: true});
+  let pending = null;
   try {
     let runId = REUSE_RUN_ID;
     let deadAir = [];
 
     // PHASE A (unless explicitly skipped while reusing a run).
     if (!(REUSE_RUN_ID && SKIP_PHASE_A)) {
-      const a = await recordPhaseA(browser, token);
+      const a = await recordPhaseA(browser, token, id => { pending = id; });
       if (!REUSE_RUN_ID) runId = a.runId; // a fresh submit is the canonical run
       deadAir = a.deadAir || [];
     }
@@ -908,17 +946,29 @@ async function main() {
 
     // WAIT — block until the run is terminal (unless reusing an already-terminal run,
     // in which case this returns immediately).
-    const {status} = await waitForRun(token, runId);
+    const {status, run} = await waitForRun(token, runId);
+    pending = null;
+    const manifest = {recording, runId, projectId: PROJECT_ID, status, mode: run.runMode, generation: acceptedGeneration(run), cap};
+    if (!SKIP_PHASE_A && (run.userCostCapUsd !== cap || !Number.isFinite(run.actualCostUsd) ||
+        run.actualCostUsd < 0 || run.actualCostUsd > cap)) throw new Error('Unverified final recording cost');
+    if (debug) {
+      writeFileSync(resolve(RAW_DIR, 'manifest.json'), JSON.stringify({...manifest, phaseA: digest(RAW_A)}), {flag:'wx'});
+      console.log('Phase A debug clip', RAW_A);
+      return;
+    }
     console.log(`[rig] run ${runId} terminal: ${status}`);
 
     // PHASE B — verdict + code beats for the SAME run.
     await recordPhaseB(browser, token, runId);
+    const final = await fetchRun(token, runId);
+    if (final.status.toUpperCase() !== status || final.runMode !== manifest.mode || acceptedGeneration(final) !== manifest.generation)
+      throw new Error('Run changed during verdict capture');
 
     // Reuse mode intentionally records only the verdict/code phase.  Do not make the
     // documented ES_RUN_ID + ES_SKIP_PHASE_A path fail by requiring a nonexistent Phase A clip.
     if (REUSE_RUN_ID && SKIP_PHASE_A && !existsSync(RAW_A)) {
       if (!existsSync(RAW_B)) throw new Error('Phase B recording did not produce phaseB.webm.');
-      copyFileSync(RAW_B, PHASE_B_ONLY_FILE);
+      // Publication follows manifest creation.
       console.log(`[rig] REUSE MODE → ${PHASE_B_ONLY_FILE} (Phase B only; no plan/gate claim)`);
     } else if (!existsSync(RAW_A) || !existsSync(RAW_B)) {
       throw new Error(`missing phase clip(s): A=${existsSync(RAW_A)} B=${existsSync(RAW_B)}`);
@@ -931,9 +981,14 @@ async function main() {
     // left at its native duration and must never be mistaken for the full hero asset.
     if (!(REUSE_RUN_ID && SKIP_PHASE_A && !existsSync(RAW_A))) fitDuration();
 
+    const outputFile = SKIP_PHASE_A ? PHASE_B_ONLY_FILE : resolve(OUT_DIR, 'hero.webm');
+    const staged = resolve(OUT_DIR, recording + '.webm');
+    copyFileSync(SKIP_PHASE_A ? RAW_B : OUT_FILE, staged);
+    writeFileSync(resolve(__dirname, '.video-out', recording + '.json'), JSON.stringify({
+      ...manifest, phaseA: SKIP_PHASE_A ? null : digest(RAW_A), phaseB: digest(RAW_B), output: digest(staged)
+    }), {flag:'wx'});
+    renameSync(staged, outputFile);
     if (!process.env.KEEP_RAW) rmSync(RAW_DIR, {recursive: true, force: true});
-
-    const outputFile = REUSE_RUN_ID && SKIP_PHASE_A ? PHASE_B_ONLY_FILE : OUT_FILE;
     const finalSize = (statSync(outputFile).size / 1e6).toFixed(2);
     const dur = ffprobeDuration(outputFile);
     console.log('\n──────────────────────────────────────────────');
@@ -942,6 +997,17 @@ async function main() {
     console.log(`[rig] size=${finalSize} MB   duration=${isFinite(dur) ? dur.toFixed(1) : '?'}s`);
     console.log('──────────────────────────────────────────────');
   } finally {
+    if (pending) {
+      try {
+        const run = await fetchRun(token, pending);
+        if (![...TERMINAL, ...TERMINAL_BAD].includes(run.status.toUpperCase())) {
+          const response = await fetch(`${API}/api/runs/${pending}`, {
+            method: 'DELETE', headers: {Authorization: `Bearer ${token}`}, signal: AbortSignal.timeout(10000)
+          });
+          if (!response.ok) throw new Error(String(response.status));
+        }
+      } catch (error) { console.error('Could not confirm cancellation for', pending, error.message); }
+    }
     await browser.close();
   }
 }

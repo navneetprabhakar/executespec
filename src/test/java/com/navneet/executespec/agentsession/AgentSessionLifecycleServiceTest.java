@@ -164,4 +164,24 @@ class AgentSessionLifecycleServiceTest {
     user.setGlobalRole("USER");
     return new AppUserDetails(user, null);
   }
+
+  @Test
+  void historyResetRefusesLiveWorkUsingTheArchiveAdmissionBoundary() {
+    when(sessionRepository.findByIdForUpdate("session-1"))
+        .thenReturn(Optional.of(session("ACTIVE")));
+    when(localHandsStateService.hasPendingForSession("session-1")).thenReturn(true);
+    assertThatThrownBy(() -> service.requireIdleForHistoryReset("session-1", user()))
+        .isInstanceOf(ResponseStatusException.class)
+        .hasMessageContaining("local tool result");
+    verify(sessionRepository).findByIdForUpdate("session-1");
+  }
+
+  @Test
+  void historyResetRefusesArchivedSession() {
+    when(sessionRepository.findByIdForUpdate("session-1"))
+        .thenReturn(Optional.of(session("ARCHIVED")));
+    assertThatThrownBy(() -> service.requireIdleForHistoryReset("session-1", user()))
+        .isInstanceOf(ResponseStatusException.class)
+        .hasMessageContaining("not active");
+  }
 }

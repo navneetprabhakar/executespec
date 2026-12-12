@@ -17,6 +17,10 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
 public interface ExecutionRunRepository extends JpaRepository<ExecutionRun, String> {
+  @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+  @Query("SELECT e FROM ExecutionRun e WHERE e.id=:id")
+  Optional<ExecutionRun> findForPhaseUpdate(@Param("id") String id);
+
   /**
    * Default list query. Kept as-is for callers that only need ExecutionRun column fields (fast
    * path). UI endpoints that render nested solution data should use {@link #findListByProjectId}

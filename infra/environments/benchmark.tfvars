@@ -35,7 +35,7 @@ redis_tier      = "BASIC"
 
 # ── Load Balancer + IAP ─────────────────────────────────────────────────────
 enable_lb  = true     # public HTTPS at benchmark.executespec.ai (the UI)
-enable_iap = true     # IAP SSH so deploy.yml can reach the VM
+enable_iap = true     # IAP SSH for operator-managed VM access
 
 # ── Labels ──────────────────────────────────────────────────────────────────
 labels = {

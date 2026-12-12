@@ -499,7 +499,9 @@ class WorkspaceGenerationRecoveryServiceTest {
         List.of(
             WorkspaceGenerationState.ADMITTED,
             WorkspaceGenerationState.OPERATION_CLAIMED,
-            WorkspaceGenerationState.AUTHORITY_ACQUIRED)) {
+            WorkspaceGenerationState.AUTHORITY_ACQUIRED,
+            WorkspaceGenerationState.ROLLING_BACK,
+            WorkspaceGenerationState.RECOVERY_FAILED)) {
       UUID attemptId = UUID.randomUUID();
       UUID recoveryToken = UUID.randomUUID();
       String runId = "predispatch-" + crashState.name().toLowerCase();

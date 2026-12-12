@@ -7,7 +7,6 @@ import java.util.UUID;
 import com.navneet.executespec.billing.entity.BillingGatewayObligation;
 import com.navneet.executespec.billing.repository.BillingGatewayObligationRepository;
 
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -60,6 +59,18 @@ public class BillingGatewayObligationService {
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   public BillingGatewayObligation record(BillingGatewayObligation obligation) {
     String key = obligation.getIdempotencyKey();
+    repo.lockCommand(key);
+    if (BillingGatewayObligation.KIND_PRORATED_REFUND.equals(obligation.getKind())) {
+      var prior =
+          repo.findBySubscriptionId(obligation.getSubscriptionId()).stream()
+              .filter(
+                  o ->
+                      obligation.getKind().equals(o.getKind())
+                          && java.util.Objects.equals(
+                              obligation.getGatewayRef(), o.getGatewayRef()))
+              .findFirst();
+      if (prior.isPresent()) return prior.get();
+    }
     var existing = repo.findByIdempotencyKey(key);
     if (existing.isPresent()) {
       log.info(
@@ -69,12 +80,18 @@ public class BillingGatewayObligationService {
           existing.get().getStatus());
       return existing.get();
     }
-    try {
-      return repo.save(obligation);
-    } catch (DataIntegrityViolationException race) {
-      // A concurrent caller inserted the same key first; the unique index did its job.
-      return repo.findByIdempotencyKey(key).orElseThrow(() -> race);
-    }
+    return repo.save(obligation);
+  }
+
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public boolean claimRefund(UUID id, UUID owner) {
+    return repo.claimRefund(id, owner, MAX_ATTEMPTS) == 1;
+  }
+
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public boolean finishRefund(UUID id, UUID owner, String ref, String error) {
+    if (ref != null && ref.isBlank()) throw new IllegalArgumentException("Empty refund id");
+    return repo.finishRefund(id, owner, ref, truncate(error)) == 1;
   }
 
   /** The gateway confirmed the action. {@code externalRef} is its identifier for it. */
@@ -83,6 +100,10 @@ public class BillingGatewayObligationService {
     repo.findById(obligationId)
         .ifPresent(
             o -> {
+              if (BillingGatewayObligation.KIND_PRORATED_REFUND.equals(o.getKind())) {
+                throw new IllegalStateException("A refund requires its fenced owner");
+              }
+              if (o.isConfirmed()) return;
               o.setStatus(BillingGatewayObligation.STATUS_SUCCEEDED);
               o.setExternalRef(externalRef);
               o.setAttempts(o.getAttempts() + 1);
@@ -99,6 +120,10 @@ public class BillingGatewayObligationService {
     repo.findById(obligationId)
         .ifPresent(
             o -> {
+              if (BillingGatewayObligation.KIND_PRORATED_REFUND.equals(o.getKind())) {
+                throw new IllegalStateException("A refund requires its fenced owner");
+              }
+              if (o.isConfirmed()) return;
               o.setStatus(BillingGatewayObligation.STATUS_FAILED);
               o.setAttempts(o.getAttempts() + 1);
               o.setLastError(truncate(error));
@@ -117,6 +142,11 @@ public class BillingGatewayObligationService {
     repo.findById(obligationId)
         .ifPresent(
             o -> {
+              if (BillingGatewayObligation.KIND_PRORATED_REFUND.equals(o.getKind())) {
+                repo.holdUnclaimedRefund(obligationId, truncate(detail));
+                return;
+              }
+              if (o.isConfirmed()) return;
               o.setStatus(BillingGatewayObligation.STATUS_UNSUPPORTED);
               o.setAttempts(o.getAttempts() + 1);
               o.setDetail(truncate(detail));

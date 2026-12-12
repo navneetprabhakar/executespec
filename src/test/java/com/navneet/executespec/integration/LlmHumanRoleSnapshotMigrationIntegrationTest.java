@@ -73,6 +73,9 @@ class LlmHumanRoleSnapshotMigrationIntegrationTest {
           .isEqualTo("ORG_ADMIN");
 
       jdbc.update("UPDATE org_member SET org_role='DEVELOPER' WHERE id='role-member'");
+      assertThat(upgrade.migrate().migrationsExecuted).isZero();
+      // Keep the historical upgrade check above. Today's reader needs the current schema.
+      flyway(dataSource, schema, null).migrate();
       var report =
           new LlmUsageAuditService(jdbc)
               .report(
@@ -87,7 +90,6 @@ class LlmHumanRoleSnapshotMigrationIntegrationTest {
           .singleElement()
           .extracting(attempt -> attempt.userRole())
           .isEqualTo("ORG_ADMIN");
-      assertThat(upgrade.migrate().migrationsExecuted).isZero();
     } finally {
       jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
     }

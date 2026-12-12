@@ -30,8 +30,8 @@ public interface RunStepUsageRepository extends JpaRepository<RunStepUsage, Stri
   @Query(
       "select coalesce(sum(u.costUsd), 0.0) from RunStepUsage u "
           + "where u.runId = :runId and upper(coalesce(u.attemptStatus, '')) = 'SUCCESS' "
-          + "and u.costUsd >= 0.0 "
-          + "and not (u.costUsd = 0.0 and (u.inputTokens > 0 or u.outputTokens > 0))")
+          + "and "
+          + SuccessfulCostEvidence.JPQL_KNOWN)
   Double sumKnownCostByRunId(@Param("runId") String runId);
 
   /**
@@ -41,8 +41,9 @@ public interface RunStepUsageRepository extends JpaRepository<RunStepUsage, Stri
   @Query(
       "select u.stepId, coalesce(sum(u.costUsd), 0.0) from RunStepUsage u "
           + "where u.runId = :runId and upper(coalesce(u.attemptStatus, '')) = 'SUCCESS' "
-          + "and u.costUsd >= 0.0 "
-          + "and not (u.costUsd = 0.0 and (u.inputTokens > 0 or u.outputTokens > 0)) "
+          + "and "
+          + SuccessfulCostEvidence.JPQL_KNOWN
+          + " "
           + "group by u.stepId")
   List<Object[]> sumKnownCostByRunIdGroupedByStepId(@Param("runId") String runId);
 
@@ -50,8 +51,9 @@ public interface RunStepUsageRepository extends JpaRepository<RunStepUsage, Stri
   @Query(
       "select count(u) from RunStepUsage u "
           + "where u.runId = :runId and (upper(coalesce(u.attemptStatus, '')) <> 'SUCCESS' "
-          + "or u.costUsd < 0.0 "
-          + "or (u.costUsd = 0.0 and (u.inputTokens > 0 or u.outputTokens > 0)))")
+          + "or "
+          + SuccessfulCostEvidence.JPQL_UNKNOWN
+          + ")")
   Long countUnknownCostAttemptsByRunId(@Param("runId") String runId);
 
   /**
@@ -107,8 +109,8 @@ public interface RunStepUsageRepository extends JpaRepository<RunStepUsage, Stri
   @Query(
       "select coalesce(sum(u.costUsd), 0.0) from RunStepUsage u "
           + "where u.llmExecutionContextId = :contextId and u.attemptStatus = 'SUCCESS' "
-          + "and u.costUsd >= 0.0 "
-          + "and not (u.costUsd = 0.0 and (u.inputTokens > 0 or u.outputTokens > 0))")
+          + "and "
+          + SuccessfulCostEvidence.JPQL_KNOWN)
   Double sumSuccessfulCostByContextId(@Param("contextId") String contextId);
 
   /**
@@ -118,7 +120,20 @@ public interface RunStepUsageRepository extends JpaRepository<RunStepUsage, Stri
   @Query(
       "select count(u) from RunStepUsage u "
           + "where u.llmExecutionContextId = :contextId and u.attemptStatus = 'SUCCESS' "
-          + "and (u.costUsd < 0.0 "
-          + "or (u.costUsd = 0.0 and (u.inputTokens > 0 or u.outputTokens > 0)))")
+          + "and "
+          + SuccessfulCostEvidence.JPQL_UNKNOWN)
   Long countUnknownSuccessfulCostAttemptsByContextId(@Param("contextId") String contextId);
+
+  /**
+   * Explicit missing-usage evidence; old records without a presence marker are not reinterpreted.
+   */
+  @Query(
+      value =
+          """
+          SELECT COUNT(*) FROM run_step_usage
+          WHERE llm_execution_context_id=:contextId AND attempt_status='SUCCESS'
+            AND provider_usage_raw_json->>'usage_reported'='0'
+          """,
+      nativeQuery = true)
+  Long countUnknownSuccessfulUsageAttemptsByContextId(@Param("contextId") String contextId);
 }

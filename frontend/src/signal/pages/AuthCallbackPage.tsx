@@ -1,3 +1,4 @@
+import {sessionGeneration} from '@/lib/authSession';
 import {useEffect, useState} from 'react';
 import {useNavigate, useSearchParams} from 'react-router-dom';
 import {authRefreshSession} from '@/lib/api';
@@ -22,6 +23,10 @@ export default function AuthCallbackPage() {
 
   useEffect(() => {
     let cancelled = false;
+    let failureRedirect: ReturnType<typeof setTimeout> | undefined;
+    const generation = sessionGeneration();
+    // Reaching the OAuth callback is an explicit sign-in, unlike background hydration.
+    localStorage.removeItem('es:logout_unconfirmed');
 
     // Defensively strip anything a stale/older backend may still have put in the URL, and any
     // refresh_token a prior buggy version of this page wrote to localStorage. The cookie is the
@@ -54,24 +59,28 @@ export default function AuthCallbackPage() {
 
     authRefreshSession()
       .then(async (resp) => {
-        if (cancelled) return;
-        localStorage.setItem('access_token', resp.accessToken);
-        useAuthStore.setState({accessToken: resp.accessToken, isAuthenticated: true});
+        if (cancelled || generation !== sessionGeneration()) return;
+        useAuthStore.getState().adoptSession(resp.accessToken, resp.user);
+        const adoptedGeneration = sessionGeneration();
         try {
           await loadMe();
         } catch {
           // Permissions/profile can be re-fetched by the app; the session itself is established.
         }
-        if (!cancelled) navigate(target, {replace: true});
+        if (!cancelled && adoptedGeneration === sessionGeneration())
+          navigate(target, {replace: true});
       })
       .catch(() => {
-        if (cancelled) return;
+        if (cancelled || generation !== sessionGeneration()) return;
         setError('Authentication failed. Please sign in again.');
-        setTimeout(() => navigate('/login', {replace: true}), 2000);
+        failureRedirect = setTimeout(() => {
+          if (!cancelled && generation === sessionGeneration()) navigate('/login', {replace: true});
+        }, 2000);
       });
 
     return () => {
       cancelled = true;
+      clearTimeout(failureRedirect);
     };
   }, [searchParams, navigate, loadMe]);
 

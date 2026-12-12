@@ -173,6 +173,8 @@ public class BillingService {
     int effectiveSeats = subscriptionPolicy.effectiveSeats(plan, seats);
     subscriptionPolicy.requireNewSubscriptionAvailable(plan);
 
+    if (!EntitlementTransitionPolicy.tryAcquire(subRepo, userId, user.getOrgId()))
+      throw new BillingException("Concurrent subscription transition. Retry checkout.");
     // Check for existing active subscription — allow upgrades, block same-tier/downgrade
     subRepo
         .findActiveByUserId(userId)
@@ -328,10 +330,11 @@ public class BillingService {
     AppUser activatedUser =
         userRepo.findById(userId).orElseThrow(() -> new IllegalArgumentException("User not found"));
 
+    lockEntitlement(sub);
     // RR-056: claim this activation by its immutable gateway payment id. If the same payment was
     // already activated by the webhook (or a replayed callback), skip the non-idempotent effects
     // (retire superseded subscription / generate invoice / notify) and just report current status.
-    if (!webhookSequencing.claimActivation("RAZORPAY", request.razorpayPaymentId())) {
+    if (!webhookSequencing.claimActivation("RAZORPAY", request.razorpayPaymentId(), sub)) {
       log.info(
           "verifyAndActivate: payment {} already activated — returning current status without"
               + " re-running effects",
@@ -406,6 +409,7 @@ public class BillingService {
       throw new BillingException("Cannot cancel the free tier.");
     }
 
+    lockEntitlement(sub);
     if (sub.getGatewaySubscriptionId() != null) {
       String gw = sub.getPaymentGateway();
       if ("STRIPE".equalsIgnoreCase(gw)) {
@@ -516,6 +520,14 @@ public class BillingService {
     return new BillingStatusResponse(subInfo, planResponse, adjustedUsage, bonusRunsInfo, spentUsd);
   }
 
+  private static String payloadIdentity(String payload)
+      throws java.security.NoSuchAlgorithmException {
+    return java.util.HexFormat.of()
+        .formatHex(
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+  }
+
   // WEBHOOK PROCESSING
 
   public void processRazorpayWebhook(String rawPayload, String signature) {
@@ -530,28 +542,11 @@ public class BillingService {
       String eventType = payload.get("event").asText();
 
       // Build dedup key — works for both subscriptions and orders
-      String subEntityId =
-          payload.path("payload").path("subscription").path("entity").path("id").asText("");
-      if (subEntityId.isBlank()) {
-        // Fallback: try order or payment entity
-        subEntityId =
-            payload
-                .path("payload")
-                .path("order")
-                .path("entity")
-                .path("id")
-                .asText(
-                    payload
-                        .path("payload")
-                        .path("payment")
-                        .path("entity")
-                        .path("id")
-                        .asText("unknown"));
-      }
+      String subEntityId = razorEntity(payload);
       String createdAt =
           payload.has("created_at")
               ? payload.get("created_at").asText()
-              : String.valueOf(System.currentTimeMillis());
+              : payloadIdentity(rawPayload);
       String eventId = eventType + "_" + subEntityId + "_" + createdAt;
 
       var event = webhookEventRecorder.recordStart("RAZORPAY", eventId, eventType, rawPayload);
@@ -568,18 +563,89 @@ public class BillingService {
 
     } catch (SecurityException e) {
       throw e; // re-throw signature failures
-    } catch (UnresolvedWebhookDependencyException unresolved) {
-      // RR-055: the subscription this event refers to is not visible yet. Leave the recorder row
-      // processed=false (markProcessed was skipped) with its raw payload retained, so the event is
-      // truthfully un-acknowledged and reprocessable rather than falsely acked and lost.
-      log.warn(
-          "Razorpay webhook deferred (unresolved dependency, left un-acked): {}",
-          unresolved.getMessage());
-    } catch (Exception e) {
-      log.error("Webhook processing error: {}", e.getMessage(), e);
-      // Don't rethrow — we want to return 200 to Razorpay to prevent retries
-      // The raw payload is stored and can be reprocessed manually
+    } catch (RuntimeException failure) {
+      throw failure;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Webhook processing failed", failure);
     }
+  }
+
+  private static String razorEntity(JsonNode payload) {
+    String subEntityId =
+        payload.path("payload").path("subscription").path("entity").path("id").asText("");
+    if (subEntityId.isBlank()) {
+      // Fallback: try order or payment entity
+      subEntityId =
+          payload
+              .path("payload")
+              .path("order")
+              .path("entity")
+              .path("id")
+              .asText(
+                  payload
+                      .path("payload")
+                      .path("payment")
+                      .path("entity")
+                      .path("id")
+                      .asText("unknown"));
+    }
+    return subEntityId;
+  }
+
+  private void applyStripe(String eventType, JsonNode payload) {
+    // Process based on event type
+    JsonNode dataObject = payload.path("data").path("object");
+    // RR-054: Stripe's top-level `created` (unix seconds) is the provider event time.
+    Instant eventTime = parseEpochSeconds(payload.path("created"));
+
+    switch (eventType) {
+      case "checkout.session.completed" -> handleStripeCheckoutCompleted(dataObject, eventTime);
+      case "invoice.paid" -> handleStripeInvoicePaid(dataObject, eventTime);
+      case "invoice.payment_failed" -> handleStripeInvoicePaymentFailed(dataObject, eventTime);
+      case "customer.subscription.deleted" ->
+          handleStripeSubscriptionDeleted(dataObject, eventTime);
+      default -> log.debug("Stripe webhook: unhandled event type: {}", eventType);
+    }
+  }
+
+  // Called only with a locked, verified receipt by BillingDeliveryRecovery.
+  void replayReceipt(com.navneet.executespec.billing.entity.BillingWebhookEvent event) {
+    try {
+      var payload = objectMapper.readTree(event.getRawPayload());
+      switch (event.getGateway()) {
+        case "STRIPE" -> applyStripe(event.getEventType(), payload);
+        case "RAZORPAY" ->
+            processWebhookEvent(
+                event.getEventType(),
+                razorEntity(payload),
+                payload,
+                parseEpochSeconds(payload.path("created_at")));
+        default -> throw new IllegalStateException("Unknown gateway");
+      }
+      webhookEventRecorder.markProcessed(event);
+    } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+      throw new IllegalStateException("Unreadable billing receipt", invalid);
+    }
+  }
+
+  private void lockEntitlement(BillingSubscription sub) {
+    // Avoid waiting on an entity lock while holding a different subscription row.
+    if (!EntitlementTransitionPolicy.tryAcquire(subRepo, sub))
+      throw new UnresolvedWebhookDependencyException("Concurrent entitlement transition");
+  }
+
+  private boolean stale(BillingSubscription sub, Instant when, String gateway, String target) {
+    if (!gateway.equalsIgnoreCase(sub.getPaymentGateway()))
+      throw new IllegalStateException("Subscription gateway mismatch");
+    lockEntitlement(sub);
+    if (webhookSequencing.isStaleTransition(sub, when)) return true;
+    var previous = sub.getLastProviderEventAt();
+    if (previous != null
+        && (when == null
+            || (previous.equals(when) && target != null && !target.equals(sub.getStatus()))))
+      throw new UnresolvedWebhookDependencyException(
+          "Conflicting provider transitions require reconciliation");
+    return false;
   }
 
   private void processWebhookEvent(
@@ -610,7 +676,17 @@ public class BillingService {
 
     // RR-054: reject a transition whose provider event time predates the newest one already
     // applied.
-    if (webhookSequencing.isStaleTransition(sub, eventTime)) {
+    if (stale(
+        sub,
+        eventTime,
+        "RAZORPAY",
+        switch (eventType) {
+          case "subscription.authenticated", "subscription.charged" -> "ACTIVE";
+          case "subscription.pending" -> "PAST_DUE";
+          case "subscription.cancelled" -> "CANCELLED";
+          case "subscription.halted", "subscription.completed" -> "DOWNGRADED";
+          default -> null;
+        })) {
       log.warn(
           "Webhook: dropping stale {} for sub={} (eventTime={} < applied={})",
           eventType,
@@ -633,7 +709,7 @@ public class BillingService {
             payload.path("payload").path("payment").path("entity").path("id").asText("");
         // RR-056: one charge = one activation. A duplicate/replayed charge for the same payment id
         // must not re-extend the period, re-bridge the tier or re-invoice.
-        if (!webhookSequencing.claimActivation("RAZORPAY", renewalPaymentId)) {
+        if (!webhookSequencing.claimActivation("RAZORPAY", renewalPaymentId, sub)) {
           log.info("Webhook: charge {} already processed — skipping", renewalPaymentId);
           break;
         }
@@ -762,6 +838,19 @@ public class BillingService {
     }
 
     String paymentId = payload.path("payload").path("payment").path("entity").path("id").asText("");
+    if ("AI_CREDIT_PURCHASE".equals(topup.getSource())) {
+      var payment = payload.path("payload").path("payment").path("entity");
+      if (paymentId.isBlank()
+          || !orderId.equals(payment.path("order_id").asText())
+          || !"INR".equals(payment.path("currency").asText())
+          || !payment.path("amount").isIntegralNumber()
+          || !payment.path("amount").canConvertToLong()
+          || payment.path("amount").longValue() != topup.getAmountPaidInr()) {
+        throw new IllegalStateException("Razorpay capture does not match the pending quote");
+      }
+      runTopupService.creditCapturedOrder(topup, paymentId);
+      return;
+    }
     int activated = runTopupRepo.activatePendingPurchase(orderId, paymentId, Instant.now());
     if (activated == 0) {
       log.debug("Top-up webhook lost activation race: orderId={}", orderId);
@@ -806,38 +895,19 @@ public class BillingService {
   public void processStripeWebhook(String rawPayload, String signature, String eventType) {
     try {
       JsonNode payload = objectMapper.readTree(rawPayload);
-      String eventId =
-          payload.has("id") ? payload.get("id").asText() : "stripe_" + System.currentTimeMillis();
+      String eventId = payload.path("id").asText("");
+      if (eventId.isBlank()) eventId = "stripe_" + payloadIdentity(rawPayload);
 
       var event = webhookEventRecorder.recordStart("STRIPE", eventId, eventType, rawPayload);
       if (event.isEmpty()) return;
 
-      // Process based on event type
-      JsonNode dataObject = payload.path("data").path("object");
-      // RR-054: Stripe's top-level `created` (unix seconds) is the provider event time.
-      Instant eventTime = parseEpochSeconds(payload.path("created"));
-
-      switch (eventType) {
-        case "checkout.session.completed" -> handleStripeCheckoutCompleted(dataObject, eventTime);
-        case "invoice.paid" -> handleStripeInvoicePaid(dataObject, eventTime);
-        case "invoice.payment_failed" -> handleStripeInvoicePaymentFailed(dataObject, eventTime);
-        case "customer.subscription.deleted" ->
-            handleStripeSubscriptionDeleted(dataObject, eventTime);
-        default -> log.debug("Stripe webhook: unhandled event type: {}", eventType);
-      }
-
+      applyStripe(eventType, payload);
       webhookEventRecorder.markProcessed(event.get());
 
-    } catch (UnresolvedWebhookDependencyException unresolved) {
-      // RR-055: a signed event whose local subscription is not visible yet. Do NOT mark it
-      // processed — the recorder row stays processed=false with its raw payload retained so the
-      // event is truthfully un-acknowledged and available for reprocessing, instead of being
-      // falsely acked and lost.
-      log.warn(
-          "Stripe webhook deferred (unresolved dependency, left un-acked): {}",
-          unresolved.getMessage());
-    } catch (Exception e) {
-      log.error("Stripe webhook processing error: {}", e.getMessage(), e);
+    } catch (RuntimeException failure) {
+      throw failure;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Webhook processing failed", failure);
     }
   }
 
@@ -887,7 +957,17 @@ public class BillingService {
         log.warn("Stripe AI-credit top-up checkout without topup_id metadata");
         return;
       }
-      runTopupService.creditStripeTopup(topupId, stripeCheckoutSessionId, stripeCheckoutSessionId);
+      if (!"paid".equals(session.path("payment_status").asText())
+          || !session.path("amount_total").isIntegralNumber()
+          || !session.path("amount_total").canConvertToLong()) {
+        throw new IllegalStateException("Stripe checkout lacks paid settlement");
+      }
+      runTopupService.creditStripeTopup(
+          topupId,
+          stripeCheckoutSessionId,
+          session.path("payment_intent").asText(""),
+          session.path("amount_total").longValue(),
+          session.path("currency").asText(""));
       return;
     }
 
@@ -896,6 +976,17 @@ public class BillingService {
       return;
     }
 
+    var sub = subRepo.findByGatewaySubscriptionId(stripeSubscriptionId).orElse(null);
+    if (sub == null && !stripeCheckoutSessionId.isBlank()) {
+      sub = subRepo.findByGatewaySubscriptionId(stripeCheckoutSessionId).orElse(null);
+    }
+    if (sub == null) {
+      throw new UnresolvedWebhookDependencyException("Stripe checkout awaiting local subscription");
+    }
+    if (stale(sub, eventTime, "STRIPE", "ACTIVE")) return;
+    EntitlementTransitionPolicy.requireCheckout(
+        sub, billingEntityType, billingEntityId, planId, stripeCustomerId);
+    sub.setGatewaySubscriptionId(stripeSubscriptionId);
     // Update the Stripe customer ID on the billing entity
     if ("ORG".equals(billingEntityType) && !billingEntityId.isBlank()) {
       orgRepo
@@ -942,40 +1033,6 @@ public class BillingService {
     // 2026-05-06). The dual consumer/B2B surface is not on the GA
     // roadmap; every org runs on the unified 'executespec' surface, so
     // there's no discriminator to set anymore.
-
-    // Find subscription by gateway subscription ID. During checkout creation this row stores the
-    // checkout-session id (cs_...) because Stripe has not returned the subscription id yet; the
-    // completed webhook is the bridge that rewrites it to the durable sub_... id used by invoice
-    // and cancellation webhooks.
-    BillingSubscription sub =
-        subRepo.findByGatewaySubscriptionId(stripeSubscriptionId).orElse(null);
-    if (sub == null && !stripeCheckoutSessionId.isBlank()) {
-      sub = subRepo.findByGatewaySubscriptionId(stripeCheckoutSessionId).orElse(null);
-      if (sub != null) {
-        sub.setGatewaySubscriptionId(stripeSubscriptionId);
-      }
-    }
-    if (sub == null) {
-      // Create subscription record if checkout was initiated outside our flow
-      log.info(
-          "Stripe checkout completed for new subscription: subId={}, entityId={}, seats={}",
-          stripeSubscriptionId,
-          billingEntityId,
-          seatQuantity);
-      // Subscription will be fully set up by invoice.paid event
-      return;
-    }
-
-    // RR-054: don't let a delayed checkout.session.completed overwrite state set by a newer event.
-    if (webhookSequencing.isStaleTransition(sub, eventTime)) {
-      log.warn(
-          "Stripe checkout.session.completed dropped as stale for subId={} (eventTime={} <"
-              + " applied={})",
-          stripeSubscriptionId,
-          eventTime,
-          sub.getLastProviderEventAt());
-      return;
-    }
 
     sub.setStatus("ACTIVE");
     sub.setGatewayCustomerId(stripeCustomerId);
@@ -1026,7 +1083,7 @@ public class BillingService {
     }
 
     // RR-054: reject a delayed invoice.paid that would overwrite a newer transition.
-    if (webhookSequencing.isStaleTransition(sub, eventTime)) {
+    if (stale(sub, eventTime, "STRIPE", "ACTIVE")) {
       log.warn(
           "Stripe invoice.paid dropped as stale for subId={} (eventTime={} < applied={})",
           stripeSubscriptionId,
@@ -1037,14 +1094,13 @@ public class BillingService {
 
     BillingPlan plan = planRepo.findById(sub.getBillingPlanId()).orElse(null);
     if (plan == null) {
-      log.warn("Plan not found for subscription: {}", sub.getBillingPlanId());
-      return;
+      throw new UnresolvedWebhookDependencyException("Subscription plan unavailable");
     }
 
     // RR-056: one paid invoice = one activation. A duplicate/replayed invoice.paid for the same
     // immutable Stripe invoice id must not re-retire, re-extend, re-bridge or re-invoice. Claimed
     // only once we know the event is actionable, so a missing plan does not consume the claim.
-    if (!webhookSequencing.claimActivation("STRIPE", stripeInvoiceId)) {
+    if (!webhookSequencing.claimActivation("STRIPE", stripeInvoiceId, sub)) {
       log.info("Stripe invoice {} already processed — skipping duplicate effects", stripeInvoiceId);
       return;
     }
@@ -1091,11 +1147,13 @@ public class BillingService {
 
     BillingSubscription sub =
         subRepo.findByGatewaySubscriptionId(stripeSubscriptionId).orElse(null);
-    if (sub == null) return;
+    if (sub == null)
+      throw new UnresolvedWebhookDependencyException(
+          "Stripe payment failure awaiting subscription");
 
     // RR-054: a delayed payment_failed must not regress a subscription a newer paid event already
     // restored to ACTIVE.
-    if (webhookSequencing.isStaleTransition(sub, eventTime)) {
+    if (stale(sub, eventTime, "STRIPE", "PAST_DUE")) {
       log.warn(
           "Stripe invoice.payment_failed dropped as stale for subId={} (eventTime={} < applied={})",
           stripeSubscriptionId,
@@ -1127,13 +1185,12 @@ public class BillingService {
     BillingSubscription sub =
         subRepo.findByGatewaySubscriptionId(stripeSubscriptionId).orElse(null);
     if (sub == null) {
-      log.warn("Stripe subscription.deleted for unknown subscription: {}", stripeSubscriptionId);
-      return;
+      throw new UnresolvedWebhookDependencyException("Stripe deletion awaiting subscription");
     }
 
     // RR-054: a delayed subscription.deleted must not downgrade a subscription a newer event
     // legitimately re-activated.
-    if (webhookSequencing.isStaleTransition(sub, eventTime)) {
+    if (stale(sub, eventTime, "STRIPE", "DOWNGRADED")) {
       log.warn(
           "Stripe subscription.deleted dropped as stale for subId={} (eventTime={} < applied={})",
           stripeSubscriptionId,
@@ -1257,10 +1314,10 @@ public class BillingService {
     long paidAmount = invoice.getTotalAmount(); // paise
 
     // Runs-based refund: proportional to unused runs
-    long runBasedRefund = (paidAmount * unusedRuns) / runLimit;
+    long runBasedRefund = RefundShare.of(paidAmount, unusedRuns, runLimit);
 
     // Time-based refund: proportional to remaining days in billing period
-    long timeBasedRefund = 0;
+    long timeBasedRefund = runBasedRefund;
     if (existing.getCurrentPeriodStart() != null && existing.getCurrentPeriodEnd() != null) {
       long totalDays =
           java.time.Duration.between(
@@ -1269,14 +1326,14 @@ public class BillingService {
       long daysRemaining =
           java.time.Duration.between(Instant.now(), existing.getCurrentPeriodEnd()).toDays();
       daysRemaining = Math.max(0, daysRemaining);
+      if (daysRemaining == 0) return;
       if (totalDays > 0) {
-        timeBasedRefund = (paidAmount * daysRemaining) / totalDays;
+        timeBasedRefund = RefundShare.of(paidAmount, Math.min(totalDays, daysRemaining), totalDays);
       }
     }
 
     // Refund = least of runs-based and time-based (prevents gaming)
-    long refundAmount =
-        (timeBasedRefund > 0) ? Math.min(runBasedRefund, timeBasedRefund) : runBasedRefund;
+    long refundAmount = Math.min(runBasedRefund, timeBasedRefund);
 
     if (refundAmount <= 0) {
       log.info(
@@ -1308,13 +1365,16 @@ public class BillingService {
                 .gatewayRef(paymentId)
                 .amountMinor(refundAmount)
                 .currency("INR")
+                .refundInvoiceId(invoice.getId())
+                .refundPlanName(existingPlan.getName())
+                .refundPlanTier(existingPlan.getTier())
+                .refundUnusedRuns(unusedRuns)
+                .refundTotalRuns(runLimit)
+                .refundDocumentState("PENDING")
                 .detail(reason)
                 .idempotencyKey(
                     BillingGatewayObligationService.key(
-                        BillingGatewayObligation.KIND_PRORATED_REFUND,
-                        existing.getId(),
-                        paymentId,
-                        refundAmount))
+                        BillingGatewayObligation.KIND_PRORATED_REFUND, existing.getId(), paymentId))
                 .build());
 
     if (obligation.isConfirmed()) {
@@ -1330,116 +1390,29 @@ public class BillingService {
     // succeeding. Previously all three were emitted for Stripe as well, where no refund call
     // was ever made, so ExecuteSpec's accounting and its customer communication both stated
     // that money had moved when it had not.
+    if (!"RAZORPAY".equalsIgnoreCase(gw)
+        || !(razorpayGateway
+            instanceof com.navneet.executespec.billing.gateway.RazorpayGateway rpGw)) {
+      obligationService.markUnsupported(obligation.getId(), "Manual refund required");
+      return;
+    }
+    var owner = java.util.UUID.randomUUID();
+    if (!obligationService.claimRefund(obligation.getId(), owner)) return;
+    refundAmount = obligation.getAmountMinor();
+    reason = obligation.getDetail();
     String refundId;
     try {
-      refundId = attemptGatewayRefund(gw, paymentId, refundAmount, reason);
+      refundId = rpGw.refundPartial(paymentId, refundAmount, reason, obligation.getId().toString());
+      if (refundId == null || refundId.isBlank())
+        throw new IllegalStateException("Missing refund id");
     } catch (Exception e) {
-      obligationService.markFailed(obligation.getId(), e.getMessage());
-      log.error(
-          "Prorated refund FAILED and remains outstanding: sub={}, obligation={}, amount={} paise:"
-              + " {}",
-          existing.getId(),
-          obligation.getId(),
-          refundAmount,
-          e.getMessage(),
-          e);
+      obligationService.finishRefund(
+          obligation.getId(), owner, null, "Refund unconfirmed: " + e.getClass().getSimpleName());
       return;
     }
-
-    if (refundId == null) {
-      // No automated refund path on this gateway. This is an outstanding liability requiring an
-      // operator, not a completed refund — so no credit note, no refund email, no audit row
-      // claiming otherwise.
-      obligationService.markUnsupported(
-          obligation.getId(),
-          "No automated refund path for gateway " + gw + "; settle manually and mark resolved");
-      log.warn(
-          "Prorated refund of {} paise for sub={} cannot be issued automatically on gateway {} —"
-              + " recorded as outstanding obligation {}",
-          refundAmount,
-          existing.getId(),
-          gw,
-          obligation.getId());
-      return;
-    }
-
-    obligationService.markSucceeded(obligation.getId(), refundId);
-
-    // The money actually moved — now, and only now, produce the accounting + customer evidence.
-    try {
-      Invoice creditNote = invoiceService.generateCreditNote(invoice.getId(), refundAmount, reason);
-
-      notificationService.sendUpgradeRefund(
-          user.getEmail(), existingPlan.getName(), unusedRuns, runLimit, refundAmount);
-
-      try {
-        if (creditNote != null) {
-          invoiceEmailService.sendInvoice(user.getEmail(), user.getFirstName(), creditNote);
-        }
-      } catch (Exception emailErr) {
-        log.warn("Failed to send credit note email (non-blocking): {}", emailErr.getMessage());
-      }
-
-      log.info(
-          "Prorated refund issued: sub={}, amount={} paise, unused={}/{} runs, paymentId={},"
-              + " refundId={}",
-          existing.getId(),
-          refundAmount,
-          unusedRuns,
-          runLimit,
-          paymentId,
-          refundId);
-
-      paymentAuditService.record(
-          "USER",
-          existing.getUserId(),
-          "PRORATED_REFUND",
-          existingPlan.getTier(),
-          null,
-          existing.getUserId(),
-          reason,
-          gw,
-          null,
-          paymentId,
-          "INR",
-          refundAmount,
-          existing.getUserId(),
-          existing.getOrgId());
-    } catch (Exception e) {
-      // The refund succeeded; only the paperwork failed. Do not roll the refund back and do not
-      // retry it — leave a loud log against the confirmed obligation's external ref.
-      log.error(
-          "Prorated refund {} SUCCEEDED on gateway but credit-note/notification failed for sub={}:"
-              + " {}",
-          refundId,
-          existing.getId(),
-          e.getMessage(),
-          e);
-    }
-  }
-
-  /**
-   * Attempt a partial refund on the owning gateway.
-   *
-   * @return the gateway's refund identifier, or {@code null} when this gateway has no automated
-   *     refund path (the caller must then record an outstanding obligation rather than claiming the
-   *     refund happened). Throws when the gateway rejected an attempt that WAS made.
-   */
-  private String attemptGatewayRefund(
-      String gateway, String paymentId, long amountPaise, String reason) {
-    if ("RAZORPAY".equalsIgnoreCase(gateway)
-        && razorpayGateway
-            instanceof com.navneet.executespec.billing.gateway.RazorpayGateway rpGw) {
-      String refundId = rpGw.refundPartial(paymentId, amountPaise, reason);
-      if (refundId == null || refundId.isBlank()) {
-        throw new BillingException(
-            "Razorpay refund returned no refund id for payment " + paymentId);
-      }
-      return refundId;
-    }
-    // Stripe refunds are still a dashboard/manual action. Returning null keeps that honest
-    // instead of manufacturing accounting evidence for money that never moved.
-    return null;
+    // Both the initial caller and the drainer settle the same durable document command.
+    if (!obligationService.finishRefund(obligation.getId(), owner, refundId, null))
+      log.warn("Refund ownership changed before confirmation for {}", obligation.getId());
   }
 
   // HELPERS

@@ -49,9 +49,9 @@ public class ActivityAuditService {
    * Record an audit event. Assigns a UUID if the entry has no id, then stamps the M-019 chain
    * triple (prev_hash / row_hash / chain_seq).
    *
-   * <p>Synchronized at the JVM level — the chain only works if writers see a consistent tail at
-   * write-time. Multi-node deploys would need a Postgres advisory lock; for now we have one app
-   * instance.
+   * <p>The PostgreSQL transaction advisory lock serializes tail selection across JVMs. New
+   * timestamps are normalized to database microsecond precision before hashing; legacy hash
+   * verification remains byte-for-byte unchanged.
    */
   @Transactional
   public synchronized void record(ActivityAudit entry) {
@@ -61,6 +61,8 @@ public class ActivityAuditService {
     if (entry.getCreatedAt() == null) {
       entry.setCreatedAt(Instant.now());
     }
+
+    entry.setCreatedAt(entry.getCreatedAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
 
     // V292: serialize chain appends across JVMs before reading the tail. The transaction-scoped
     // advisory lock releases automatically at commit/rollback and does not require a lock row.

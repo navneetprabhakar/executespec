@@ -265,3 +265,45 @@ lose earlier task usage. Retired populations expire after 24 hours without anoth
 hourly cleanup removes only retired entries. Active run populations are not time-evicted.
 The physical usage ledger/outbox remains durable authority; its existing terminal materializer
 raises persisted run totals for provider responses arriving after terminal status.
+
+## Accounting truth and projection recovery (2026-12-10)
+
+- `UsageAvailability` distinguishes provider facts from `EmptyUsage` and normalized placeholders.
+  Native clients retain a numeric `usage_reported` marker after validating both token counters.
+  `RunStepUsageRecorder` persists this numeric marker through the existing allow-list. Capability
+  operations without a ChatResponse retain their separate existing accounting contract.
+- Missing successful-response usage takes the existing post-success unknown-cost path: canonical
+  SUCCESS with `costUsd=-1`, no managed-credit projection and no provider retry. The live accumulator
+  is not mutated by fabricated zero counts. Context token ceilings also fail closed on explicit
+  missing-usage successes; legacy rows without this new marker are not rewritten or guessed.
+- OpenRouter owner-rate fallback changes the rate source only. Cache-inclusive wire input remains
+  cache-inclusive; only direct Anthropic treats input as uncached input.
+- `SuccessfulCostEvidence` owns successful known-cost predicates in Java, JPQL and SQL. Negative
+  cost or zero cost with consumed input/output/cache/reasoning tokens remains unknown. Explicit
+  measured zero tokens/zero cost remains known. Audit SUCCESS cannot fall through to accounted-zero
+  metadata to contradict the canonical predicate. Failed-provider reported-cost handling is retained.
+- Run-window reconciliation is indeterminate when a resolved run has attempt intents outside the
+  window. Tenant-safe identity resolution is shared by the window and the outside-window existence
+  check. Per-run/per-managed-event mismatches cannot cancel into an aggregate MATCH. Schema v4,
+  filters, response fields, status vocabulary and tolerance policy remain unchanged. Large-history
+  query/load qualification is separate from correctness fixtures.
+- Normal V298 recovery now calls `materializeForProjection` to commit immutable canonical evidence
+  while retaining PROCESSING, then performs raise-only terminal-run projection, then acknowledges
+  the exact live lease in a separate transaction. Failure/crash before acknowledgment remains
+  retryable on the existing outbox. Replaying projection cannot increment totals twice. Legacy
+  `materialize` retains its canonical-only compatibility behavior; production outbox uses the
+  projection-aware path. Retry/dead-letter limits and append-only facts are unchanged.
+- No applied migration is modified. This changes future recovery behavior; it does not claim that
+  existing deployed COMPLETED rows or historical all-zero facts have been repaired. No deployment,
+  provider invoice validation or production backfill is included.
+- Maintained qualification: `UsageAccountingPostgresIntegrationTest` uses owning V243/V283/V293/V298
+  migrations, real Spring/JPA/JDBC transactions and the actual usage repository. Other module tables
+  are dependency stubs; projection failures use a controlled raise-only callback. This is not full
+  application schema boot or an actual process-kill/provider billing rehearsal.
+
+### Review usage projection (B29)
+
+`ReviewUsageProjection` is the shared canonical-ledger projection used by whole-repo and PR review
+publication. Exact job identity joins reject unrelated or missing terminal records. It preserves
+nullable usage and cost, including conservative legacy-zero handling, instead of consulting the
+local accumulator. Review publication retains its existing job fence and staged payload format.

@@ -27,7 +27,10 @@ public class DeploymentCleanupJob {
 
     String now = Instant.now().toString();
     List<Deployment> expired =
-        deploymentRepo.findByStatusAndTtlExpiresAtBefore(DeployStatus.LIVE, now);
+        new java.util.ArrayList<>(
+            deploymentRepo.findByStatusAndTtlExpiresAtBefore(DeployStatus.LIVE, now));
+    expired.addAll(deploymentRepo.findByStatus(DeployStatus.CLEANING_UP));
+    expired.removeIf(row -> row.getDeploymentPath() != null);
 
     if (expired.isEmpty()) {
       log.debug("TTL cleanup: no expired deployments");

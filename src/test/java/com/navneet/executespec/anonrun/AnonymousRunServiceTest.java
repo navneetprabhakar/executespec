@@ -131,7 +131,8 @@ class AnonymousRunServiceTest {
     assertEquals("{\"ok\":true}", s.resultJson());
     verify(dispatcher).dispatch(any(AnonymousRunSession.class));
     // Two saves: initial (PLANNING) + post-dispatch (COMPLETE)
-    verify(sessionStore, times(2)).save(any(AnonymousRunSession.class));
+    verify(sessionStore).save(any(AnonymousRunSession.class));
+    verify(sessionStore).updateExisting(any(AnonymousRunSession.class));
   }
 
   @Test

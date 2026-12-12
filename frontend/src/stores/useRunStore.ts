@@ -1,3 +1,4 @@
+import {observeSession} from '@/lib/authSession';
 import {create} from 'zustand';
 import {errMsg} from '@/lib/utils';
 import * as api from '@/lib/api';
@@ -234,3 +235,26 @@ export const useRunStore = create<RunStore>((set, get) => ({
     }));
   },
 }));
+
+observeSession((_token, identityChanged) => {
+  if (!identityChanged) return;
+  activeRunReqGen++;
+  runsReqGen++;
+  useRunStore.setState({
+    runs: [],
+    activeRunId: null,
+    activeRun: null,
+    loading: false,
+    error: null,
+    retrySubmitting: null,
+    statusFilter: 'ALL',
+    projectFilter: null,
+    scopeFilter: 'mine',
+    archivedFilter: false,
+    page: 0,
+    totalElements: 0,
+    totalPages: 0,
+    hasNext: false,
+    hasPrevious: false,
+  });
+});

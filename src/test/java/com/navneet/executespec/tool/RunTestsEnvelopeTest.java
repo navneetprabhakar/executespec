@@ -56,6 +56,61 @@ class RunTestsEnvelopeTest {
     assertThat(result.path("exit_code").asInt()).isEqualTo(5);
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(
+      com.navneet.executespec.smoketest.TestCommandResolver.Framework.class)
+  void everyFrameworkRequiresPositiveExecutionEvidence(
+      com.navneet.executespec.smoketest.TestCommandResolver.Framework framework) throws Exception {
+    var result =
+        json.readTree(
+            new RunTestsEnvelope(json)
+                .genericEnvelope(
+                    new ExecutionContext("run", "T1", root),
+                    framework,
+                    "synthetic-command",
+                    List.of("requested"),
+                    0,
+                    "no tests executed"));
+    assertThat(result.path("passed").isEmpty()).isTrue();
+    assertThat(result.path("errored").isEmpty()).isFalse();
+  }
+
+  @Test
+  void aggregateEvidenceDoesNotFabricateRequestedTestIdentities() throws Exception {
+    var result =
+        json.readTree(
+            new RunTestsEnvelope(json)
+                .genericEnvelope(
+                    new ExecutionContext("run", "T1", root),
+                    com.navneet.executespec.smoketest.TestCommandResolver.Framework.JEST,
+                    "synthetic-command",
+                    List.of("requested"),
+                    0,
+                    "Tests: 2 passed, 2 total"));
+    assertThat(result.path("errored").isEmpty()).isTrue();
+    assertThat(result.path("passed").isEmpty()).isTrue();
+    assertThat(result.path("tests_passed").asInt()).isEqualTo(2);
+    assertThat(result.path("unreported_requested_ids").get(0).asText()).isEqualTo("requested");
+  }
+
+  @Test
+  void skippedTestsAndContradictoryCountsDoNotProveSuccess() throws Exception {
+    for (String output :
+        List.of("Tests: 2 skipped, 2 total", "Tests: 1 failed, 1 passed, 2 total")) {
+      var result =
+          json.readTree(
+              new RunTestsEnvelope(json)
+                  .genericEnvelope(
+                      new ExecutionContext("run", "T1", root),
+                      com.navneet.executespec.smoketest.TestCommandResolver.Framework.JEST,
+                      "synthetic-command",
+                      List.of(),
+                      0,
+                      output));
+      assertThat(result.path("errored").isEmpty()).isFalse();
+    }
+  }
+
   @Test
   void explicitCommandCannotSilentlyReplaceStructuredSelectors() throws Exception {
     var tool = new RunTestsTool(null, null, json, null);

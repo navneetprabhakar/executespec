@@ -61,6 +61,7 @@ class ExecutionControllerAuthorizationTest {
   @Mock SolutionExecutionService solutionExecService;
   @Mock SseBroadcaster broadcaster;
   @Mock JwtUtil jwtUtil;
+  @Mock com.navneet.executespec.sse.SseSubscriptionAccess subscriptionAccess;
   @Mock GitHubRepoService gitHubRepoService;
   @Mock AppUserRepository appUserRepo;
   @Mock AppUserDetails principal;
@@ -231,5 +232,33 @@ class ExecutionControllerAuthorizationTest {
 
     verify(projectAccessGuard).assertCanRead("project-1", principal);
     verify(gitHubRepoService).fetchPrReviewComments("trusted/repository", 42, "pat");
+  }
+
+  @Test
+  void scopedSseRetainsFeatureAndCurrentProjectReadChecks() {
+    when(execRunRepo.findById("execution-1")).thenReturn(Optional.of(run));
+    when(subscriptionAccess.authorize(
+            org.mockito.ArgumentMatchers.eq("scoped"),
+            org.mockito.ArgumentMatchers.isNull(),
+            org.mockito.ArgumentMatchers.eq("exec:execution-1"),
+            org.mockito.ArgumentMatchers.eq("/api/executions/execution-1/events"),
+            org.mockito.ArgumentMatchers.isNull(),
+            org.mockito.ArgumentMatchers.any()))
+        .thenAnswer(
+            call -> {
+              java.util.function.Consumer<AppUserDetails> check = call.getArgument(5);
+              check.accept(principal);
+              return (Runnable) () -> check.accept(principal);
+            });
+    controller.subscribe("execution-1", "scoped", "17", null, null);
+    verify(projectAccessGuard).assertCanRead("project-1", principal);
+    var check = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+    verify(broadcaster)
+        .subscribe(
+            org.mockito.ArgumentMatchers.eq("exec:execution-1"),
+            org.mockito.ArgumentMatchers.eq("17"),
+            check.capture());
+    when(featureFlags.isEnabled("execution.view.enabled")).thenReturn(false);
+    assertThatThrownBy(() -> check.getValue().run()).hasMessageContaining("404");
   }
 }

@@ -25,4 +25,31 @@ class ReservedPipelineRunStoreTest {
     order.verify(entityManager).persist(candidate);
     order.verify(entityManager).flush();
   }
+
+  @Test
+  void linkedRunBindsReceiptBeforeReturnAndClearsAfterFailure() {
+    var manager = mock(EntityManager.class);
+    var store = new ReservedPipelineRunStore(manager);
+    var id = java.util.UUID.randomUUID().toString();
+    var run = PipelineRun.builder().runId(id).build();
+    var link = mock(Runnable.class);
+    store.withLinkedRun(id, link, () -> store.insert(run));
+    var order = inOrder(manager, link);
+    order.verify(manager).persist(run);
+    order.verify(manager).flush();
+    order.verify(link).run();
+    order.verify(manager).flush();
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () ->
+                store.withLinkedRun(
+                    id,
+                    link,
+                    () -> {
+                      throw new IllegalStateException();
+                    }))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(store.hasReservation()).isFalse();
+    store.insert(run);
+    org.mockito.Mockito.verify(link).run();
+  }
 }

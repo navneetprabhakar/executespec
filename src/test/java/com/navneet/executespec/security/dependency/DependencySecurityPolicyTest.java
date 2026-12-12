@@ -45,6 +45,48 @@ class DependencySecurityPolicyTest {
   // ---------------------------------------------------------------- RR-247
 
   @Test
+  void highRequiresASeparateAuditForTheSameManager() {
+    for (String install :
+        List.of(
+            "npm ci --ignore-scripts",
+            "pnpm install --frozen-lockfile --ignore-scripts",
+            "bun install --frozen-lockfile --ignore-scripts",
+            "yarn install --frozen-lockfile --ignore-scripts")) {
+      String manager = install.split(" ")[0];
+      String command = install + " && " + manager + " audit";
+      assertThat(policy.validateSegment(install, command, GuardrailLevel.HIGH).permitted())
+          .as(command)
+          .isTrue();
+      assertThat(policy.validateSegment(install, install, GuardrailLevel.HIGH).permitted())
+          .isFalse();
+      assertThat(
+              policy
+                  .validateSegment(
+                      install,
+                      install + " && " + (manager.equals("npm") ? "pnpm" : "npm") + " audit",
+                      GuardrailLevel.HIGH)
+                  .permitted())
+          .isFalse();
+    }
+  }
+
+  @Test
+  void disabledOrAmbiguousControlsDoNotCount() {
+    assertThat(permitted("npm --ignore-scripts=false ci")).isFalse();
+    assertThat(permitted("npm ci --ignore-scripts --ignore-scripts=false")).isFalse();
+    assertThat(permittedHigh("npm ci --ignore-scripts --no-audit --audit-level=high")).isFalse();
+    assertThat(permittedHigh("npm ci --ignore-scripts --audit-level=high")).isFalse();
+    assertThat(
+            policy
+                .validateSegment(
+                    "npm ci --ignore-scripts",
+                    "npm ci --ignore-scripts && npm audit --audit-level=high",
+                    GuardrailLevel.HIGH)
+                .permitted())
+        .isTrue();
+  }
+
+  @Test
   void yarnImmutableAloneNoLongerCountsAsScriptSuppression() {
     // --immutable pins the lockfile; every postinstall in the tree still runs.
     assertThat(permitted("yarn install --immutable")).isFalse();

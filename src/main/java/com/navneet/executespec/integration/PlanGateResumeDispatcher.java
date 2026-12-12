@@ -49,7 +49,6 @@ public class PlanGateResumeDispatcher {
   private static final Duration MAX_BACKOFF = Duration.ofMinutes(5);
   private static final String OWNER = ExecutionHostIdentity.current() + ":plan-gate-resume";
   private static final String EXECUTION_OWNER = ExecutionHostIdentity.current();
-  private static final String DISPATCH_OWNER = newQueuedHandoffOwner();
 
   private final PlanGateResumeStore store;
   private final ObjectMapper objectMapper;
@@ -140,7 +139,8 @@ public class PlanGateResumeDispatcher {
         return;
       }
 
-      PlanGateResumeStore.Handoff handoff = store.handoff(lease, DISPATCH_OWNER, Instant.now());
+      PlanGateResumeStore.Handoff handoff =
+          store.handoff(lease, newQueuedHandoffOwner(), Instant.now());
       try {
         RunOrchestrator.RunPipelineRequest request =
             RunOrchestrator.RunPipelineRequest.fromApprovedPlanRow(handoff.run(), continuation);
@@ -213,7 +213,7 @@ public class PlanGateResumeDispatcher {
   private void recoverStaleCompletedHandoff(String runId, Instant staleBefore, Instant scanAt) {
     try {
       store
-          .claimStaleCompletedHandoff(runId, DISPATCH_OWNER, staleBefore, scanAt)
+          .claimStaleCompletedHandoff(runId, newQueuedHandoffOwner(), staleBefore, scanAt)
           .ifPresent(this::dispatchRecoveredHandoff);
     } catch (RuntimeException recoveryFailure) {
       log.error(
@@ -339,15 +339,16 @@ public class PlanGateResumeDispatcher {
               ScheduledFuture<?> queuedHeartbeat = queuedHeartbeatRef.getAndSet(null);
               if (queuedHeartbeat != null) queuedHeartbeat.cancel(false);
               try {
-                if (!store.startRegisteredHandoff(handoff, EXECUTION_OWNER, Instant.now())) {
-                  log.info(
-                      "plan-gate resume={} skipped stale queued Future after ownership takeover",
-                      runId);
-                  return null;
-                }
+                // A displaced local registration has no authority to transfer the durable owner.
                 if (!controlPort.adoptRuntimeHeartbeat(runId, taskReference.get())) {
                   log.info(
                       "plan-gate resume={} skipped runtime start after local registration changed",
+                      runId);
+                  return null;
+                }
+                if (!store.startRegisteredHandoff(handoff, EXECUTION_OWNER, Instant.now())) {
+                  log.info(
+                      "plan-gate resume={} skipped stale queued Future after ownership takeover",
                       runId);
                   return null;
                 }
@@ -468,7 +469,7 @@ public class PlanGateResumeDispatcher {
     return host.substring(0, Math.min(host.length(), hostLength)) + suffix;
   }
 
-  /** True only for the explicit per-process owner used before a queued Future starts. */
+  /** True only for the explicit per-handoff owner used before a queued Future starts. */
   public static boolean isQueuedHandoffOwner(String owner) {
     return owner != null && owner.contains(QUEUED_HANDOFF_OWNER_MARKER);
   }

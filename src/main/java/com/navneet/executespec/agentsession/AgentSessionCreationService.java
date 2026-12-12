@@ -59,7 +59,8 @@ class AgentSessionCreationService {
       var existing = sessionRepo.findById(requestedId);
       if (existing.isPresent()) {
         AgentSession session = existing.get();
-        if (!user.getUser().getId().equals(session.getUserId())) {
+        if (!user.getUser().getId().equals(session.getUserId())
+            || !AgentSessionTenantPolicy.belongsToTenant(session, orgId)) {
           throw new ResponseStatusException(HttpStatus.FORBIDDEN, "forbidden");
         }
         return session;

@@ -60,6 +60,13 @@ class AgentEventRecorder {
     return appendInternal(sessionId, turnId, actionId, type, payload);
   }
 
+  @org.springframework.transaction.annotation.Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+  public void appendCompletion(
+      java.util.List<String> sessions, String callId, String type, Object payload) {
+    for (String id : sessions) appendAction(id, callId, type, payload);
+  }
+
   AgentActionEvent appendAction(String sessionId, String actionId, String type, Object payload) {
     return appendInternal(sessionId, null, actionId, type, payload);
   }

@@ -34,7 +34,7 @@ class EditDiagnosticsServiceTest {
   @BeforeEach
   void setUp() {
     flags = mock(FeatureFlagService.class);
-    svc = new EditDiagnosticsService(flags, null, null); // no container stores → host python3
+    svc = new EditDiagnosticsService(flags, null, null, null); // no container stores → host python3
   }
 
   private ExecutionContext ctx() {
@@ -110,5 +110,15 @@ class EditDiagnosticsServiceTest {
     } catch (Exception e) {
       return false;
     }
+  }
+
+  @Test
+  void requiredIsolationSkipsUnsupportedHostDiagnostics() throws IOException {
+    flagOn();
+    Files.writeString(workspace.resolve("sample.py"), "def incomplete(:\n");
+    var routing = mock(com.navneet.executespec.sandboxroute.SandboxCommandRoutingService.class);
+    when(routing.routingEnabled()).thenReturn(true);
+    var isolated = new EditDiagnosticsService(flags, null, null, routing);
+    assertThat(isolated.diagnose(ctx(), "sample.py")).isEmpty();
   }
 }

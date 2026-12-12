@@ -4,6 +4,7 @@ package com.navneet.executespec.workspacegeneration;
  * Ordered evidence strength required before a BUILD candidate may advance the accepted frontier.
  */
 public enum AcceptanceProofStrength {
+  NONE,
   STATIC_STRUCTURE,
   BUILD,
   TEST,

@@ -146,8 +146,8 @@ class LocalHandsStateServiceTest {
 
     ArgumentCaptor<Object> payload = ArgumentCaptor.forClass(Object.class);
     verify(recorder)
-        .appendAction(
-            eq("session-1"), eq("call-1"), eq("LOCAL_HANDS_COMPLETED"), payload.capture());
+        .appendCompletion(
+            eq(List.of("session-1")), eq("call-1"), eq("LOCAL_HANDS_COMPLETED"), payload.capture());
     assertThat(objectMapper.valueToTree(payload.getValue()).path("result").path("content").asText())
         .isEqualTo("late");
   }
@@ -206,14 +206,14 @@ class LocalHandsStateServiceTest {
                 "run-1", "call-1", "{\"ok\":true}", /* maxAgeMillis= */ 1_000L))
         .isFalse();
     verify(recorder, org.mockito.Mockito.never())
-        .appendAction(any(), any(), eq("LOCAL_HANDS_COMPLETED"), any());
+        .appendCompletion(any(), any(), eq("LOCAL_HANDS_COMPLETED"), any());
   }
 
   @Test
   void completedResult_reportsFalse_whenDatabaseFirstWriterWinsElsewhere() {
     org.mockito.Mockito.doThrow(new IllegalStateException("duplicate terminal event"))
         .when(recorder)
-        .appendAction(any(), any(), eq("LOCAL_HANDS_COMPLETED"), any());
+        .appendCompletion(any(), any(), eq("LOCAL_HANDS_COMPLETED"), any());
 
     assertThat(
             service.recordCompleted(

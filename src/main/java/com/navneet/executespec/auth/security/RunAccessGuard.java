@@ -107,15 +107,8 @@ public class RunAccessGuard {
       throw forbidden(run);
     }
 
-    // Safety fallback: user has orgId but orgMember record is missing/orphaned.
-    // Still grant org-scoped access so they can interact with runs in their org.
-    if (user.getOrgId() != null) {
-      if (user.getOrgId().equals(run.getOrgId())) return;
-      if (isProjectMember(user, run)) return;
-      throw forbidden(run);
-    }
-
-    // FREE user (no org) — own runs only
+    // A denormalized org pointer is not membership authority. Match list visibility:
+    // missing/unknown membership retains only explicit ownership or project access.
     if (isOwner(user, run)) return;
     if (isProjectMember(user, run)) return;
 
@@ -154,7 +147,8 @@ public class RunAccessGuard {
    * drifted). Callers treated any null as "global", so a null-org ordinary user could enumerate
    * cross-tenant activity and global provider/task usage. This resolver keeps GLOBAL gated behind
    * explicit SUPER_ADMIN authority and refuses a tenant caller who has no org rather than silently
-   * widening them to global.
+   * widening them to global. A tenant scope also requires recognized membership matching both the
+   * principal user and organization; the denormalized organization pointer is not authority.
    */
   public AnalyticsScope resolveAnalyticsScope(AppUserDetails userDetails) {
     requireAuthenticated(userDetails);
@@ -162,7 +156,15 @@ public class RunAccessGuard {
       return new AnalyticsScope(true, null);
     }
     String orgId = userDetails.getUser().getOrgId();
-    if (orgId == null || orgId.isBlank()) {
+    OrgMember member = userDetails.getOrgMember();
+    if (orgId == null
+        || orgId.isBlank()
+        || member == null
+        || !orgId.equals(member.getOrgId())
+        || !java.util.Objects.equals(userDetails.getUser().getId(), member.getUserId())
+        || !("ORG_ADMIN".equals(member.getOrgRole())
+            || "BILLING_ADMIN".equals(member.getOrgRole())
+            || "DEVELOPER".equals(member.getOrgRole()))) {
       throw new ResponseStatusException(
           HttpStatus.FORBIDDEN, "No organization scope is available for analytics.");
     }

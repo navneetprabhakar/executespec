@@ -19,6 +19,23 @@ class PlannerOutputUtilsValidationTest {
 
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(PlanStrategy.class)
+  void neverDropsOverflowBeforeAdmission(PlanStrategy strategy) throws Exception {
+    var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+    var root = mapper.createObjectNode();
+    var tasks = root.putArray("tasks");
+    for (int n = 0; n <= strategy.maxTasks(); n++)
+      tasks.addObject().put("id", "T" + n).put("title", "Task " + n);
+    var plan =
+        PlannerOutputUtils.parsePlanFromArgs(
+            root.toString(), Classification.MEDIUM, strategy, mapper);
+    assertThat(plan.tasks()).hasSize(strategy.maxTasks() + 1);
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> AdmittedPlanFactory.create(plan, strategy.maxTasks(), false, "Build app"))
+        .hasMessageContaining("task cap");
+  }
+
   @Test
   void cleanPlanProducesNoViolations() {
     Plan plan =
@@ -360,12 +377,15 @@ class PlannerOutputUtilsValidationTest {
   }
 
   @Test
-  void parsePlanUsesLegacyClassificationCapWhenNoPlanStrategyIsSupplied() {
+  void legacyClassificationRetainsOverflowForAdmission() {
     Plan plan =
         PlannerOutputUtils.parsePlanFromArgs(
             planJsonWithTasks(8), Classification.MEDIUM, OBJECT_MAPPER);
 
-    assertThat(plan.tasks()).hasSize(4);
+    assertThat(plan.tasks()).hasSize(8);
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> AdmittedPlanFactory.create(plan, Classification.MEDIUM.maxTasks(), false, "spec"))
+        .hasMessageContaining("task cap");
   }
 
   @Test

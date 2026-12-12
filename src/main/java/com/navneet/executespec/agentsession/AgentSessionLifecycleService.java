@@ -61,25 +61,7 @@ public class AgentSessionLifecycleService {
       throw new ResponseStatusException(
           HttpStatus.CONFLICT, "session cannot be archived from state " + session.getStatus());
     }
-    if (turnRepository.existsBySessionIdAndStatus(sessionId, "STREAMING")) {
-      throw new ResponseStatusException(
-          HttpStatus.CONFLICT, "session has an active streaming turn");
-    }
-    if (localHandsStateService.hasPendingForSession(sessionId)) {
-      throw new ResponseStatusException(
-          HttpStatus.CONFLICT, "session has a local tool result awaiting the client");
-    }
-    if (subagentProtocolService.hasActiveWriterReservation(sessionId)) {
-      throw new ResponseStatusException(
-          HttpStatus.CONFLICT, "session has an active writer reservation");
-    }
-    if (subagentProtocolService.hasActiveChildren(sessionId)) {
-      throw new ResponseStatusException(HttpStatus.CONFLICT, "session has an active child agent");
-    }
-    if (hasNonTerminalLinkedRun(session)) {
-      throw new ResponseStatusException(
-          HttpStatus.CONFLICT, "session has a linked run that has not finished");
-    }
+    assertIdle(session);
 
     Instant archivedAt = Instant.now();
     String actor = user.getUser().getId();
@@ -104,6 +86,45 @@ public class AgentSessionLifecycleService {
     eventRecorder.append(sessionId, "SESSION_ARCHIVED", evidence);
 
     return response(session, false);
+  }
+
+  /** History deletion shares archive's parent lock and live-work admission. */
+  @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+  AgentSession requireIdleForHistoryReset(String sessionId, AppUserDetails user) {
+    AgentSession session =
+        sessionRepository
+            .findByIdForUpdate(sessionId)
+            .orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "session not found"));
+    authorize(session, user);
+    if (!ACTIVE.equals(session.getStatus())) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "session is not active");
+    }
+    assertIdle(session);
+    return session;
+  }
+
+  private void assertIdle(AgentSession session) {
+    String sessionId = session.getId();
+    if (turnRepository.existsBySessionIdAndStatus(sessionId, "STREAMING")) {
+      throw new ResponseStatusException(
+          HttpStatus.CONFLICT, "session has an active streaming turn");
+    }
+    if (localHandsStateService.hasPendingForSession(sessionId)) {
+      throw new ResponseStatusException(
+          HttpStatus.CONFLICT, "session has a local tool result awaiting the client");
+    }
+    if (subagentProtocolService.hasActiveWriterReservation(sessionId)) {
+      throw new ResponseStatusException(
+          HttpStatus.CONFLICT, "session has an active writer reservation");
+    }
+    if (subagentProtocolService.hasActiveChildren(sessionId)) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "session has an active child agent");
+    }
+    if (hasNonTerminalLinkedRun(session)) {
+      throw new ResponseStatusException(
+          HttpStatus.CONFLICT, "session has a linked run that has not finished");
+    }
   }
 
   private AgentSessionLifecycleResponse response(AgentSession session, boolean alreadyArchived) {

@@ -1,12 +1,12 @@
 package com.navneet.executespec.deployment;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -42,16 +42,15 @@ class CloudRunServiceInventory {
   /** Names of every preview-labelled Cloud Run service in the configured project/region. */
   List<String> listPreviewServices() throws IOException, InterruptedException {
     ProcessBuilder pb = listCommand("value(metadata.name)");
-    Process process = pb.start();
-    String output = new String(process.getInputStream().readAllBytes()).trim();
-    boolean finished = process.waitFor(2, TimeUnit.MINUTES);
+    var process = CloudRunProcess.runGcloudSeparate(pb, Duration.ofMinutes(2));
+    String output = process.stdout();
+    boolean finished = process.finished();
     if (!finished) {
-      process.destroyForcibly();
       log.warn("Listing preview services timed out");
       return List.of();
     }
 
-    if (process.exitValue() != 0) {
+    if (process.exitCode() != 0) {
       log.warn("Failed to list preview services: {}", output);
       return List.of();
     }
@@ -67,16 +66,15 @@ class CloudRunServiceInventory {
   Map<String, Map<String, String>> listPreviewServicesWithLabels()
       throws IOException, InterruptedException {
     ProcessBuilder pb = listCommand("json(metadata.name,metadata.labels)");
-    Process process = pb.start();
-    String output = new String(process.getInputStream().readAllBytes()).trim();
-    boolean finished = process.waitFor(2, TimeUnit.MINUTES);
+    var process = CloudRunProcess.runGcloudSeparate(pb, Duration.ofMinutes(2));
+    String output = process.stdout();
+    boolean finished = process.finished();
     if (!finished) {
-      process.destroyForcibly();
       log.warn("Listing preview services with labels timed out");
       return Map.of();
     }
     String json = extractJsonArray(output);
-    if (process.exitValue() != 0 || json.isBlank()) {
+    if (process.exitCode() != 0 || json.isBlank()) {
       return Map.of();
     }
 
@@ -112,7 +110,7 @@ class CloudRunServiceInventory {
             "--format",
             format,
             "--quiet")
-        .redirectErrorStream(true);
+        .redirectErrorStream(false);
   }
 
   private static boolean isValidCloudRunServiceName(String value) {
@@ -129,5 +127,39 @@ class CloudRunServiceInventory {
       return "";
     }
     return output.substring(start, end + 1);
+  }
+
+  public java.util.Optional<String> servingRevision(String name)
+      throws IOException, InterruptedException {
+    if (!name.matches("demo-[a-z0-9-]+")) throw new IOException("Invalid deployment name");
+    var result =
+        CloudRunProcess.runGcloudSeparate(
+            new ProcessBuilder(
+                "gcloud",
+                "run",
+                "services",
+                "list",
+                "--project",
+                props.gcpProject(),
+                "--region",
+                props.gcpRegion(),
+                "--filter=metadata.name=" + name,
+                "--format=json(metadata.name,status.traffic)"),
+            Duration.ofMinutes(2));
+    if (!result.finished() || result.exitCode() != 0)
+      throw new IOException("Service inventory unavailable");
+    var services = objectMapper.readTree(result.stdout());
+    if (services == null || !services.isArray()) throw new IOException("Invalid service inventory");
+    if (services.isEmpty()) return java.util.Optional.empty();
+    var traffic = services.get(0).path("status").path("traffic");
+    if (services.size() != 1
+        || !name.equals(services.get(0).path("metadata").path("name").asText())
+        || !traffic.isArray()
+        || traffic.size() != 1
+        || traffic.get(0).path("percent").asInt() != 100
+        || traffic.get(0).path("revisionName").asText("").isBlank()) {
+      throw new IOException("No unambiguous serving revision");
+    }
+    return java.util.Optional.of(traffic.get(0).path("revisionName").asText());
   }
 }

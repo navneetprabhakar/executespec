@@ -386,7 +386,7 @@ auth_login() {
     -d "{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}")
   TOKEN=$(echo "$resp" | jq -r '.accessToken // empty')
   if [[ -z "$TOKEN" ]]; then
-    echo -e "${RED}Auth failed. Response: $resp${NC}"; exit 1
+    echo -e "${RED}Auth failed${NC}"; exit 1
   fi
   log "Authenticated as $EMAIL"
 }
@@ -519,7 +519,7 @@ run_single_spec() {
 
   # Submit
   local run_id
-  run_id=$(submit_run "$provider" "$spec")
+  run_id=$(submit_run "$provider" "$spec") || run_id=""
   if [[ -z "$run_id" ]]; then
     fail "[$provider/$spec_name] Submit failed"
     append_error_result "$provider" "$spec_name" "$spec_type" "$lang" "SUBMIT_FAILED" ""
@@ -531,8 +531,12 @@ run_single_spec() {
 
   # Poll
   local tmp_file
-  tmp_file=$(poll_run "$run_id" "$provider" "$spec_name" "$timeout")
-  local poll_rc=$?
+  local poll_rc=0
+  tmp_file=$(poll_run "$run_id" "$provider" "$spec_name" "$timeout") || poll_rc=$?
+  if [[ $poll_rc -gt 1 || ! -s "$tmp_file" ]]; then
+    append_error_result "$provider" "$spec_name" "$spec_type" "$lang" "POLL_FAILED" "$run_id"
+    return 1
+  fi
 
   local end_epoch
   end_epoch=$(date +%s)
@@ -610,7 +614,7 @@ run_single_spec() {
   echo ""
 
   # Append to JSONL results file
-  jq -n \
+  jq -cn \
     --arg provider "$provider" \
     --arg spec_name "$spec_name" \
     --arg spec_type "$spec_type" \
@@ -642,7 +646,7 @@ run_single_spec() {
     --arg report_status "$report_status" \
     --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{
-      provider: $provider, spec_name: $spec_name, spec_type: $spec_type,
+      schema_version: 1, provider: $provider, spec_name: $spec_name, spec_type: $spec_type,
       language: $language, run_id: $run_id, timestamp: $timestamp,
       status: $status, worker_model: $worker_model, failover_detected: ($failover == "true"),
       time: { wall_seconds: $wall_s },
@@ -665,12 +669,12 @@ run_single_spec() {
 
 append_error_result() {
   local provider="$1" spec_name="$2" spec_type="$3" lang="$4" error="$5" run_id="${6:-}"
-  jq -n \
+  jq -cn \
     --arg provider "$provider" --arg spec_name "$spec_name" \
     --arg spec_type "$spec_type" --arg lang "$lang" \
     --arg error "$error" --arg run_id "$run_id" \
     --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    '{provider:$provider,spec_name:$spec_name,spec_type:$spec_type,language:$lang,
+    '{schema_version:1,provider:$provider,spec_name:$spec_name,spec_type:$spec_type,language:$lang,
       run_id:$run_id,timestamp:$ts,status:$error,worker_model:"",failover_detected:false,
       time:{wall_seconds:0},cost:{actual_usd:"null"},efficiency:{tasks_total:0},
       accuracy:{score:"N/A",grade:"N/A",source:"missing",legacy_score:"N/A",legacy_grade:"N/A",issues_total:0,report_status:"SKIPPED",issues:[]}}' \
@@ -709,6 +713,10 @@ run_provider_suite() {
       [[ "$spec_name" == "$start_spec" ]] && skip=false || continue
     fi
     log "[$provider] ── Spec $idx/$total: $spec_name ──"
+    if jq -se --arg spec "$spec_name" 'any(.[]; .spec_name == $spec)' "$RESULTS_JSONL" >/dev/null; then
+      log "Already recorded $provider/$spec_name"
+      continue
+    fi
     run_single_spec "$provider" "$spec_name"
     sleep 3  # brief gap between runs
   done
@@ -723,31 +731,40 @@ run_provider_suite() {
 generate_report() {
   log "Generating critic report from $RESULTS_JSONL …"
 
-  python3 - "$RESULTS_JSONL" "$REPORT_MD" "$RESULTS_JSON" << 'PYEOF'
+  python3 - "$RESULTS_JSONL" "$REPORT_MD" "$RESULTS_JSON" "$PROVIDERS" "${SPEC_ORDER[@]}" << 'PYEOF'
 import json, sys, statistics
 from datetime import datetime
 from collections import defaultdict
 
-jsonl_path, md_path, json_path = sys.argv[1], sys.argv[2], sys.argv[3]
+jsonl_path, md_path, json_path = sys.argv[1:4]
+expected = {(p, spec) for p in sys.argv[4].split() for spec in sys.argv[5:]}
 
 runs = []
 with open(jsonl_path) as f:
-    for line in f:
-        line = line.strip()
-        if line:
-            try: runs.append(json.loads(line))
-            except: pass
+    for number, line in enumerate(f, 1):
+        row = json.loads(line)
+        if not isinstance(row, dict) or not all(row.get(k) for k in ("provider", "spec_name", "status")):
+            raise ValueError(f"Invalid result at line {number}")
+        runs.append(row)
+if not runs:
+    raise SystemExit("No results to evaluate")
 
 TERMINAL = {"COMPLETE","PARTIAL","FAILED","TIMEOUT","SUBMIT_FAILED"}
-PASSING   = {"COMPLETE","PARTIAL"}
+PASSING = {"COMPLETE"}
+cases = {(r["provider"],r["spec_name"]) for r in runs}
+run_ids = [r["run_id"] for r in runs if r.get("run_id")]
+if cases != expected or len(cases) != len(runs) or len(run_ids) != len(set(run_ids)):
+    raise SystemExit("Incomplete or duplicate evaluation cases")
+if any(r.get("schema_version") != 1 or r["status"] not in TERMINAL for r in runs):
+    raise SystemExit("Unsupported or incomplete evaluation record")
 
 def score_val(r):
     s = r.get("accuracy",{}).get("score","N/A")
     try: return float(s)
     except: return None
 
-def is_pass(r): return r.get("status") in PASSING
-def is_fail(r): return r.get("status") not in PASSING
+def is_pass(r): return r.get("status") in PASSING and not r.get("failover_detected")
+def is_fail(r): return not is_pass(r)
 def grade_label(s):
     if s is None: return "N/A"
     if s>=95: return "A"
@@ -785,6 +802,7 @@ for p in providers:
         "avg_time_s": round(statistics.mean(times)) if times else 0,
         "avg_tokens": round(statistics.mean(tokens)) if tokens else 0,
         "failovers": failovers,
+        "partial": sum(r["status"] == "PARTIAL" for r in pr),
         "failed_specs": [r["spec_name"] for r in failed],
     }
 
@@ -928,8 +946,9 @@ with open(md_path, "w") as f:
     w()
     w("## Executive Summary")
     w()
-    w(f"Total runs: **{len(runs)}** across {len(providers)} provider(s) × 16 specs")
+    w(f"Total runs: **{len(runs)}** across {len(providers)} provider(s) × {len(sys.argv[5:])} specs")
     w()
+    w("Pass rate counts COMPLETE without failover over all requested cases. PARTIAL and failovers remain in the denominator.")
     w("| Provider | Pass Rate | Avg Accuracy | Avg Cost | Avg Time | Failovers |")
     w("|----------|-----------|-------------|----------|----------|-----------|")
     for p in providers:
@@ -957,7 +976,7 @@ with open(md_path, "w") as f:
         sc = r.get("accuracy",{}).get("score","N/A")
         gr = r.get("accuracy",{}).get("grade","N/A")
         iss = r.get("accuracy",{}).get("issues_total",0)
-        status_icon = "✅" if status in PASSING else "❌"
+        status_icon = "✅" if is_pass(r) else "❌"
         w(f"| {p} | {sn} | {st} | {lang} | {status_icon} {status} | {ws}s | ${cost} | {tt} | {sc} | {gr} | {iss} |")
     w()
 
@@ -1151,6 +1170,33 @@ print_live_table_file() {
 # ═══════════════════════════════════════════════════════════════════════════════
 
 mkdir -p "$RESULTS_DIR"
+# Validate and combine prior evidence before starting any new attempts. A child may
+# have flushed records that did not yet reach the aggregate when the parent exited.
+python3 - "$RESULTS_JSONL" "$PROVIDERS" "${SPEC_ORDER[@]}" <<'RESUME'
+import json, sys, pathlib, os
+merged = pathlib.Path(sys.argv[1])
+providers = sys.argv[2].split()
+if len(set(providers)) != len(providers) or not providers:
+    raise SystemExit("Invalid provider selection")
+files = {p: merged.with_name(f"{merged.stem}-{p}.jsonl") for p in providers}
+seen = {}
+for owner, path in [(None, merged), *files.items()]:
+    if not path.exists():
+        continue
+    local = set()
+    for line in path.read_text().splitlines():
+        row = json.loads(line)
+        key = (row["provider"], row["spec_name"])
+        if (row.get("schema_version") != 1 or key[0] not in providers or key[1] not in sys.argv[3:]
+                or (owner and key[0] != owner) or key in local or seen.get(key, row) != row):
+            raise SystemExit(f"Invalid or conflicting prior evidence for {key}")
+        seen[key] = row
+        local.add(key)
+for owner, path in files.items():
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text("".join(json.dumps(row) + "\n" for (p, _), row in seen.items() if p == owner))
+    tmp.replace(path)
+RESUME
 touch "$RESULTS_JSONL"
 
 total_specs="${#SPEC_ORDER[@]}"
@@ -1192,17 +1238,25 @@ for PROVIDER in $PROVIDERS; do
 done
 
 # Wait for all provider suites to finish
+incomplete=0
 while IFS=' ' read -r prov pid prov_file; do
-  wait "$pid" || warn "$prov suite exited non-zero"
-  ok "$prov suite done"
+  if wait "$pid" && [[ -s "$prov_file" ]]; then
+    ok "$prov suite done"
+  else
+    warn "$prov suite failed or produced no records"
+    incomplete=1
+  fi
 done < "$PROVIDER_PID_FILE"
 
 # Merge per-provider JSONL files into the main results file
 log "Merging per-provider results into $RESULTS_JSONL …"
+merged=$(mktemp "$RESULTS_JSONL.XXXXXXXX")
 while IFS=' ' read -r prov pid prov_file; do
-  cat "$prov_file" >> "$RESULTS_JSONL" 2>/dev/null || true
+  cat "$prov_file" >> "$merged"
 done < "$PROVIDER_PID_FILE"
+mv "$merged" "$RESULTS_JSONL"
 rm -f "$PROVIDER_PID_FILE"
+[[ "$incomplete" -eq 0 ]] || exit 1
 
 echo ""
 generate_report

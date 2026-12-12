@@ -97,7 +97,11 @@ public class TierEnforcementService {
    * {@code MAX}. An unknown tier is not paid — the gate fails closed.
    */
   public static boolean isPaidTier(String tier) {
-    return TIER_RANK.getOrDefault(normalizeTier(tier), 0) > 0;
+    return tierRank(tier) > 0;
+  }
+
+  public static int tierRank(String tier) {
+    return TIER_RANK.getOrDefault(normalizeTier(tier), 0);
   }
 
   /**

@@ -254,9 +254,9 @@ public class CodeReviewController {
   }
 
   /**
-   * Download the markdown report verbatim. Same surface contract the existing {@code GET
-   * /api/projects/{id}/docs/{type}/download} endpoints use (Content-Disposition attachment,
-   * text/markdown).
+   * Download the markdown report with viewer-scoped billing visibility. Same surface contract the
+   * existing {@code GET /api/projects/{id}/docs/{type}/download} endpoints use (Content-Disposition
+   * attachment, text/markdown).
    */
   @GetMapping("/api/code-reviews/{id}/report")
   public ResponseEntity<String> downloadReport(
@@ -287,7 +287,8 @@ public class CodeReviewController {
     return ResponseEntity.ok()
         .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"")
         .contentType(MediaType.parseMediaType("text/markdown; charset=UTF-8"))
-        .body(md);
+        .body(
+            CodeReviewReportVisibility.forViewer(md, canSeeCost(row.getProjectId(), userDetails)));
   }
 
   static String shortSha(String sha) {
@@ -379,7 +380,7 @@ public class CodeReviewController {
         CodeReviewScan s, List<CodeReviewIssue> issues, boolean includeCost) {
       return new CodeReviewScanWithIssues(
           CodeReviewScanDto.from(s, includeCost),
-          s.getReportMarkdown(),
+          CodeReviewReportVisibility.forViewer(s.getReportMarkdown(), includeCost),
           issues.stream().map(CodeReviewIssueDto::from).toList());
     }
   }

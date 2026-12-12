@@ -233,10 +233,10 @@ public class ProjectDocumentService {
               embedder.embedForProject(
                   claimed.getProjectId(),
                   chunks.stream().map(ChunkingService.Chunk::content).toList(),
-                  "ProjectDocumentEmbedding",
-                  "PROJECT_DOCUMENT",
-                  claimed.getId(),
-                  claimed.getUploadedBy(),
+                  operationRequest.feature(),
+                  operationRequest.sourceType(),
+                  operationRequest.sourceId(),
+                  operationRequest.actorUserId(),
                   // RR-676 — renew the fixed 15-minute lease between embedding batches (a document
                   // may carry up to 500k tokens across many batches) and cancel the embedding the
                   // moment ownership is lost, so a slow multi-batch call cannot expire its own
@@ -601,7 +601,7 @@ public class ProjectDocumentService {
     return Duration.ofMillis(properties.getStaleProcessingMillis());
   }
 
-  private static EmbeddingOperationRoot.Request documentOperation(ProjectDocument document) {
+  static EmbeddingOperationRoot.Request documentOperation(ProjectDocument document) {
     String attemptIdentity =
         EmbeddingOperationIdentity.document(
             document.getId(), document.getSha256(), document.getProcessingAttempt());

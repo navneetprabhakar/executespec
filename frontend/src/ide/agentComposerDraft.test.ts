@@ -14,17 +14,21 @@ afterEach(() => {
 
 describe('agentComposerDraftKey', () => {
   it('keys the global surface when no scope ids exist', () => {
-    expect(agentComposerDraftKey({})).toBe('es:agent-draft:v1:global');
-    expect(agentComposerDraftKey({projectId: null, runId: null})).toBe('es:agent-draft:v1:global');
+    expect(agentComposerDraftKey({})).toBe('es:agent-draft:v2:anonymous:global');
+    expect(agentComposerDraftKey({projectId: null, runId: null})).toBe(
+      'es:agent-draft:v2:anonymous:global',
+    );
   });
 
   it('keys by project when only a project is scoped', () => {
-    expect(agentComposerDraftKey({projectId: 'p-1'})).toBe('es:agent-draft:v1:project:p-1');
+    expect(agentComposerDraftKey({projectId: 'p-1'})).toBe(
+      'es:agent-draft:v2:anonymous:project:p-1',
+    );
   });
 
   it('prefers the run scope over the project scope', () => {
     expect(agentComposerDraftKey({projectId: 'p-1', runId: 'r-9'})).toBe(
-      'es:agent-draft:v1:run:r-9',
+      'es:agent-draft:v2:anonymous:run:r-9',
     );
   });
 });
@@ -137,4 +141,10 @@ describe('fail-open storage errors', () => {
       if (original) Object.defineProperty(window, 'sessionStorage', original);
     }
   });
+});
+
+it('isolates drafts across actors while preserving same-actor reload', () => {
+  saveAgentComposerDraft({actorKey: 'actor-a', projectId: 'same'}, 'private draft');
+  expect(loadAgentComposerDraft({actorKey: 'actor-b', projectId: 'same'})).toBeNull();
+  expect(loadAgentComposerDraft({actorKey: 'actor-a', projectId: 'same'})).toBe('private draft');
 });

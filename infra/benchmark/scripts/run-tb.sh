@@ -153,7 +153,7 @@ fi
 set_flag(){
   local flag="$1" value="$2"
   curl -fsS -X PUT "localhost:8080/api/admin/feature-flags/$flag" -H "Authorization: Bearer $TK" \
-    -H 'Content-Type: application/json' -d "{\"value\":\"$value\"}" >/dev/null
+    -H 'Content-Type: application/json' -d "{\"value\":\"$value\"}" >/dev/null || { LOG "Failed to set $flag"; exit 1; }
 }
 FV=$([ "$COMPACTION" = on ] && echo true || echo false)
 set_flag worker.tool-compactor.enabled "$FV"

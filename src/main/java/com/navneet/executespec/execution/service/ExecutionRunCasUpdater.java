@@ -1,6 +1,7 @@
 package com.navneet.executespec.execution.service;
 
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import com.navneet.executespec.execution.entity.ExecutionRun;
 import com.navneet.executespec.execution.repository.ExecutionRunRepository;
@@ -53,12 +54,18 @@ public class ExecutionRunCasUpdater {
    * @return true on successful save, false if the row vanished or all retries failed
    */
   public boolean casUpdate(String runId, Consumer<ExecutionRun> mutator) {
+    return casUpdateIf(runId, ignored -> true, mutator);
+  }
+
+  /** Re-evaluate admission on every retry; a refused transition performs no save. */
+  public boolean casUpdateIf(
+      String runId, Predicate<ExecutionRun> admission, Consumer<ExecutionRun> mutator) {
     int attempts = 0;
     while (attempts < MAX_ATTEMPTS) {
       attempts++;
       try {
         ExecutionRun fresh = runRepo.findById(runId).orElse(null);
-        if (fresh == null) return false;
+        if (fresh == null || !admission.test(fresh)) return false;
         mutator.accept(fresh);
         runRepo.save(fresh);
         return true;
@@ -84,5 +91,24 @@ public class ExecutionRunCasUpdater {
       }
     }
     return false;
+  }
+
+  /**
+   * Publish only after the enclosing transaction succeeds, or immediately after repository commit.
+   */
+  public static void afterCommit(Runnable event) {
+    if (org.springframework.transaction.support.TransactionSynchronizationManager
+        .isActualTransactionActive()) {
+      org.springframework.transaction.support.TransactionSynchronizationManager
+          .registerSynchronization(
+              new org.springframework.transaction.support.TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                  event.run();
+                }
+              });
+    } else {
+      event.run();
+    }
   }
 }

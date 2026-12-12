@@ -1,3 +1,4 @@
+import {sessionGeneration} from '@/lib/authSession';
 import {ApiError} from '@/lib/api/transport';
 
 type StoredAttempt = {
@@ -142,7 +143,8 @@ export const runMutationAttempts = new RunMutationAttemptLedger();
 
 /** Keep only errors whose outcome may be unknown or whose same-key claim is still in flight. */
 export function shouldRetainRunMutationAttempt(error: unknown): boolean {
-  if (!(error instanceof ApiError)) return false;
+  // An unclassified failure after dispatch is not proof that the server rejected the mutation.
+  if (!(error instanceof ApiError)) return true;
   if (error.status === 0 || error.status >= 500) return true;
   return error.status === 409 && /still in flight|retry shortly/i.test(error.message);
 }
@@ -153,7 +155,10 @@ export async function executeRunMutation<T>(
   payload: unknown,
   operation: (idempotencyKey: string) => Promise<T>,
 ): Promise<T> {
+  const generation = sessionGeneration();
   const attempt = await runMutationAttempts.begin(scope, payload);
+  if (generation !== sessionGeneration())
+    throw new DOMException('Session changed before dispatch.', 'AbortError');
   try {
     const result = await operation(attempt.key);
     runMutationAttempts.complete(scope, attempt.key);

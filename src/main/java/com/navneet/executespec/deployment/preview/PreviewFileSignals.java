@@ -58,4 +58,25 @@ final class PreviewFileSignals {
       return false;
     }
   }
+
+  /**
+   * Detect missing vite/react deps and return an `npm install -D ...` suffix string. Returns empty
+   * string if all deps present.
+   */
+  static String viteInstallSuffix(Path workspace) {
+    StringBuilder missing = new StringBuilder();
+    Path pkgJson = workspace.resolve("package.json");
+    if (!Files.exists(pkgJson)) return "";
+    if (!fileContainsPattern(pkgJson, "\"vite\"")) missing.append(" vite");
+    if (!fileContainsPattern(pkgJson, "\"@vitejs/plugin-react\""))
+      missing.append(" @vitejs/plugin-react");
+    if (!fileContainsPattern(pkgJson, "\"react\"")) missing.append(" react");
+    if (!fileContainsPattern(pkgJson, "\"react-dom\"")) missing.append(" react-dom");
+    if (!fileContainsPattern(pkgJson, "\"prop-types\"")) missing.append(" prop-types");
+    if (!fileContainsPattern(pkgJson, "\"lucide-react\"")) missing.append(" lucide-react");
+    if (!fileContainsPattern(pkgJson, "\"clsx\"")) missing.append(" clsx");
+    if (!fileContainsPattern(pkgJson, "\"tailwind-merge\"")) missing.append(" tailwind-merge");
+    if (missing.isEmpty()) return "";
+    return " && npm install -D" + missing + " --legacy-peer-deps";
+  }
 }

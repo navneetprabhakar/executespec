@@ -827,6 +827,10 @@ public class BenchmarkTrackingService {
 
   /** Live SSE feed for one run, reusing the shared broadcaster (Redis-backed + replay). */
   public SseEmitter subscribe(String id, String lastEventId) {
-    return sse.subscribe(id, lastEventId);
+    return subscribe(id, lastEventId, () -> {});
+  }
+
+  public SseEmitter subscribe(String id, String lastEventId, Runnable accessCheck) {
+    return sse.subscribe(id, lastEventId, accessCheck);
   }
 }

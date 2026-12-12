@@ -1,14 +1,12 @@
 package com.navneet.executespec.deployment.preview.engine;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
+
+import com.navneet.executespec.testgen.BoundedProcess;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,16 +15,7 @@ import org.springframework.stereotype.Component;
 /**
  * Builds + tags + pushes a preview image to the local/shared registry.
  *
- * <p>Flow (shells out to docker for prod-parity with preview-engine):
- *
- * <pre>
- *   tag = <registryUrl>/preview/<runId>:<workspaceSha>
- *   docker build -f Dockerfile -t <tag> <workspaceDir>
- *   docker push <tag>
- * </pre>
- *
- * <p>Tag is content-addressed on the workspace file tree so identical rebuilds are cheap (registry
- * manifestInspect skips when possible).
+ * <p>Each build has a unique transport tag. Only its registry digest is handed to the engine.
  */
 @Component
 public class PreviewImagePusher {
@@ -49,14 +38,17 @@ public class PreviewImagePusher {
     if (registryUrl == null || registryUrl.isBlank()) {
       throw new IllegalArgumentException("registryUrl missing");
     }
-    String shortSha = workspaceSha(workspace);
-    String imageRef = registryUrl + "/preview/" + sanitize(runId) + ":" + shortSha;
-
-    // Idempotency: if the tag already exists in registry, skip build+push.
-    if (manifestExists(imageRef)) {
-      log.info("[{}] image {} already in registry — skipping build+push", runId, imageRef);
-      return new PushResult(imageRef, true);
-    }
+    if (!dockerfile.toAbsolutePath().normalize().startsWith(workspace.toAbsolutePath().normalize()))
+      throw new IllegalArgumentException("Preview Dockerfile outside staged workspace");
+    String version =
+        exec(
+                List.of("docker", "version", "--format", "{{.Server.Version}}"),
+                Duration.ofSeconds(20))
+            .trim();
+    if (version.isBlank()) throw new IllegalStateException("Missing builder version");
+    String fingerprint = workspaceSha(workspace, version);
+    String repository = registryUrl + "/preview/" + sanitize(runId);
+    String imageRef = repository + ":" + java.util.UUID.randomUUID();
 
     log.info("[{}] docker build → {}", runId, imageRef);
     List<String> buildCmd =
@@ -73,71 +65,57 @@ public class PreviewImagePusher {
                 "--label",
                 "executespec.run-id=" + sanitize(runId),
                 "--label",
-                "executespec.sha=" + shortSha,
+                "executespec.sha=" + fingerprint,
                 workspace.toAbsolutePath().toString()));
     exec(buildCmd, Duration.ofMinutes(15));
 
-    log.info("[{}] docker push {}", runId, imageRef);
-    exec(List.of("docker", "push", imageRef), Duration.ofMinutes(10));
-
-    return new PushResult(imageRef, false);
+    if (!workspaceSha(workspace, version).equals(fingerprint))
+      throw new IllegalStateException("Preview input changed during build");
+    var receipt = exec(List.of("docker", "push", imageRef), Duration.ofMinutes(10));
+    return new PushResult(repository + "@" + digest(receipt), false);
   }
 
-  private boolean manifestExists(String imageRef) {
-    // `docker manifest inspect` doesn't auto-enable for insecure local
-    // registries without config; use `docker buildx imagetools` which
-    // works uniformly. Failure → assume the image isn't there.
-    try {
-      exec(List.of("docker", "buildx", "imagetools", "inspect", imageRef), Duration.ofSeconds(20));
-      return true;
-    } catch (Exception ignored) {
-      return false;
-    }
+  static String digest(String receipt) {
+    var matcher =
+        java.util.regex.Pattern.compile(
+                "(?m)^(?:[^\\s]+: )?digest: (sha256:[a-f0-9]{64}) size: [0-9]+\\s*$")
+            .matcher(receipt);
+    if (!matcher.find()) throw new IllegalStateException("Missing registry digest");
+    String digest = matcher.group(1);
+    if (matcher.find()) throw new IllegalStateException("Ambiguous registry digest");
+    return digest;
   }
 
-  /**
-   * Content-addressed hash of the workspace. Audit 2026-05-12 review item I #58: was hashing (path,
-   * size, mtime) — that's not actually content-addressed; two workspaces with the same file sizes +
-   * mtimes (e.g. same `cp -p` copy) would collide and cache-poison a stale image. Now hashes (path,
-   * SHA-256(content)). Slower but correct.
-   */
-  private String workspaceSha(Path workspace) {
-    try {
-      StringBuilder material = new StringBuilder();
-      java.nio.file.Files.walk(workspace)
-          .filter(java.nio.file.Files::isRegularFile)
-          .filter(
-              p ->
-                  !p.toString().contains("/node_modules/")
-                      && !p.toString().contains("/target/")
-                      && !p.toString().contains("/__pycache__/")
-                      && !p.getFileName().toString().startsWith("."))
-          .sorted()
-          .forEach(
-              p -> {
-                try {
-                  byte[] contentBytes = java.nio.file.Files.readAllBytes(p);
-                  MessageDigest contentMd = MessageDigest.getInstance("SHA-256");
-                  byte[] contentHash = contentMd.digest(contentBytes);
-                  StringBuilder contentHex = new StringBuilder(contentHash.length * 2);
-                  for (byte b : contentHash) contentHex.append(String.format("%02x", b));
-                  material
-                      .append(workspace.relativize(p))
-                      .append(':')
-                      .append(contentHex)
-                      .append('\n');
-                } catch (Exception ignored) {
-                  // Best-effort — skip unreadable files so we don't fail the whole hash.
-                }
-              });
-      MessageDigest md = MessageDigest.getInstance("SHA-256");
-      byte[] hash = md.digest(material.toString().getBytes(StandardCharsets.UTF_8));
-      StringBuilder hex = new StringBuilder();
-      for (byte b : hash) hex.append(String.format("%02x", b));
-      return hex.substring(0, 12);
-    } catch (Exception e) {
-      // Non-determinism as a last resort so we still get SOME tag.
-      return Long.toHexString(System.nanoTime()).substring(0, 12);
+  static String workspaceSha(Path root, String version) {
+    try (var files = java.nio.file.Files.walk(root)) {
+      var hash = MessageDigest.getInstance("SHA-256");
+      try (var stream =
+          new java.io.DataOutputStream(
+              new java.security.DigestOutputStream(
+                  java.io.OutputStream.nullOutputStream(), hash))) {
+        stream.writeUTF(version);
+        for (Path path : files.sorted().toList()) {
+          if (java.nio.file.Files.isSymbolicLink(path))
+            throw new IllegalStateException("Unsupported link in staged workspace");
+          stream.writeUTF(root.relativize(path).toString());
+          stream.writeUTF(
+              java.nio.file.attribute.PosixFilePermissions.toString(
+                  java.nio.file.Files.getPosixFilePermissions(path)));
+          if (java.nio.file.Files.isDirectory(path)) {
+            stream.writeLong(-1);
+            continue;
+          }
+          if (!java.nio.file.Files.isRegularFile(path))
+            throw new IllegalStateException("Unsupported build input");
+          long size = java.nio.file.Files.size(path);
+          stream.writeLong(size);
+          if (java.nio.file.Files.copy(path, stream) != size)
+            throw new IllegalStateException("Build input changed");
+        }
+      }
+      return java.util.HexFormat.of().formatHex(hash.digest());
+    } catch (Exception failure) {
+      throw new IllegalStateException("Unable to fingerprint staged preview", failure);
     }
   }
 
@@ -148,21 +126,12 @@ public class PreviewImagePusher {
   private static String exec(List<String> cmd, Duration timeout) {
     try {
       ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
-      Process p = pb.start();
-      StringBuilder sb = new StringBuilder();
-      try (BufferedReader br =
-          new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-        String line;
-        while ((line = br.readLine()) != null) sb.append(line).append('\n');
-      }
-      if (!p.waitFor(timeout.toSeconds(), TimeUnit.SECONDS)) {
-        p.destroyForcibly();
-        throw new RuntimeException("timed out: " + cmd);
-      }
-      if (p.exitValue() != 0) {
-        throw new RuntimeException("exit=" + p.exitValue() + " cmd=" + cmd + " output=" + sb);
-      }
-      return sb.toString();
+      var result = BoundedProcess.runTail(pb, timeout, 8000);
+      if (!result.finished()) throw new RuntimeException("timed out: " + cmd);
+      if (result.exitCode() != 0)
+        throw new RuntimeException(
+            "exit=" + result.exitCode() + " cmd=" + cmd + " output=" + result.output());
+      return result.output();
     } catch (Exception e) {
       if (e instanceof RuntimeException r) throw r;
       throw new RuntimeException(e);

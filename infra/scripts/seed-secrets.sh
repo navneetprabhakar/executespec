@@ -22,21 +22,24 @@ BUCKET="${2:?Usage: $0 <GCP_PROJECT> <DEPLOY_BUCKET>}"
 PREFIX="executespec"
 
 # Map env var name → secret suffix
-declare -A KEY_MAP=(
-  ["ANTHROPIC_API_KEY"]="anthropic-api-key"
-  ["OPENAI_API_KEY"]="openai-api-key"
-  ["GOOGLE_API_KEY"]="google-api-key"
-  ["GITHUB_PAT"]="github-pat"
-  ["RAZORPAY_KEY_ID"]="razorpay-key-id"
-  ["RAZORPAY_KEY_SECRET"]="razorpay-key-secret"
-  ["RAZORPAY_WEBHOOK_SECRET"]="razorpay-webhook-secret"
-  ["SMTP_USERNAME"]="smtp-username"
-  ["SMTP_PASSWORD"]="smtp-password"
-  ["SLACK_CLIENT_SECRET"]="slack-client-secret"
-  ["SLACK_SIGNING_SECRET"]="slack-signing-secret"
-  ["JIRA_API_TOKEN"]="jira-api-token"
-  ["CONFLUENCE_API_TOKEN"]="confluence-api-token"
-)
+secret_suffix() {
+  case "$1" in
+    ANTHROPIC_API_KEY) echo anthropic-api-key ;;
+    OPENAI_API_KEY) echo openai-api-key ;;
+    GOOGLE_API_KEY) echo google-api-key ;;
+    GITHUB_PAT) echo github-pat ;;
+    RAZORPAY_KEY_ID) echo razorpay-key-id ;;
+    RAZORPAY_KEY_SECRET) echo razorpay-key-secret ;;
+    RAZORPAY_WEBHOOK_SECRET) echo razorpay-webhook-secret ;;
+    SMTP_USERNAME) echo smtp-username ;;
+    SMTP_PASSWORD) echo smtp-password ;;
+    SLACK_CLIENT_SECRET) echo slack-client-secret ;;
+    SLACK_SIGNING_SECRET) echo slack-signing-secret ;;
+    JIRA_API_TOKEN) echo jira-api-token ;;
+    CONFLUENCE_API_TOKEN) echo confluence-api-token ;;
+    *) echo "" ;;
+  esac
+}
 
 echo "=== Seeding Secret Manager from GCS ==="
 echo "  Project: $PROJECT"
@@ -45,7 +48,7 @@ echo ""
 
 # Download keys file
 TMP_FILE=$(mktemp)
-trap "rm -f $TMP_FILE" EXIT
+trap 'rm -f "$TMP_FILE"' EXIT
 
 if ! gsutil cp "gs://$BUCKET/config/api-keys" "$TMP_FILE" 2>/dev/null; then
   echo "ERROR: Could not download gs://$BUCKET/config/api-keys"
@@ -55,16 +58,16 @@ fi
 SEEDED=0
 SKIPPED=0
 
-while IFS= read -r line; do
+while IFS= read -r line || [[ -n "$line" ]]; do
   [[ -z "$line" || "$line" == \#* ]] && continue
 
   key="${line%%=*}"
   value="${line#*=}"
 
-  suffix="${KEY_MAP[$key]:-}"
+  suffix=$(secret_suffix "$key")
   if [ -z "$suffix" ]; then
     echo "  SKIP: $key (no mapping)"
-    ((SKIPPED++))
+    SKIPPED=$((SKIPPED + 1))
     continue
   fi
 
@@ -80,12 +83,12 @@ while IFS= read -r line; do
   fi
 
   # Add version
-  echo -n "$value" | gcloud secrets versions add "$secret_id" \
+  printf %s "$value" | gcloud secrets versions add "$secret_id" \
     --project="$PROJECT" \
     --data-file=- 2>/dev/null
 
   echo "  SEEDED: $key → $secret_id (${#value} chars)"
-  ((SEEDED++))
+  SEEDED=$((SEEDED + 1))
 
 done < "$TMP_FILE"
 
@@ -94,19 +97,19 @@ echo "=== Done: $SEEDED seeded, $SKIPPED skipped ==="
 
 # Also seed SMTP credentials if available
 SMTP_FILE=$(mktemp)
-trap "rm -f $TMP_FILE $SMTP_FILE" EXIT
+trap 'rm -f "$TMP_FILE" "$SMTP_FILE"' EXIT
 
 if gsutil cp "gs://$BUCKET/config/smtp-credentials" "$SMTP_FILE" 2>/dev/null; then
   echo ""
   echo "=== Seeding SMTP credentials ==="
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "$line" || "$line" == \#* ]] && continue
     key="${line%%=*}"
     value="${line#*=}"
-    suffix="${KEY_MAP[$key]:-}"
+    suffix=$(secret_suffix "$key")
     if [ -n "$suffix" ]; then
       secret_id="${PREFIX}-${suffix}"
-      echo -n "$value" | gcloud secrets versions add "$secret_id" \
+      printf %s "$value" | gcloud secrets versions add "$secret_id" \
         --project="$PROJECT" \
         --data-file=- 2>/dev/null
       echo "  SEEDED: $key → $secret_id"

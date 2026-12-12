@@ -72,6 +72,26 @@ class PrReviewAgentCiGateTest {
                             .build()))));
   }
 
+  @Test
+  void malformedTerminalResponseFailsAfterOneProviderCall() {
+    when(router.call(any()))
+        .thenReturn(
+            new ChatResponse(
+                List.of(
+                    new Generation(
+                        AssistantMessage.builder()
+                            .content("")
+                            .toolCalls(
+                                List.of(
+                                    new AssistantMessage.ToolCall(
+                                        "synthetic-call", "function", "submitReview", "{}")))
+                            .build()))));
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> agent.review(request("SUCCESS", 0)))
+        .isInstanceOf(PrReviewAgent.PrReviewAgentException.class)
+        .hasMessageContaining("malformed submitReview");
+    verify(router, org.mockito.Mockito.times(1)).call(any());
+  }
+
   private PrReviewAgent.AgentRequest request(String ciStatus, Integer ciFailingCount) {
     return PrReviewAgent.AgentRequest.builder()
         .prReviewId("review-1")

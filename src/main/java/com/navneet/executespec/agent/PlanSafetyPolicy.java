@@ -4,6 +4,7 @@ import java.util.Map;
 
 record PlanSafetyPolicy(
     Plan plan,
+    java.nio.file.Path workspace,
     String requirements,
     boolean authenticatedPrincipalRequired,
     boolean resourceOwnershipRequired,

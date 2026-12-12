@@ -386,7 +386,7 @@ repair so the acceptance contract does not retain rejected task ownership.
 
 For current Claude 5.5 classifier/accuracy metadata attempts only, the existing admitted Anthropic
 transport adds low effort and Sonnet `between_tools` or Haiku/Opus `disabled` thinking. Spring AI
-1.1.6 lacks the Sonnet enum, so the deadline-bound factory extends its serialized request in a
+1.1.8 lacks the Sonnet enum, so the deadline-bound factory extends its serialized request in a
 scoped interceptor. Worker/reviewer generation retains provider-default reasoning.
 
 `AnthropicVisibleResponse` collapses visible text/tool generations after each successful admitted
@@ -399,3 +399,65 @@ validation-v3 graph gate. Empty/missing-task native payloads enter the existing 
 schema retry (`planner.outline.schema-repair`); a second empty result fails planning without scope
 collapse or entering a coherence patcher that cannot create tasks. Provider/auth/timeouts remain
 outside schema retry.
+
+## Provider failure classification (2026-12-10)
+
+`LlmFailurePolicy` owns the shared terminal-control distinction used by router retry and final
+chat synthesis. Cancellation, interruption (excluding socket timeout), provider-start fences,
+execution authority, BYOK context and projected budget denial are terminal even when wrapped.
+Retry uses typed HTTP status (429/5xx), Spring AI transient failures and transport failures;
+arbitrary exception text does not authorize another attempt. Existing dispatch admission,
+retry limits and route policies still apply. Tests use typed provider faults.
+
+### Gemini continuation and terminalization repair (2026-12-10)
+
+Opaque Gemini function-call signatures now travel on the originating AssistantMessage, with an
+exact requested-model key, through GeminiContinuation. A singleton tool-ID cache is no longer an
+authority for a later message. Unsigned messages and a different model receive no signature.
+Explicit context caching is separate and unchanged. Empty HTTP 200 bodies are handled inside the
+post-transport failure recorder, so a prepared attempt receives a failure terminal call without
+fabricating usage. The 26-test Gemini continuation/native-client cohort passes; qualification is
+synthetic messages and loopback HTTP, not live provider behavior or end-to-end ledger recovery.
+
+### Provider stream repair qualification — 2026-12-10
+
+B16/B17/B18 now pass the 36-test OpenAI-wire client/assembler/transport `verify` cohort.
+Incomplete streams cannot expose executable calls: both terminal reason and DONE are required;
+missing native finish_reason is also suppressed. Received usage is retained rather than replaced
+with zero. The byte reader bounds all bytes before UTF-8 decoding, so comments and framing consume
+the same budget and no line/event can grow beyond it. First-token wait races task completion and
+failure under the caller ceiling. A real executor task is interrupted and its registered input
+body is closed on exit, including late acquisition; tracing context is captured before dispatch.
+Synthetic regressions verify immediate 503 preservation, empty completion, and task/body shutdown
+before/after a first chunk. Live socket cancellation and provider accounting after disconnect are
+not proven. Streaming remains default OFF; no activation, provider spend or migration change.
+
+## Final plan admission
+PlannerOutputUtils retains all parsed tasks. PlannerTaskCapPolicy owns the bounded coarsening
+retry. AdmittedPlanFactory checks the last candidate again after all repairs for size plus
+scope or skeleton ownership. Explicit source routes take precedence over heuristic aliases.
+
+
+RootBuildContract keeps root tasks aligned with explicit stack requirements.
+OrderStatusContract supplies the persisted lifecycle status during aggregate correction.
+RunPlanningCoordinator passes the workspace to TaskExecutionBriefCompiler for initial and repaired
+candidates. AlembicRevisionInventory rejects colliding numeric revisions and existing file targets.
+This checks filenames, not the entire Alembic dependency graph.
+
+### Repository migration allocation
+
+The planning coordinator and coherence passes supply the execution workspace to safety
+enrichment and final normalization. Generated numeric Alembic revisions consult that directory
+before assignment. Explicit revisions must still pass the final history check. The inventory
+checks filenames and occupied numeric prefixes. It cannot infer Alembic graph ancestry.
+
+### Action route reconciliation
+
+When both literals name actions, typed-client and general action matching compare their
+canonical parent paths. Path parameters may have different names. Different nested parents
+remain distinct. The existing copied collection-route correction and top-level typed noun
+aliases are unchanged. This is a narrow check and does not establish payload equivalence.
+
+### Plan revisions
+
+Use package-private PlanRevisionFactory for normalization that replaces tasks, descriptions, touched files or hard constraints. Its toBuilder copies preserve unrelated evidence. Extend PlanRevisionFactoryTest when adding a revision shape.

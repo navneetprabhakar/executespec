@@ -1,5 +1,7 @@
 package com.navneet.executespec.agent;
 
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyPlan;
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyTask;
 import static com.navneet.executespec.agent.TaskExpanderAgent.safe;
 
 import java.util.ArrayList;
@@ -494,36 +496,6 @@ final class PlanContractQualityGate {
 
   private static String repairRepeatedEditableTarget(String value, Pattern pattern) {
     return pattern == null ? value : pattern.matcher(value).replaceAll("$1.");
-  }
-
-  private static PlannedTask copyTask(
-      PlannedTask source, String description, List<String> constraints) {
-    return PlannedTask.builder()
-        .id(source.id())
-        .title(source.title())
-        .description(description)
-        .complexity(source.complexity())
-        .touchesFiles(source.touchesFiles())
-        .requiredArtifacts(source.requiredArtifacts())
-        .dependsOn(source.dependsOn())
-        .hardConstraints(constraints)
-        .meetsRequirements(source.meetsRequirements())
-        .taskType(source.taskType())
-        .build();
-  }
-
-  private static Plan copyPlan(Plan source, List<PlannedTask> tasks) {
-    return Plan.builder()
-        .planTitle(source.planTitle())
-        .planSummary(source.planSummary())
-        .projectType(source.projectType())
-        .buildCommand(source.buildCommand())
-        .smokeTestStrategy(source.smokeTestStrategy())
-        .runtimeSurface(source.runtimeSurface())
-        .tasks(tasks)
-        .classification(source.classification())
-        .requirements(source.requirements())
-        .build();
   }
 
   private record ArtifactEvidence(String taskId, boolean reversible, boolean forwardOnly) {}

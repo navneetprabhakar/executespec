@@ -118,6 +118,47 @@ class SpecChatBudgetTranslationTest {
     assertThat(latest.getMedia()).hasSizeLessThanOrEqualTo(ChatToolPolicy.MAX_MEDIA_ITEMS);
   }
 
+  @Test
+  void inlineMediaBudgetAndDeduplicationAreSharedAcrossHistoryRows() {
+    List<Map<String, Object>> rows = new ArrayList<>();
+    for (int i = 0; i < 8; i++)
+      rows.add(
+          Map.of(
+              "role",
+              "user",
+              "content",
+              "",
+              "mediaAttachments",
+              List.of(
+                  Map.of(
+                      "mimeType",
+                      "image/png",
+                      "dataBase64",
+                      Base64.getEncoder().encodeToString(("image-" + i).getBytes())))));
+    var messages = fixture().translateAndSanitize(rows);
+    assertThat(
+            messages.stream().map(UserMessage.class::cast).mapToInt(m -> m.getMedia().size()).sum())
+        .isEqualTo(ChatToolPolicy.MAX_MEDIA_ITEMS);
+    var repeated = java.util.Collections.nCopies(10, rows.getLast());
+    assertThat(
+            fixture().translateAndSanitize(repeated).stream()
+                .map(UserMessage.class::cast)
+                .mapToInt(m -> m.getMedia().size())
+                .sum())
+        .isEqualTo(1);
+  }
+
+  @Test
+  void emptyTextHistoryHasABoundedRowWindowAndPreservesNewestRequest() {
+    List<Map<String, Object>> rows =
+        new ArrayList<>(java.util.Collections.nCopies(300, Map.of("role", "user", "content", "")));
+    rows.add(Map.of("role", "user", "content", "Explain this project"));
+    var messages = fixture().translateAndSanitize(rows);
+    assertThat(messages).hasSizeLessThanOrEqualTo(ChatToolPolicy.MAX_CONVERSATION_ROWS + 1);
+    assertThat(messages.getLast().getText()).contains("Explain this project");
+    assertThat(messages.getFirst().getText()).contains("CONVERSATION_TRUNCATED");
+  }
+
   /** Non-repetitive filler that clears the ingress repetition heuristic. */
   private static String variedText(int approxLen) {
     StringBuilder sb = new StringBuilder(approxLen + 16);

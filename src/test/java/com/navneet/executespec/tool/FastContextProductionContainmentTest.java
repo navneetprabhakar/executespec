@@ -17,7 +17,8 @@ class FastContextProductionContainmentTest {
         .doesNotExist();
     assertTreeContainsNoBrand(Path.of("src/main"));
     assertTreeContainsNoBrand(Path.of("frontend/src"));
-    assertTreeContainsNoBrand(Path.of("website"));
+    // The retired website has no tracked files and is absent from a clean checkout.
+    if (Files.exists(Path.of("website"))) assertTreeContainsNoBrand(Path.of("website"));
   }
 
   private static void assertTreeContainsNoBrand(Path root) throws Exception {

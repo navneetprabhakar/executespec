@@ -1,3 +1,9 @@
+import {
+  beginSessionTransition,
+  observeSession,
+  sessionGeneration,
+  writeSessionToken,
+} from '@/lib/authSession';
 import {create} from 'zustand';
 import * as api from '@/lib/api';
 import type {TierPermissions} from '@/hooks/useTierPermissions';
@@ -54,7 +60,8 @@ interface AuthStore {
 // All protected-route mounts await the same hydration attempt. The generation fence prevents a
 // late /me response from reviving a logged-out session or overwriting a newer login/adopted session.
 let loadMeInFlight: Promise<void> | null = null;
-let authStateGeneration = 0;
+let loadMeGeneration = -1;
+let permissionsRequest = 0;
 
 export const useAuthStore = create<AuthStore>((set, get) => ({
   user: null,
@@ -67,9 +74,10 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   logoutError: null,
 
   login: async (email, password) => {
+    const generation = beginSessionTransition();
     const resp = await api.authLogin({email, password});
-    authStateGeneration++;
-    localStorage.setItem('access_token', resp.accessToken);
+    if (generation !== sessionGeneration()) return;
+    writeSessionToken(resp.accessToken);
     // RR-196 — an explicit successful login clears any prior unconfirmed-logout marker so
     // cookie-based auto-refresh is allowed again for this deliberately re-authenticated session.
     localStorage.removeItem('es:logout_unconfirmed');
@@ -79,6 +87,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       user: api.normalizeAuthUser(resp.user),
       isAuthenticated: true,
       loadMeError: null,
+      logoutError: null,
     });
     // RR-198 — load permissions with tracked loading/ready/error state.
     void get().loadPermissions();
@@ -91,8 +100,11 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     // so the UI never claims a clean sign-out and (b) set a durable marker that blocks cookie-based
     // auto-refresh in `loadMe` — otherwise the next visitor on a shared machine could be silently
     // reauthenticated from the still-live refresh cookie.
+    const generation = beginSessionTransition();
+    localStorage.setItem('es:logout_unconfirmed', '1');
     let confirmed = false;
     for (let attempt = 0; attempt < 2 && !confirmed; attempt++) {
+      if (generation !== sessionGeneration()) return;
       try {
         await api.authLogout();
         confirmed = true;
@@ -100,8 +112,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         /* retry once, then give up */
       }
     }
-    localStorage.removeItem('access_token');
-    authStateGeneration++;
+    if (generation !== sessionGeneration()) return;
     if (confirmed) {
       localStorage.removeItem('es:logout_unconfirmed');
     } else {
@@ -127,10 +138,11 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   },
 
   refreshAccessToken: async () => {
+    const generation = sessionGeneration();
     try {
       const resp = await api.authRefresh();
-      authStateGeneration++;
-      localStorage.setItem('access_token', resp.accessToken);
+      if (generation !== sessionGeneration()) return false;
+      writeSessionToken(resp.accessToken);
       // R-190 — normalize legacy 'vibe' viewMode at the parse boundary.
       set({
         accessToken: resp.accessToken,
@@ -139,9 +151,11 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         loadMeError: null,
       });
       return true;
-    } catch {
-      authStateGeneration++;
-      localStorage.removeItem('access_token');
+    } catch (error) {
+      if (generation !== sessionGeneration()) return false;
+      if (!(error instanceof api.ApiError) || (error.status !== 401 && error.status !== 403))
+        return false;
+      writeSessionToken(null, true);
       set({
         accessToken: null,
         user: null,
@@ -155,8 +169,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   },
 
   adoptSession: (accessToken, user) => {
-    authStateGeneration++;
-    localStorage.setItem('access_token', accessToken);
+    writeSessionToken(accessToken, true);
     // RR-196 — a freshly adopted session is a deliberate authentication; clear any stale marker.
     localStorage.removeItem('es:logout_unconfirmed');
     set({
@@ -170,11 +183,12 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   },
 
   loadMe: () => {
-    if (loadMeInFlight) return loadMeInFlight;
+    if (loadMeInFlight && loadMeGeneration === sessionGeneration()) return loadMeInFlight;
+    loadMeGeneration = sessionGeneration();
 
     const hydrate = async () => {
       set({isLoading: true, loadMeError: null});
-      let attemptGeneration = authStateGeneration;
+      const attemptGeneration = sessionGeneration();
       try {
         const token = localStorage.getItem('access_token');
         if (!token) {
@@ -182,14 +196,13 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           // of. The marker is cleared only by a deliberate login, so a shared machine cannot
           // silently reauthenticate the next visitor from the still-live refresh cookie.
           if (localStorage.getItem('es:logout_unconfirmed')) return;
-          // Try refresh via cookie. A successful refresh intentionally advances the generation;
-          // adopt that new generation before requesting /me.
+          // Refresh rotates credentials within this identity; an explicit transition invalidates it.
           const ok = await get().refreshAccessToken();
           if (!ok) return;
-          attemptGeneration = authStateGeneration;
+          if (attemptGeneration !== sessionGeneration()) return;
         }
         const rawUser = await api.authMe();
-        if (attemptGeneration !== authStateGeneration) return;
+        if (attemptGeneration !== sessionGeneration()) return;
         // R-190 (post-cutover) — coerce legacy `view_mode='vibe'` rows to 'pro'
         // at the API parse boundary so the rest of the frontend never sees
         // 'vibe'. This is the only place we need to normalize: every other
@@ -208,7 +221,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       } catch (e) {
         // A newer login/logout/adopted session owns the store now; this stale attempt has no
         // authority to clear it or publish an error against it.
-        if (attemptGeneration !== authStateGeneration) return;
+        if (attemptGeneration !== sessionGeneration()) return;
         // RR-197 — distinguish a definitively dead session from a transient fault.
         // A 401/403 means the token is invalid: clear ALL access state including
         // the persisted token, atomically, so a reload does not reconstruct
@@ -227,14 +240,15 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           });
         }
       } finally {
-        set({isLoading: false});
+        if (attemptGeneration === sessionGeneration()) set({isLoading: false});
       }
     };
 
-    loadMeInFlight = hydrate().finally(() => {
-      loadMeInFlight = null;
+    const flight = hydrate().finally(() => {
+      if (loadMeInFlight === flight) loadMeInFlight = null;
     });
-    return loadMeInFlight;
+    loadMeInFlight = flight;
+    return flight;
   },
 
   loadPermissions: async () => {
@@ -242,22 +256,26 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     // tell "the permission service failed" apart from "not entitled". On failure
     // we retain the last-known permissions snapshot (do not null it) and flag
     // `error` so the UI can offer retry instead of rendering a downgraded account.
+    const generation = sessionGeneration();
+    const request = ++permissionsRequest;
     set({permissionsStatus: 'loading'});
     try {
       const p = await api.getMyPermissions();
+      if (generation !== sessionGeneration() || request !== permissionsRequest) return;
       set({permissions: p, permissionsStatus: 'ready'});
     } catch {
+      if (generation !== sessionGeneration() || request !== permissionsRequest) return;
       set({permissionsStatus: 'error'});
     }
   },
 
   setUser: (user) => {
-    authStateGeneration++;
+    // Profile updates may only update the current actor. Identity adoption has its own transition.
+    if (user && get().user && user.id !== get().user?.id) return;
     set({user});
   },
   clearAuth: () => {
-    authStateGeneration++;
-    localStorage.removeItem('access_token');
+    beginSessionTransition();
     set({
       accessToken: null,
       user: null,
@@ -269,6 +287,23 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     });
   },
 }));
+
+// Transport refresh and explicit auth transitions publish through the same token owner.
+observeSession((token, identityChanged) => {
+  useAuthStore.setState({
+    accessToken: token,
+    isAuthenticated: !!token,
+    ...(identityChanged
+      ? {
+          user: null,
+          permissions: null,
+          permissionsStatus: 'idle' as const,
+          isLoading: false,
+          loadMeError: null,
+        }
+      : {}),
+  });
+});
 
 export const selectIsSuperAdmin = (s: AuthStore) => s.user?.globalRole === 'SUPER_ADMIN';
 

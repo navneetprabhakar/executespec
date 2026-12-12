@@ -18,7 +18,7 @@
 #   BACKEND_LOG  backend log path (429 detection)                 (default /tmp/backend-reloc.log)
 #
 # Output: core-codegen-${RUN_TAG}.manifest.jsonl (merged) in BENCH_DIR.
-set -uo pipefail
+set -euo pipefail
 
 PROVIDER="${PROVIDER:?set PROVIDER}"
 MODEL="${MODEL:?set MODEL}"
@@ -26,7 +26,7 @@ SET_FILE="${SET_FILE:-set50.txt}"
 SHARDS="${SHARDS:-8}"
 BENCH_DIR="${BENCH_DIR:-$HOME/swebench-bench}"
 BACKEND_LOG="${BACKEND_LOG:-/tmp/backend-reloc.log}"
-RUN_TAG="${RUN_TAG:-${PROVIDER,,}-shard}"
+RUN_TAG="${RUN_TAG:-$(printf %s "$PROVIDER" | tr "[:upper:]" "[:lower:]")-shard}"
 
 cd "$BENCH_DIR" || { echo "FATAL: BENCH_DIR $BENCH_DIR missing"; exit 1; }
 [ -f "$SET_FILE" ]            || { echo "FATAL: set file $SET_FILE missing in $BENCH_DIR"; exit 1; }
@@ -71,6 +71,11 @@ MERGED="core-codegen-${RUN_TAG}.manifest.jsonl"
 : > "$MERGED"
 for s in $(seq 0 $((SHARDS - 1))); do
   m="core-codegen-${RUN_TAG}.s${s}.manifest.jsonl"
-  [ -f "$m" ] && cat "$m" >> "$MERGED"
+  [ -s "${RUN_TAG}.shard${s}.txt" ] || continue
+  if [ -s "$m" ]; then cat "$m" >> "$MERGED"; else fail=$((fail + 1)); fi
 done
 echo "merged manifest: $MERGED ($(wc -l < "$MERGED" | tr -d ' ') entries)"
+if [ "$fail" -ne 0 ] || [ ! -s "$MERGED" ]; then
+  echo "Incomplete shard results" >&2
+  exit 1
+fi

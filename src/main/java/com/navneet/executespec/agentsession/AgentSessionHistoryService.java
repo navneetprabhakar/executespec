@@ -18,14 +18,14 @@ import lombok.RequiredArgsConstructor;
 @RequiredArgsConstructor
 public class AgentSessionHistoryService {
 
-  private final AgentSessionReadService sessionReadService;
+  private final AgentSessionLifecycleService lifecycleService;
   private final AgentSessionRepository sessionRepository;
   private final AgentTurnRepository turnRepository;
   private final AgentActionEventRepository eventRepository;
 
   @Transactional
   HistoryClearedResponse clear(String sessionId, AppUserDetails user) {
-    AgentSession session = sessionReadService.requireSession(sessionId, user);
+    AgentSession session = lifecycleService.requireIdleForHistoryReset(sessionId, user);
     long turns = turnRepository.countBySessionId(sessionId);
     long events = eventRepository.countBySessionId(sessionId);
 

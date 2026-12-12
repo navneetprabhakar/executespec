@@ -1,3 +1,4 @@
+import {refreshSession} from './transport';
 import {
   ApiDocsProbeResult,
   ApiError,
@@ -5,7 +6,6 @@ import {
   ConversationMessage,
   FileDiffPayload,
   FileWithStatus,
-  LoginResponse,
   MessageResponse,
   MetricsResponse,
   ModelComparisonData,
@@ -90,7 +90,7 @@ export const pickOnboardingSample = (sampleId: string) =>
 
 export const getSandboxStatus = () => req<SandboxStatus>('/onboarding/sandbox-status');
 
-export const authRefresh = () => req<LoginResponse>('/auth/refresh', {method: 'POST'});
+export const authRefresh = () => refreshSession();
 
 export const authMe = () => req<AuthUser>('/auth/me');
 

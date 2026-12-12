@@ -49,6 +49,8 @@ final class WorkspaceGenerationVerificationValidator {
       throw new IllegalArgumentException("WORKSPACE_GENERATION_PASSING_RECEIPT_INVALID");
     }
     AcceptanceProofStrength required = proofStrength(result.requiredProofStrength());
+    if (required == AcceptanceProofStrength.NONE)
+      throw new IllegalArgumentException("WORKSPACE_GENERATION_REQUIRED_PROOF_INVALID");
     AcceptanceProofStrength achieved = proofStrength(result.achievedProofStrength());
     if ("PASSED".equals(result.outcome()) && !achieved.satisfies(required)) {
       throw new IllegalArgumentException("WORKSPACE_GENERATION_PROOF_STRENGTH_INSUFFICIENT");

@@ -36,6 +36,7 @@ class GcsRuntimeConfigSecurityTest {
   @AfterEach
   void clearProperty() {
     System.clearProperty(KEY);
+    System.clearProperty("preview.count");
   }
 
   @Test
@@ -62,6 +63,7 @@ class GcsRuntimeConfigSecurityTest {
   void successfulWriteUsesGenerationGuardThenAppliesRuntimeValue() {
     Blob existing = mock(Blob.class);
     when(existing.getGeneration()).thenReturn(41L);
+    when(existing.getContent(any(Blob.BlobSourceOption.class))).thenReturn("{}".getBytes());
     when(storage.get(any(BlobId.class))).thenReturn(existing);
     when(storage.create(
             any(BlobInfo.class), any(byte[].class), any(Storage.BlobTargetOption.class)))
@@ -73,5 +75,34 @@ class GcsRuntimeConfigSecurityTest {
     assertThat(System.getProperty(KEY)).isEqualTo("9");
     verify(storage)
         .create(any(BlobInfo.class), any(byte[].class), any(Storage.BlobTargetOption.class));
+  }
+
+  @Test
+  void conflictReloadsExactDocumentAndRefreshRemovesDeletedKeys() {
+    var old = mock(Blob.class);
+    var newer = mock(Blob.class);
+    when(old.getGeneration()).thenReturn(1L);
+    when(newer.getGeneration()).thenReturn(2L);
+    when(old.getContent(any(Blob.BlobSourceOption.class))).thenReturn("{}".getBytes());
+    when(newer.getContent(any(Blob.BlobSourceOption.class)))
+        .thenReturn("{\"preview.count\":\"5\"}".getBytes());
+    when(storage.get(any(BlobId.class))).thenReturn(old, newer, (Blob) null);
+    when(storage.create(
+            any(BlobInfo.class), any(byte[].class), any(Storage.BlobTargetOption.class)))
+        .thenThrow(new com.google.cloud.storage.StorageException(412, "synthetic conflict"))
+        .thenReturn(mock(Blob.class));
+    config.put(KEY, "9");
+    var bytes = org.mockito.ArgumentCaptor.forClass(byte[].class);
+    verify(storage)
+        .create(
+            any(BlobInfo.class),
+            bytes.capture(),
+            org.mockito.ArgumentMatchers.eq(Storage.BlobTargetOption.generationMatch(2L)));
+    assertThat(new String(bytes.getValue(), java.nio.charset.StandardCharsets.UTF_8))
+        .contains("preview.count", KEY);
+    assertThat(config.getAll()).containsEntry("preview.count", "5");
+    assertThat(config.load()).containsKeys("preview.count", KEY);
+    assertThat(System.getProperty("preview.count")).isNull();
+    assertThat(config.getAll()).isEmpty();
   }
 }

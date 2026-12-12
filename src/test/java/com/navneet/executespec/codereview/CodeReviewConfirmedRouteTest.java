@@ -145,7 +145,8 @@ class CodeReviewConfirmedRouteTest {
             projects,
             users,
             new com.fasterxml.jackson.databind.ObjectMapper(),
-            new com.navneet.executespec.security.GeneratedSecretScanner());
+            new com.navneet.executespec.security.GeneratedSecretScanner(),
+            mock(com.navneet.executespec.cost.ReviewUsageProjection.class));
     LlmExecutionReference reference =
         new LlmExecutionReference("ctx-confirmed", LlmExecutionScope.customer("org-1"));
     CodeReviewScan scan =

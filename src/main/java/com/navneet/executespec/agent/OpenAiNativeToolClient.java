@@ -484,6 +484,9 @@ public class OpenAiNativeToolClient {
       int promptTokens = usage.path("prompt_tokens").asInt(0);
       int completionTokens = usage.path("completion_tokens").asInt(0);
       metaBuilder.usage(new DefaultUsage(promptTokens, completionTokens));
+      metaBuilder.keyValue(
+          "usage_reported",
+          NativeUsageEvidence.reported(usage, "prompt_tokens", "completion_tokens"));
 
       // 2026-05-04 — billing audit: OpenAI returns cached prompt token count nested at
       // `usage.prompt_tokens_details.cached_tokens`. RunCostTracker reads this via metadata
@@ -535,7 +538,7 @@ public class OpenAiNativeToolClient {
   }
 
   private static boolean isAbnormalToolTermination(String finishReason) {
-    if (finishReason == null || finishReason.isBlank()) return false;
+    if (finishReason == null || finishReason.isBlank()) return true;
     return !switch (finishReason.toLowerCase(java.util.Locale.ROOT)) {
       case "tool_calls", "function_call", "stop" -> true;
       default -> false;

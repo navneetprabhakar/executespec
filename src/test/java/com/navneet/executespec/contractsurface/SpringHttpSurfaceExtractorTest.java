@@ -20,6 +20,54 @@ class SpringHttpSurfaceExtractorTest {
 
   private final SpringHttpSurfaceExtractor extractor = new SpringHttpSurfaceExtractor();
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+    "GET,ANY",
+    "ANY,POST",
+    "GET,POST",
+    "GET,GET",
+    "ANY,ANY"
+  })
+  void classAndMethodConditionsMatchSpringCombination(String typeMethod, String methodMethod) {
+    String typeCondition = "ANY".equals(typeMethod) ? "" : ", method=RequestMethod." + typeMethod;
+    String methodCondition =
+        "ANY".equals(methodMethod) ? "" : ", method=RequestMethod." + methodMethod;
+    String source =
+        "@RestController @RequestMapping(path=\"/api\""
+            + typeCondition
+            + ") class Fixture {"
+            + " @RequestMapping(path=\"/health\""
+            + methodCondition
+            + ") void health() {} }";
+    var snapshot = extractor.extract(Map.of("src/main/java/Fixture.java", source));
+    var type =
+        org.springframework.web.servlet.mvc.method.RequestMappingInfo.paths("/api")
+            .methods(springMethods(typeMethod))
+            .build();
+    var method =
+        org.springframework.web.servlet.mvc.method.RequestMappingInfo.paths("/health")
+            .methods(springMethods(methodMethod))
+            .build();
+    var actual = type.combine(method).getMethodsCondition().getMethods();
+    Set<String> expected =
+        actual.isEmpty()
+            ? Set.of("ANY")
+            : actual.stream().map(Enum::name).collect(Collectors.toSet());
+    assertThat(snapshot.keys())
+        .extracting(RouteKey::method)
+        .containsExactlyInAnyOrderElementsOf(expected);
+    assertThat(snapshot.keys()).allMatch(key -> key.path().equals("/api/health"));
+  }
+
+  private static org.springframework.web.bind.annotation.RequestMethod[] springMethods(
+      String method) {
+    return "ANY".equals(method)
+        ? new org.springframework.web.bind.annotation.RequestMethod[0]
+        : new org.springframework.web.bind.annotation.RequestMethod[] {
+          org.springframework.web.bind.annotation.RequestMethod.valueOf(method)
+        };
+  }
+
   @Test
   void combinesContextClassAndMethodMappingsIncludingArrays() throws Exception {
     write(

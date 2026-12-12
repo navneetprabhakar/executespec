@@ -61,14 +61,14 @@ class ExecutionPlannerCodemapFilterTest {
             llmRouter,
             modelResolver,
             new ObjectMapper(),
-            runRepo,
-            solutionRepo,
             codeMapRepo,
             projectRepoRepo,
             memoryProvider,
             conflictDetector,
             broadcaster,
-            new ExecutionRunCasUpdater(runRepo));
+            org.mockito.Mockito.mock(ExecutionLaunchPhaseStore.class),
+            org.mockito.Mockito.mock(ExecutionPlanPublisher.class),
+            org.mockito.Mockito.mock(com.navneet.executespec.agent.PromptAssembler.class));
   }
 
   @Test

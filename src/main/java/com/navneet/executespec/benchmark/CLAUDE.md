@@ -269,3 +269,15 @@ valid multi-JVM contract.
 Omitted generation models resolve from `ModelRegistry.planningModelFor`, the same YAML registry
 used by customer BUILD. The removed hardcoded switch could retain dead Fireworks slugs after a
 registry refresh. Unsupported providers still fail closed; explicit model choices are preserved.
+
+## Tracking SSE authority (2026-12-10)
+
+The existing profile-gated, SUPER_ADMIN-only tracking stream now retains its bearer credential
+check for the lifetime of the stream through `SseSubscriptionAccess`. Delivery reloads current
+identity and administrator authority; PAT scope/expiry/revocation remain enforced. The profile
+and method-security gates remain unchanged; this does not enable benchmark features in production.
+
+## Campaign execution
+k-eval sends the durable reservation amount as an enforced cap even in serial campaign mode.
+The configured backend ceiling may tighten it. The Harbor adapter aborts on a rejected stream,
+deadline, duplicate call or missing terminal evidence. No automatic tool replay occurs.

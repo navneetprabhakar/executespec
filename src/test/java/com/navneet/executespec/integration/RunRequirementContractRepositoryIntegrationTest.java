@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
 
 /** Real PostgreSQL proof for the V345 immutable RequirementIR repository contract. */
 class RunRequirementContractRepositoryIntegrationTest extends PostgresIntegrationBase {
@@ -28,7 +29,8 @@ class RunRequirementContractRepositoryIntegrationTest extends PostgresIntegratio
   void repositoryFindsExactGenerationAndDatabaseRejectsMutation() {
     String runId = "requirement-contract-" + UUID.randomUUID();
     jdbc.update(
-        "INSERT INTO pipeline_run (run_id,status,started_at) VALUES (?,?,?)",
+        "INSERT INTO pipeline_run (run_id,status,started_at,build_protocol_version)"
+            + " VALUES (?,?,?,'SHARED_KERNEL_V2')",
         runId,
         "PLANNING",
         Timestamp.from(Instant.now()));
@@ -137,7 +139,8 @@ class RunRequirementContractRepositoryIntegrationTest extends PostgresIntegratio
   void jpaPersistenceBoundaryRejectsArtifactAndBindingDigestMismatch() {
     String runId = "invalid-requirement-contract-" + UUID.randomUUID();
     jdbc.update(
-        "INSERT INTO pipeline_run (run_id,status,started_at) VALUES (?,?,?)",
+        "INSERT INTO pipeline_run (run_id,status,started_at,build_protocol_version)"
+            + " VALUES (?,?,?,'SHARED_KERNEL_V2')",
         runId,
         "PLANNING",
         Timestamp.from(Instant.now()));
@@ -172,6 +175,7 @@ class RunRequirementContractRepositoryIntegrationTest extends PostgresIntegratio
   }
 
   @Test
+  @Transactional // Roll back the fixture because legacy BUILD history is retained.
   void legacyRunWithoutARequirementContractRemainsReadableAsAnEmptyLookup() {
     String runId = "legacy-requirement-contract-" + UUID.randomUUID();
     jdbc.update(
@@ -193,7 +197,5 @@ class RunRequirementContractRepositoryIntegrationTest extends PostgresIntegratio
             jdbc.queryForObject(
                 "SELECT COUNT(*) FROM run_requirement_contract WHERE run_id=?", Long.class, runId))
         .isZero();
-
-    jdbc.update("DELETE FROM pipeline_run WHERE run_id=?", runId);
   }
 }

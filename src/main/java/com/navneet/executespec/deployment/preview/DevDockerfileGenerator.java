@@ -344,43 +344,20 @@ public class DevDockerfileGenerator {
    * types only)
    */
   public String generateForCloudRun(PreviewProjectType type, Path workspace) {
-    return switch (type) {
-      case NODE_FRONTEND -> cloudRun_NodeFrontend(workspace);
-      case NODE_BACKEND -> cloudRun_NodeBackend(workspace);
-      case SPRING_BOOT -> cloudRun_SpringBoot(workspace);
-      case PYTHON -> cloudRun_Python(workspace);
-      case GO -> cloudRun_Go(workspace);
-      case RUST -> cloudRun_Rust(workspace);
-      case STATIC_HTML -> cloudRun_StaticHtml();
-      case JAVA -> cloudRun_Java(workspace);
-      case FULL_STACK -> cloudRun_FullStack(workspace);
-      case REACT_NATIVE_EXPO -> reactNativeExpoDockerfile();
-    };
-  }
-
-  /**
-   * Detect missing vite/react deps and return an `npm install -D ...` suffix string. Returns empty
-   * string if all deps present.
-   */
-  private String crInstallMissingViteDeps(Path workspace) {
-    StringBuilder missing = new StringBuilder();
-    Path pkgJson = workspace.resolve("package.json");
-    if (!Files.exists(pkgJson)) return "";
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"vite\"")) missing.append(" vite");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"@vitejs/plugin-react\""))
-      missing.append(" @vitejs/plugin-react");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"react\"")) missing.append(" react");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"react-dom\""))
-      missing.append(" react-dom");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"prop-types\""))
-      missing.append(" prop-types");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"lucide-react\""))
-      missing.append(" lucide-react");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"clsx\"")) missing.append(" clsx");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"tailwind-merge\""))
-      missing.append(" tailwind-merge");
-    if (missing.isEmpty()) return "";
-    return " && npm install -D" + missing + " --legacy-peer-deps";
+    String generated =
+        switch (type) {
+          case NODE_FRONTEND -> cloudRun_NodeFrontend(workspace);
+          case NODE_BACKEND -> cloudRun_NodeBackend(workspace);
+          case SPRING_BOOT -> cloudRun_SpringBoot(workspace);
+          case PYTHON -> cloudRun_Python(workspace);
+          case GO -> cloudRun_Go(workspace);
+          case RUST -> cloudRun_Rust(workspace);
+          case STATIC_HTML -> cloudRun_StaticHtml();
+          case JAVA -> cloudRun_Java(workspace);
+          case FULL_STACK -> cloudRun_FullStack(workspace);
+          case REACT_NATIVE_EXPO -> reactNativeExpoDockerfile();
+        };
+    return injectNonRootUser(generated, type);
   }
 
   /**
@@ -392,7 +369,7 @@ public class DevDockerfileGenerator {
   }
 
   private String cloudRun_NodeFrontend(Path workspace) {
-    String viteInstall = crInstallMissingViteDeps(workspace);
+    String viteInstall = PreviewFileSignals.viteInstallSuffix(workspace);
     boolean hasViteConfig =
         Files.exists(workspace.resolve("vite.config.js"))
             || Files.exists(workspace.resolve("vite.config.ts"));
@@ -827,7 +804,7 @@ public class DevDockerfileGenerator {
       sb.append("RUN cd ")
           .append(be)
           .append(
-              " && mkdir src && echo \"fn main() {}\" > src/main.rs && cargo build --release"
+              " && mkdir src && echo \"fn main() {}\" > src/main.rs && cargo fetch"
                   + " 2>/dev/null || true && rm -rf src\n");
     }
     // Install frontend Node deps
@@ -840,7 +817,7 @@ public class DevDockerfileGenerator {
 
     // Build backend
     if (be != null) {
-      sb.append("RUN cd ").append(be).append(" && cargo build --release 2>/dev/null || true\n");
+      sb.append("RUN cd ").append(be).append(" && cargo build --release\n");
     }
 
     sb.append(PreviewDockerfileSnippets.viteAllowedHostsPatch());
@@ -1016,7 +993,7 @@ public class DevDockerfileGenerator {
           sb.append("RUN cd ")
               .append(be)
               .append(
-                  " && mkdir src && echo \"fn main() {}\" > src/main.rs && cargo build --release"
+                  " && mkdir src && echo \"fn main() {}\" > src/main.rs && cargo fetch"
                       + " 2>/dev/null || true && rm -rf src\n");
         }
         case JAVA -> {
@@ -1031,10 +1008,7 @@ public class DevDockerfileGenerator {
     // Build steps (Rust cargo build, Java javac, Go build, Spring Boot compile)
     if (be != null) {
       switch (beType) {
-        case RUST ->
-            sb.append("RUN cd ")
-                .append(be)
-                .append(" && cargo build --release 2>/dev/null || true\n");
+        case RUST -> sb.append("RUN cd ").append(be).append(" && cargo build --release\n");
         case JAVA ->
             sb.append("RUN cd ").append(be).append(" && javac *.java 2>/dev/null || true\n");
         case GO ->
@@ -1373,17 +1347,18 @@ public class DevDockerfileGenerator {
 
   private String injectNonRootUser(String dockerfile, PreviewProjectType type) {
     if (dockerfile == null || dockerfile.isBlank()) return dockerfile;
-    // Already has a USER directive — skip
-    if (dockerfile.contains("\nUSER ")) return dockerfile;
+    // Only the final stage determines the running identity.
+    String runtime = dockerfile.substring(Math.max(0, dockerfile.lastIndexOf("\nFROM ")));
+    if (runtime.contains("\nUSER ")) return dockerfile;
 
     // STATIC_HTML uses nginx image which has its own user
-    if (type == PreviewProjectType.STATIC_HTML) {
+    if (runtime.lines().anyMatch(line -> line.startsWith("FROM nginx:"))) {
       return injectBeforeCmd(dockerfile, "USER nginx\n");
     }
 
     // Detect Alpine vs Debian/Ubuntu base from FROM line
     boolean isAlpine =
-        dockerfile.lines().filter(l -> l.startsWith("FROM ")).anyMatch(l -> l.contains("-alpine"));
+        runtime.lines().filter(l -> l.startsWith("FROM ")).anyMatch(l -> l.contains("alpine"));
 
     String userBlock;
     if (isAlpine) {
@@ -2035,7 +2010,7 @@ public class DevDockerfileGenerator {
       sb.append("RUN cd ")
           .append(be)
           .append(
-              " && mkdir src && echo \"fn main() {}\" > src/main.rs && cargo build --release"
+              " && mkdir src && echo \"fn main() {}\" > src/main.rs && cargo fetch"
                   + " 2>/dev/null || true && rm -rf src\n");
     }
     if (fe != null) {
@@ -2045,7 +2020,7 @@ public class DevDockerfileGenerator {
 
     sb.append("COPY . .\n");
     if (be != null) {
-      sb.append("RUN cd ").append(be).append(" && cargo build --release 2>/dev/null || true\n");
+      sb.append("RUN cd ").append(be).append(" && cargo build --release\n");
     }
     sb.append("EXPOSE 5173 8080\n");
 
@@ -2198,7 +2173,7 @@ public class DevDockerfileGenerator {
           sb.append("RUN cd ")
               .append(be)
               .append(
-                  " && mkdir src && echo \"fn main() {}\" > src/main.rs && cargo build --release"
+                  " && mkdir src && echo \"fn main() {}\" > src/main.rs && cargo fetch"
                       + " 2>/dev/null || true && rm -rf src\n");
         }
         case JAVA -> {}
@@ -2210,10 +2185,7 @@ public class DevDockerfileGenerator {
 
     if (be != null) {
       switch (beType) {
-        case RUST ->
-            sb.append("RUN cd ")
-                .append(be)
-                .append(" && cargo build --release 2>/dev/null || true\n");
+        case RUST -> sb.append("RUN cd ").append(be).append(" && cargo build --release\n");
         case JAVA ->
             sb.append("RUN cd ").append(be).append(" && javac *.java 2>/dev/null || true\n");
         case GO ->
@@ -2528,7 +2500,8 @@ public class DevDockerfileGenerator {
 
   /** Generate Dockerfile content for the given project type and preview mode. */
   public String generate(PreviewProjectType type, Path workspace, PreviewMode mode) {
-    if (mode == PreviewMode.CLI_TERMINAL) return cliDockerfile(type, workspace);
+    if (mode == PreviewMode.CLI_TERMINAL)
+      return injectNonRootUser(cliDockerfile(type, workspace), type);
     if (mode == PreviewMode.MCP_INSPECTOR) {
       // RR-391: the Inspector can invoke the generated server's tools with no authentication, and
       // a preview URL is not an authenticated channel. Opt-in only; otherwise serve the ordinary
@@ -2539,7 +2512,7 @@ public class DevDockerfileGenerator {
                 + " falling back to web preview");
         return generate(type, workspace);
       }
-      return mcpDockerfile(type, workspace);
+      return injectNonRootUser(mcpDockerfile(type, workspace), type);
     }
     return generate(type, workspace); // existing WEB behaviour
   }
@@ -2662,20 +2635,20 @@ RUN apt-get update && apt-get install -y wget && rm -rf /var/lib/apt/lists/* \\
 
   private String mcpNodeDockerfile(Path workspace) {
     JsonNode pkg = parsePackageJson(workspace);
-    String serverCmd = "node index.js";
+    String entryFile = "index.js";
     if (pkg != null) {
       if (pkg.has("bin")) {
         JsonNode bin = pkg.get("bin");
         if (bin.isTextual()) {
-          serverCmd = "node " + bin.asText();
+          entryFile = bin.asText();
         } else if (bin.isObject()) {
           var fields = bin.fields();
           if (fields.hasNext()) {
-            serverCmd = "node " + fields.next().getValue().asText();
+            entryFile = fields.next().getValue().asText();
           }
         }
       } else if (pkg.has("main")) {
-        serverCmd = "node " + pkg.get("main").asText();
+        entryFile = pkg.get("main").asText();
       }
     }
     return """
@@ -2692,11 +2665,17 @@ COPY . .
 EXPOSE 8080
 ENV CLIENT_PORT=8080
 ENV SERVER_PORT=9315
-CMD ["sh", "-c", "npx\s"""
-        + MCP_INSPECTOR_PKG
-        + " --port 8080 -- "
-        + serverCmd
-        + "\"]\n";
+"""
+        + inspectorCommand("node", entryFile);
+  }
+
+  private static String inspectorCommand(String runtime, String entry) {
+    if (entry == null
+        || entry.isBlank()
+        || entry.startsWith("-")
+        || entry.contains("\n")
+        || entry.contains("\r")) throw new IllegalArgumentException("Invalid inspector entry file");
+    return "CMD " + mapper.createArrayNode().add("mcp-inspector").add(runtime).add(entry) + "\n";
   }
 
   private String mcpPythonDockerfile(Path workspace) {
@@ -2728,11 +2707,8 @@ CMD ["sh", "-c", "npx\s"""
           EXPOSE 8080
           ENV CLIENT_PORT=8080
           ENV SERVER_PORT=9315
-          CMD ["sh", "-c", "npx\s"""
-        + MCP_INSPECTOR_PKG
-        + " --port 8080 -- python "
-        + entryFile
-        + "\"]\n";
+          """
+        + inspectorCommand("python", entryFile);
   }
 
   private JsonNode parsePackageJson(Path workspace) {

@@ -87,7 +87,8 @@ class ExecutionOrchestratorApproveAndAbortCasTest {
                 return selfHolder[0];
               }
             },
-            new com.navneet.executespec.integration.PipelineExecutorPool());
+            new com.navneet.executespec.integration.PipelineExecutorPool(),
+            org.mockito.Mockito.mock(ExecutionLaunchPhaseStore.class));
     selfHolder[0] = orchestrator;
   }
 
@@ -225,8 +226,8 @@ class ExecutionOrchestratorApproveAndAbortCasTest {
 
     verify(runLifecycleService).cancel("run-approved");
     verify(runRepo, times(4)).findById("exec-1");
-    verify(runRepo, times(4)).save(any(ExecutionRun.class));
-    verifyNoInteractions(pipelineRunRepo);
+    verify(runRepo, times(3)).save(any(ExecutionRun.class));
+    verifyNoInteractions(pipelineRunRepo, broadcaster);
     assertThat(aborted.getStatus()).isEqualTo("ABORTED");
     assertThat(aborted.getFailureReason()).isNull();
     assertThat(aborted.getPlanApprovedAt()).isNull();

@@ -47,6 +47,10 @@ public class RunTopup {
   @Column(name = "amount_paid_inr")
   private long amountPaidInr;
 
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "quoted_usd_cents", updatable = false)
+  private Long quotedUsdCents;
+
   @Column(name = "granted_by")
   private String grantedBy;
 

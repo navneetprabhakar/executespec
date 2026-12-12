@@ -43,6 +43,7 @@ import lombok.RequiredArgsConstructor;
 public class BenchmarkTrackingController {
 
   private final BenchmarkTrackingService service;
+  private final com.navneet.executespec.sse.SseSubscriptionAccess subscriptionAccess;
 
   /** Body for {@code POST /start}. */
   public record StartRequest(
@@ -185,8 +186,21 @@ public class BenchmarkTrackingController {
   public SseEmitter stream(
       @AuthenticationPrincipal AppUserDetails user,
       @PathVariable String id,
-      @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId) {
-    return service.subscribe(id, lastEventId);
+      @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
+      @RequestHeader(value = "Authorization", required = false) String authorization) {
+    Runnable check =
+        subscriptionAccess.authorize(
+            null,
+            authorization,
+            id,
+            "/api/v2/test/benchmark/" + id + "/events",
+            user,
+            current -> {
+              if (!"SUPER_ADMIN".equals(current.getUser().getGlobalRole())) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+              }
+            });
+    return service.subscribe(id, lastEventId, check);
   }
 
   // ── helpers ─────────────────────────────────────────────────────────────

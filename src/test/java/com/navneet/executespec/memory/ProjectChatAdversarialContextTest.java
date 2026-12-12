@@ -63,6 +63,8 @@ class ProjectChatAdversarialContextTest {
   @Mock RunCostTracker costTracker;
   @Mock ProjectChatPolicyResolver projectChatPolicyResolver;
 
+  @Mock ProjectChatHistoryLifecycle historyLifecycle;
+  @Mock com.navneet.executespec.agent.PromptAssembler promptAssembler;
   @InjectMocks ProjectChatService service;
 
   @Test
@@ -188,6 +190,62 @@ class ProjectChatAdversarialContextTest {
   private List<Message> buildMessages(Project project) {
     return (List<Message>)
         ReflectionTestUtils.invokeMethod(service, "buildMessages", project, "user-1");
+  }
+
+  @Test
+  void providerFailurePreservesTheEntireCompactionSource() {
+    var principal = mock(AppUserDetails.class);
+    when(principal.getUser())
+        .thenReturn(
+            com.navneet.executespec.auth.entity.AppUser.builder()
+                .id("user-1")
+                .orgId("org-1")
+                .build());
+    when(projectRepo.findById("project-1")).thenReturn(Optional.of(project("Fixture")));
+    var source =
+        java.util.stream.IntStream.range(0, 10)
+            .mapToObj(i -> message(i % 2 == 0 ? "USER" : "ASSISTANT", "Decision " + i, i))
+            .toList();
+    var snapshot =
+        new ProjectChatHistoryLifecycle.Snapshot(
+            new ProjectChatHistoryLifecycle.Epoch("project-1", java.util.UUID.randomUUID(), 0),
+            source);
+    when(historyLifecycle.prepareCompaction("project-1", principal)).thenReturn(snapshot);
+    when(promptAssembler.assemble("project-chat-compactor.md"))
+        .thenReturn("Synthetic summarization policy");
+    when(projectProviderResolver.resolve(org.mockito.ArgumentMatchers.any(Project.class)))
+        .thenReturn(com.navneet.executespec.router.LlmProvider.OPENAI);
+    var inline = org.mockito.Mockito.withSettings().mockMaker(org.mockito.MockMakers.INLINE);
+    var policy = mock(com.navneet.executespec.specchat.policy.ProjectChatPolicy.class, inline);
+    when(projectChatPolicyResolver.resolve(org.mockito.ArgumentMatchers.any())).thenReturn(policy);
+    var guard =
+        mock(
+            com.navneet.executespec.specchat.policy.ProjectChatPolicyResolver.TurnGuard.class,
+            org.mockito.Mockito.withSettings().mockMaker(org.mockito.MockMakers.INLINE));
+    when(projectChatPolicyResolver.newGuard(policy, principal)).thenReturn(guard);
+    var model =
+        mock(
+            com.navneet.executespec.router.ResolvedModel.class,
+            org.mockito.Mockito.withSettings().mockMaker(org.mockito.MockMakers.INLINE));
+    when(modelResolver.resolve(
+            "ProjectChatCompactor",
+            com.navneet.executespec.router.LlmProvider.OPENAI,
+            com.navneet.executespec.router.AgentTier.LIGHTWEIGHT))
+        .thenReturn(model);
+    when(model.getActualProvider()).thenReturn(com.navneet.executespec.router.LlmProvider.OPENAI);
+    when(model.getModel()).thenReturn("synthetic-model");
+    when(router.call(org.mockito.ArgumentMatchers.any()))
+        .thenThrow(new IllegalStateException("Synthetic provider failure"));
+
+    assertThatThrownBy(() -> service.compactHistory("project-1", principal))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("history was preserved");
+    verify(router).call(org.mockito.ArgumentMatchers.any());
+    verify(historyLifecycle, org.mockito.Mockito.never())
+        .publishCompaction(
+            org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyInt(),
+            org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
+    verifyNoInteractions(chatRepo);
   }
 
   private static Project project(String name) {

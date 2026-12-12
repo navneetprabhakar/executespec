@@ -89,7 +89,8 @@ class ExecutionOrchestratorTerminalStatusTest {
                 return selfHolder[0];
               }
             },
-            new com.navneet.executespec.integration.PipelineExecutorPool());
+            new com.navneet.executespec.integration.PipelineExecutorPool(),
+            org.mockito.Mockito.mock(ExecutionLaunchPhaseStore.class));
     selfHolder[0] = orchestrator;
   }
 
@@ -189,7 +190,7 @@ class ExecutionOrchestratorTerminalStatusTest {
   }
 
   @Test
-  void alreadyAborted_skipsTerminalWrite_returnsTrue() {
+  void alreadyAborted_skipsTerminalWrite_returnsFalse() {
     // User cancelled mid-run; another thread set ABORTED.
     // applyTerminalStatus("COMPLETE") must NOT trample.
     ExecutionRun run = withStatus("ABORTED");
@@ -197,7 +198,7 @@ class ExecutionOrchestratorTerminalStatusTest {
 
     boolean ok = orchestrator.applyTerminalStatus("exec-1", "COMPLETE");
 
-    assertThat(ok).isTrue();
+    assertThat(ok).isFalse();
     assertThat(run.getStatus()).isEqualTo("ABORTED");
     verify(runRepo, never()).save(any());
   }

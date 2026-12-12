@@ -1,5 +1,7 @@
 package com.navneet.executespec.tool;
 
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 
@@ -176,13 +178,23 @@ final class ShellCommandConfinement {
   }
 
   private static boolean isConfined(String candidate, String root) {
-    if (root != null && (candidate.equals(root) || candidate.startsWith(root + "/"))) {
-      return true;
+    if (!candidate.startsWith("/")) return false;
+    try {
+      Path path = Path.of(candidate).normalize();
+      if (root != null) {
+        Path workspace = Path.of(root).normalize();
+        if (workspace.getNameCount() > 0 && path.startsWith(workspace)) return true;
+      }
+      for (String prefix : ALLOWED_ABSOLUTE_PREFIXES) {
+        Path allowed = Path.of(prefix).normalize();
+        if (prefix.startsWith("/dev/")) {
+          if (path.equals(allowed)) return true;
+        } else if (path.startsWith(allowed)) return true;
+      }
+      return false;
+    } catch (InvalidPathException invalidPath) {
+      return false;
     }
-    for (String prefix : ALLOWED_ABSOLUTE_PREFIXES) {
-      if (candidate.equals(prefix) || candidate.startsWith(prefix)) return true;
-    }
-    return false;
   }
 
   /**

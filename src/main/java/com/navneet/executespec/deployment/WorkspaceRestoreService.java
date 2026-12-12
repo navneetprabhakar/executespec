@@ -6,7 +6,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Comparator;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -23,14 +22,14 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Ensures a run's workspace is available on the local filesystem.
  *
- * <p><b>Fast path:</b> if the workspace directory already exists, returns immediately.
+ * <p><b>Fast path:</b> returns an existing workspace under the same lock used by restoration.
  *
  * <p><b>Restore path:</b> if the workspace was archived to GCS (after a VM restart or normal
  * archival), downloads the zip, extracts it, and re-initialises a git repository so downstream
  * consumers (apply-suggestion, preview, chat, code viewer) can operate as normal.
  *
  * <p>Thread-safe: concurrent requests for the same runId block until the first download completes
- * (per-runId lock via {@link ConcurrentHashMap}).
+ * (bounded stable lock stripes). Restores publish only after staging and Git initialization.
  */
 @Service
 @RequiredArgsConstructor
@@ -42,7 +41,9 @@ public class WorkspaceRestoreService {
   private final GcsWorkspaceStore gcsStore;
 
   /** Per-runId lock to prevent concurrent downloads of the same workspace. */
-  private final ConcurrentHashMap<String, Object> restoreLocks = new ConcurrentHashMap<>();
+  // Stable bounded stripes: removing a per-run monitor while waiters exist splits ownership.
+  private final Object[] restoreLocks =
+      java.util.stream.IntStream.range(0, 256).mapToObj(ignored -> new Object()).toArray();
 
   /**
    * RR-161 zip-bomb ceilings. A restored workspace is a real repository, so these are generous, but
@@ -62,47 +63,40 @@ public class WorkspaceRestoreService {
    * @throws WorkspaceArchiveUnavailableException if no durable archive exists for the run
    */
   public Path ensureWorkspaceAvailable(String runId) {
-    Path workspace = Path.of(agentProps.getWorkspace(), runId).toAbsolutePath().normalize();
-
-    // Fast path: already exists locally
-    if (Files.isDirectory(workspace)) {
-      return workspace;
+    if (runId == null || !runId.matches("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")) {
+      throw new IllegalArgumentException("Invalid workspace run identity");
     }
-
-    // Check if GCS has it
-    PipelineRun run = stateStore.findRun(runId).orElse(null);
-    if (run == null || run.getGcsWorkspaceKey() == null) {
-      throw new WorkspaceArchiveUnavailableException(runId);
-    }
-
-    // Thread-safety: per-runId lock prevents concurrent downloads
-    Object lock = restoreLocks.computeIfAbsent(runId, k -> new Object());
+    Path root = Path.of(agentProps.getWorkspace()).toAbsolutePath().normalize();
+    Path workspace = root.resolve(runId);
+    Object lock = restoreLocks[Math.floorMod(runId.hashCode(), restoreLocks.length)];
     synchronized (lock) {
-      // Double-check after acquiring lock (another thread may have restored it)
-      if (Files.isDirectory(workspace)) {
-        restoreLocks.remove(runId);
-        return workspace;
-      }
-
       try {
+        Files.createDirectories(root);
+        com.navneet.executespec.security.SafeWorkspacePath.requireWithin(root, workspace);
+        // A restore never exposes this directory until extraction and Git reconstruction finish.
+        if (Files.isDirectory(workspace, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return workspace;
+        PipelineRun run = stateStore.findRun(runId).orElse(null);
+        if (run == null || run.getGcsWorkspaceKey() == null) {
+          throw new WorkspaceArchiveUnavailableException(runId);
+        }
         restoreFromGcs(runId, run.getGcsWorkspaceKey(), workspace);
-      } finally {
-        restoreLocks.remove(runId);
+        return workspace;
+      } catch (IOException failure) {
+        throw new IllegalStateException("Workspace restoration failed for run " + runId, failure);
       }
     }
-
-    return workspace;
   }
 
-  private void restoreFromGcs(String runId, String gcsKey, Path workspace) {
-    log.info("[WorkspaceRestore] Restoring workspace for run {} from GCS: {}", runId, gcsKey);
-
+  private void restoreFromGcs(String runId, String gcsKey, Path workspace) throws IOException {
+    Path staging = Files.createTempDirectory(workspace.getParent(), ".restore-");
     try {
       Path zipPath = gcsStore.downloadToTemp(gcsKey, runId);
       try {
-        Files.createDirectories(workspace);
-        extractZip(zipPath, workspace);
-        initGitRepo(workspace);
+        extractZip(zipPath, staging);
+        initGitRepo(staging);
+        // Same-filesystem atomic rename publishes only the complete workspace. Unsupported atomic
+        // moves refuse restoration; never fall back to exposing a partially copied directory.
+        Files.move(staging, workspace, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         log.info(
             "[WorkspaceRestore] Restored workspace for run {} ({} files)",
             runId,
@@ -110,11 +104,8 @@ public class WorkspaceRestoreService {
       } finally {
         Files.deleteIfExists(zipPath);
       }
-    } catch (IOException e) {
-      // Clean up partial extraction
-      deleteDir(workspace);
-      throw new RuntimeException(
-          "Failed to restore workspace from GCS for run " + runId + ": " + e.getMessage(), e);
+    } finally {
+      deleteDir(staging);
     }
   }
 
@@ -138,14 +129,23 @@ public class WorkspaceRestoreService {
         if (!entryPath.startsWith(targetDir)) {
           throw new IOException("Zip entry escapes target directory: " + entry.getName());
         }
+        for (Path segment : targetDir.relativize(entryPath)) {
+          if (".git".equalsIgnoreCase(segment.toString()))
+            throw new IOException("Archive contains Git control metadata");
+        }
         if (entry.isDirectory()) {
+          if (zis.read() != -1) throw new IOException("Archive directory has a nonempty body");
           Files.createDirectories(entryPath);
           zis.closeEntry();
           continue;
         }
         Files.createDirectories(entryPath.getParent());
         long entryBytes = 0;
-        try (OutputStream out = Files.newOutputStream(entryPath)) {
+        try (OutputStream out =
+            Files.newOutputStream(
+                entryPath,
+                java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
           int n;
           while ((n = zis.read(buffer)) != -1) {
             entryBytes += n;
@@ -187,7 +187,10 @@ public class WorkspaceRestoreService {
   }
 
   private void runGit(Path dir, String... cmd) throws IOException {
-    ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir.toFile()).redirectErrorStream(true);
+    var argv = new java.util.ArrayList<String>(java.util.List.of(cmd));
+    argv.add(1, "-c");
+    argv.add(2, "core.hooksPath=/dev/null");
+    ProcessBuilder pb = new ProcessBuilder(argv).directory(dir.toFile()).redirectErrorStream(true);
     // Same read-before-waitFor pattern as the RR-651/RR-999 family: the old drain read stdout to
     // EOF and then called waitFor() with NO timeout, so a hung git could block restore forever.
     // BoundedProcess drains on a separate thread with a reachable deadline and a bounded buffer.

@@ -557,6 +557,30 @@ class GeminiNativeToolClientAttemptAccountingTest {
         .isEqualTo("atomic-key-2");
   }
 
+  @Test
+  void emptyHttpSuccessRecordsOneFailedAttemptWithoutInventingUsage() {
+    server.enqueue(json(200, ""));
+    assertThatThrownBy(this::callWithFreshAuditContext)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("empty response body");
+    assertThat(prepared).hasSize(1);
+    verify(recorder)
+        .recordFailure(
+            any(RunStepUsageRecorder.AttemptHandle.class),
+            eq(auditRequest),
+            anyLong(),
+            any(Throwable.class));
+    verify(recorder, org.mockito.Mockito.never())
+        .recordSuccess(
+            any(RunStepUsageRecorder.AttemptHandle.class),
+            eq(auditRequest),
+            anyLong(),
+            any(RunCostTracker.CallUsage.class),
+            nullable(ChatResponse.class));
+    verifyNoInteractions(costTracker);
+    assertThat(providerStarts).hasValue(1);
+  }
+
   private GeminiNativeToolClient.AuditedCallResult callWithFreshAuditContext() {
     return client.callAudited(
         wireRequest,

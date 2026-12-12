@@ -38,7 +38,12 @@ class WorkspaceDiskCleanupJobTest {
   void setUp() {
     runRepository = mock(PipelineRunRepository.class);
     AgentProperties props = new AgentProperties();
-    job = new WorkspaceDiskCleanupJob(props, runRepository, new SimpleMeterRegistry());
+    job =
+        new WorkspaceDiskCleanupJob(
+            props,
+            runRepository,
+            new SimpleMeterRegistry(),
+            mock(com.navneet.executespec.deployment.WorkspaceDeletionGuard.class));
     terminalCutoff =
         Instant.now().minus(Duration.ofDays(WorkspaceDiskCleanupJob.TERMINAL_RETENTION_DAYS));
     tombstoneCutoff =
@@ -50,7 +55,27 @@ class WorkspaceDiskCleanupJobTest {
     r.setRunId("11111111-1111-1111-1111-111111111111");
     r.setStatus(status);
     r.setCompletedAt(completedAt);
+    r.setGcsWorkspaceKey("synthetic");
+    r.setGcsArchivedAt(Instant.now());
     return r;
+  }
+
+  @Test
+  void preservesActiveRecentAndUnconfirmedWorkspaces() {
+    var old = Instant.now().minus(Duration.ofDays(60));
+    var row = run("WORKING", old);
+    when(runRepository.findById(row.getRunId())).thenReturn(Optional.of(row));
+    row.setDeletedAt(old);
+    assertThat(job.classify(row.getRunId(), terminalCutoff, tombstoneCutoff))
+        .isEqualTo(WorkspaceDiskCleanupJob.Category.KEEP);
+    row.setStatus("COMPLETE");
+    row.setArchivedAt(Instant.now());
+    assertThat(job.classify(row.getRunId(), terminalCutoff, tombstoneCutoff))
+        .isEqualTo(WorkspaceDiskCleanupJob.Category.KEEP);
+    row.setArchivedAt(null);
+    row.setGcsArchivedAt(null);
+    assertThat(job.classify(row.getRunId(), terminalCutoff, tombstoneCutoff))
+        .isEqualTo(WorkspaceDiskCleanupJob.Category.KEEP);
   }
 
   @Test

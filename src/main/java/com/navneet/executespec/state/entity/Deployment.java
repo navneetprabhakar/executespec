@@ -88,6 +88,10 @@ public class Deployment {
   @Column(name = "deployed_at")
   private String deployedAt;
 
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "cleanup_service_settled", nullable = false)
+  private boolean cleanupServiceSettled;
+
   @Column(name = "deleted_at")
   private String deletedAt;
 

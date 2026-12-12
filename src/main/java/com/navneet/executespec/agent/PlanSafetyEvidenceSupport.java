@@ -17,6 +17,7 @@ final class PlanSafetyEvidenceSupport {
 
   static java.util.Map<ApiOperation, String> findCanonicalApiEndpoints(List<PlannedTask> tasks) {
     java.util.Map<ApiOperation, String> endpoints = new java.util.LinkedHashMap<>();
+    var ambiguous = new java.util.HashSet<ApiOperation>();
     if (tasks == null) return endpoints;
     for (PlannedTask task : tasks) {
       if (task == null || isFrontendOnlyTask(task) || isTestOnlyTask(task)) continue;
@@ -26,9 +27,13 @@ final class PlanSafetyEvidenceSupport {
       if (!backendApiOwner) continue;
       for (String endpoint : extractApiEndpoints(normalizeTechnicalSpacing(task.description()))) {
         ApiOperation operation = classifyApiOperation(endpoint);
-        if (operation != null) endpoints.putIfAbsent(operation, endpoint);
+        if (operation != null) {
+          String prior = endpoints.putIfAbsent(operation, endpoint);
+          if (prior != null && !prior.equals(endpoint)) ambiguous.add(operation);
+        }
       }
     }
+    ambiguous.forEach(endpoints::remove);
     return java.util.Map.copyOf(endpoints);
   }
 
@@ -59,9 +64,6 @@ final class PlanSafetyEvidenceSupport {
         normalized = normalized.replace(endpoint, expected);
       }
     }
-    normalized =
-        normalized.replaceAll(
-            "(?i)(/api/reservations/)\\{order_id\\}(/(?:release|cancel))", "$1{reservation_id}$2");
     return normalized;
   }
 

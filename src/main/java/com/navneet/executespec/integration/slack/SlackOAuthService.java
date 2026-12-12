@@ -22,7 +22,7 @@ import lombok.extern.slf4j.Slf4j;
  * Handles the Slack OAuth 2.0 V2 bot installation flow.
  *
  * <p>The {@code state} parameter is HMAC-signed (not encrypted) to prevent CSRF: {@code
- * orgId|timestamp|hmac(orgId|timestamp, secret)}.
+ * orgId|timestamp|nonce|hmac(orgId|timestamp|nonce, secret)}.
  */
 @Slf4j
 public class SlackOAuthService {
@@ -33,6 +33,7 @@ public class SlackOAuthService {
   private final OrgSlackIntegrationRepository integrationRepo;
   private final ProjectSlackChannelRepository channelRepo;
   private final IntegrationProperties.SlackConfig config;
+  private final SlackInstallStore store;
   private final String hmacSecret;
 
   public SlackOAuthService(
@@ -40,7 +41,9 @@ public class SlackOAuthService {
       OrgSlackIntegrationRepository integrationRepo,
       ProjectSlackChannelRepository channelRepo,
       IntegrationProperties.SlackConfig config,
-      String hmacSecret) {
+      String hmacSecret,
+      SlackInstallStore store) {
+    this.store = store;
     this.slackClient = slackClient;
     this.integrationRepo = integrationRepo;
     this.channelRepo = channelRepo;
@@ -49,8 +52,8 @@ public class SlackOAuthService {
   }
 
   /** Generates the Slack OAuth V2 install URL with a signed state parameter. */
-  public String generateInstallUrl(String orgId) {
-    String state = buildState(orgId);
+  public String generateInstallUrl(String orgId, String actor) {
+    String state = buildState(orgId, store.start(orgId, actor));
     return "https://slack.com/oauth/v2/authorize"
         + "?client_id="
         + enc(config.getClientId())
@@ -70,8 +73,11 @@ public class SlackOAuthService {
    */
   @Transactional
   @SuppressWarnings("unchecked")
-  public OrgSlackIntegration handleCallback(String code, String state, String installedByUserId) {
+  public OrgSlackIntegration handleCallback(String code, String state) {
     String orgId = validateState(state);
+    String installedByUserId =
+        store.consume(java.util.UUID.fromString(state.split("[|]")[2]), orgId);
+    store.requireInstaller(orgId, installedByUserId);
 
     Map<String, Object> resp =
         slackClient.oauthV2Access(
@@ -92,9 +98,14 @@ public class SlackOAuthService {
 
     String botUserId = resp.get("bot_user_id") instanceof String s ? s : null;
 
+    if (botToken.isBlank() || teamId.isBlank() || teamId.equals("null"))
+      throw new IllegalArgumentException("Incomplete workspace installation");
+    store.lock(orgId);
+    store.requireInstaller(orgId, installedByUserId);
     // Upsert: if org already has this workspace connected, update the token
     OrgSlackIntegration integration = integrationRepo.findByOrgId(orgId).orElse(null);
     if (integration != null) {
+      if (!teamId.equals(integration.getTeamId())) channelRepo.deleteByOrgId(orgId);
       integration.setBotToken(botToken);
       integration.setTeamId(teamId);
       integration.setTeamName(teamName);
@@ -118,6 +129,7 @@ public class SlackOAuthService {
   /** Disconnects Slack — revokes the bot token and removes all channel mappings. */
   @Transactional
   public void disconnect(String orgId) {
+    store.lock(orgId);
     integrationRepo
         .findByOrgId(orgId)
         .ifPresent(
@@ -136,8 +148,8 @@ public class SlackOAuthService {
 
   // State parameter (HMAC-signed)
 
-  private String buildState(String orgId) {
-    String data = orgId + "|" + Instant.now().toEpochMilli();
+  private String buildState(String orgId, java.util.UUID nonce) {
+    String data = orgId + "|" + Instant.now().toEpochMilli() + "|" + nonce;
     String sig = hmac(data);
     return data + "|" + sig;
   }
@@ -146,8 +158,8 @@ public class SlackOAuthService {
     if (state == null || state.isBlank())
       throw new IllegalArgumentException("Missing OAuth state parameter");
 
-    String[] parts = state.split("\\|", 3);
-    if (parts.length != 3) throw new IllegalArgumentException("Malformed OAuth state");
+    String[] parts = state.split("[|]", 4);
+    if (parts.length != 4) throw new IllegalArgumentException("Malformed OAuth state");
 
     String orgId = parts[0];
     long timestamp;
@@ -164,9 +176,9 @@ public class SlackOAuthService {
     // Verify HMAC — MessageDigest.isEqual is constant-time, closing the early-mismatch
     // timing-attack side-channel that String.equals exposes.
     // Audit 2026-05-12 review item C #24.
-    String expectedSig = hmac(orgId + "|" + parts[1]);
+    String expectedSig = hmac(orgId + "|" + parts[1] + "|" + parts[2]);
     byte[] expectedBytes = expectedSig.getBytes(StandardCharsets.UTF_8);
-    byte[] actualBytes = parts[2].getBytes(StandardCharsets.UTF_8);
+    byte[] actualBytes = parts[3].getBytes(StandardCharsets.UTF_8);
     if (!java.security.MessageDigest.isEqual(expectedBytes, actualBytes))
       throw new IllegalArgumentException("Invalid OAuth state signature");
 

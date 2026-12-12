@@ -336,3 +336,29 @@ bypassed with a raw user id.
   bounded lexical corpus. The document API/Web label `SEMANTIC READY` versus `LEXICAL READY` with a
   fixed readiness reason; it never exposes a historical vector as currently semantic-ready after
   route drift.
+
+## Semantic indexing
+Document dispatch carries the same attempt-specific identity as the operation root.
+Code chunk publication locks the control row before mutation and rechecks expiry using the
+database wall clock. Search binds to a fully covered READY source SHA and fencing token.
+The inactive model callback remains disabled.
+
+## Recovery and ownership
+
+[V413](../../../../../resources/db/migration/V413__version_pull_request_projections.sql)
+versions pull request projections. CI attempts remain owned by the claim store. Refresh
+activity follows commit. A rejected submission requires redelivery while CI auto-fix remains off.
+
+### CI delivery and document indexing
+
+Keep unattended CI fixes disabled by default. V359 delivery claims reconcile prior PATCH
+runs before the attempt cap. A new PATCH insertion and its claim binding commit together
+through ReservedPipelineRunStore. The token, lease, open PR and observation head must
+still match. This does not independently fetch the current remote branch head. Every two minutes a bounded
+sweep checks expired reservations, binds a unique existing PATCH run or frees the
+attempt for signed redelivery. It never submits a new run. Ambiguous history
+requires operator reconciliation. Do not synthesize a new check from a branch name.
+
+Document indexing passes the compact attempt-specific document identity through both
+the operation claim and embedding batch. Under enforced admission, the two policy
+resolutions must return the same customer authority before the transport is called.

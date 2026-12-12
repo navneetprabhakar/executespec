@@ -63,13 +63,16 @@ class TaskOutcomeMetricServiceTest {
     assertThat(metric.getModelName()).isEqualTo("gpt-5.4");
   }
 
-  @Test
-  void mixedPhysicalRoutesAreNotMisattributedToTheRequestedModel() {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(
+      value = EffectiveRouteProjection.Attribution.class,
+      names = {"MIXED", "UNATTRIBUTED"})
+  void uncertainPhysicalRoutesAreNotMisattributedToTheRequestedModel(
+      EffectiveRouteProjection.Attribution attribution) {
     ModelTaskMetricRepository repository = mock(ModelTaskMetricRepository.class);
     RunEffectiveRouteService effectiveRoutes = mock(RunEffectiveRouteService.class);
     when(effectiveRoutes.forTask("run-1", "T1"))
-        .thenReturn(
-            new EffectiveRouteProjection(null, null, EffectiveRouteProjection.Attribution.MIXED));
+        .thenReturn(new EffectiveRouteProjection(null, null, attribution));
     var outcome =
         TaskOutcome.builder()
             .taskId("T1")

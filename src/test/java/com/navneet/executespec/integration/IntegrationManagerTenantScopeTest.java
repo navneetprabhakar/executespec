@@ -36,6 +36,8 @@ class IntegrationManagerTenantScopeTest {
   private RunOrchestrator orchestrator;
   private AppUserRepository userRepo;
   private IntegrationManager manager;
+  private final InboundRunDispatch dispatch = mock(InboundRunDispatch.class);
+  private final InboundAdapter adapter = mock(InboundAdapter.class);
 
   @BeforeEach
   void setUp() {
@@ -45,15 +47,35 @@ class IntegrationManagerTenantScopeTest {
     userRepo = mock(AppUserRepository.class);
     IntegrationProperties props = new IntegrationProperties();
     props.setRunOnBehalfOfUserId("service-runner");
+    when(adapter.sourceType()).thenReturn("JIRA");
     manager =
         new IntegrationManager(
-            List.of(),
+            List.of(adapter),
             runRepo,
             eventLogRepo,
             mock(StateStore.class),
             orchestrator,
             props,
-            userRepo);
+            userRepo,
+            mock(ReservedPipelineRunStore.class),
+            dispatch);
+  }
+
+  @Test
+  void signedRedeliveryOnlyWakesTheOriginalPendingRun() {
+    var headers = java.util.Map.of("event", "test");
+    when(adapter.extractEventId(headers, "fixture")).thenReturn("event-id");
+    when(eventLogRepo.findBySourceTypeAndEventId("JIRA", "event-id"))
+        .thenReturn(
+            java.util.Optional.of(
+                com.navneet.executespec.state.entity.IntegrationEventLog.builder()
+                    .runId("original")
+                    .build()));
+    assertThat(manager.handleWebhook("JIRA", headers, "fixture")).isEqualTo("duplicate");
+    var order = org.mockito.Mockito.inOrder(adapter, dispatch);
+    order.verify(adapter).verifySignature(headers, "fixture");
+    order.verify(dispatch).retryPending("original");
+    org.mockito.Mockito.verifyNoInteractions(orchestrator);
   }
 
   private void stubSubmit(String runId) {

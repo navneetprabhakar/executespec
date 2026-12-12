@@ -43,7 +43,7 @@ class WorkspaceGenerationProtocolPostgresTest {
     WorkspaceGenerationSchemaAttestor.Attestation schema =
         new WorkspaceGenerationSchemaAttestor(jdbc).attest();
     assertThat(schema.ready()).isTrue();
-    assertThat(schema.latestSuccessfulMigration()).isEqualTo("403");
+    assertThat(schema.latestSuccessfulMigration()).isEqualTo("422");
     assertThat(schema.artifacts())
         .hasSize(64)
         .allMatch(
@@ -58,7 +58,7 @@ class WorkspaceGenerationProtocolPostgresTest {
         .allMatch(ControlPlaneSchemaEvidenceExporter.AppliedMigration::success)
         .last()
         .extracting(ControlPlaneSchemaEvidenceExporter.AppliedMigration::version)
-        .isEqualTo("403");
+        .isEqualTo("422");
     assertThat(releaseSchema.definitions())
         .hasSize(64)
         .allMatch(

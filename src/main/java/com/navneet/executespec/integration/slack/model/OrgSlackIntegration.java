@@ -17,6 +17,8 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class OrgSlackIntegration {
 
+  @Version @com.fasterxml.jackson.annotation.JsonIgnore private long generation;
+
   @Id
   @GeneratedValue(strategy = GenerationType.IDENTITY)
   private Long id;

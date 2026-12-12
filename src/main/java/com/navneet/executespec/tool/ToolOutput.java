@@ -59,8 +59,12 @@ public final class ToolOutput {
   public static String persistFull(ExecutionContext ctx, String tool, String output) {
     if (output == null || output.isEmpty()) return null;
     try {
-      Path dir = ctx.workspaceRoot().resolve(".agent-context").resolve("tool-output");
+      if (tool == null || !tool.matches("[A-Za-z0-9_-]{1,80}")) return null;
+      Path dir =
+          com.navneet.executespec.security.SafeWorkspacePath.resolveWithin(
+              ctx.workspaceRoot(), ".agent-context/tool-output");
       Files.createDirectories(dir);
+      com.navneet.executespec.security.SafeWorkspacePath.requireWithin(ctx.workspaceRoot(), dir);
       // A millisecond timestamp is NOT unique: two spills for the same tool inside one millisecond
       // (reachable via the default-ON parallel read-tool batches, or back-to-back build/test
       // spills) produced an identical filename, and the default TRUNCATE_EXISTING write let the
@@ -71,7 +75,11 @@ public final class ToolOutput {
       // return (budget() then degrades to a plain head+tail truncation) rather than a wrong-content
       // overwrite.
       String fname = tool + "-" + System.currentTimeMillis() + "-" + shortToken() + ".txt";
-      Files.writeString(dir.resolve(fname), output, java.nio.file.StandardOpenOption.CREATE_NEW);
+      Files.writeString(
+          dir.resolve(fname),
+          output,
+          java.nio.file.StandardOpenOption.CREATE_NEW,
+          java.nio.file.LinkOption.NOFOLLOW_LINKS);
       return ".agent-context/tool-output/" + fname;
     } catch (Exception e) {
       return null;

@@ -128,6 +128,27 @@ class LlmExecutionOperationTest {
         .isEqualTo(LlmExecutionOperation.ClaimOutcome.CLAIMED);
   }
 
+  @Test
+  void heartbeatNeverShortensAnAdmittedTransportLease() {
+    LlmExecutionOperation operation = operation();
+    operation.claim("owner-a", START, Duration.ofSeconds(30));
+    UUID token = operation.getLeaseToken();
+    Instant protectedUntil = START.plusSeconds(675);
+    assertThat(operation.admitTransport("owner-a", token, 1, START, protectedUntil)).isTrue();
+    assertThat(
+            operation.heartbeat("owner-a", token, 1, START.plusSeconds(10), Duration.ofSeconds(30)))
+        .isTrue();
+    assertThat(operation.getLeaseExpiresAt()).isEqualTo(protectedUntil);
+    assertThat(operation.getNotReclaimBefore()).isEqualTo(protectedUntil);
+    assertThat(operation.getHeartbeatAt()).isEqualTo(START.plusSeconds(10));
+    assertThat(
+            operation.heartbeat(
+                "owner-a", token, 1, START.plusSeconds(20), Duration.ofSeconds(900)))
+        .isTrue();
+    assertThat(operation.getLeaseExpiresAt()).isEqualTo(START.plusSeconds(920));
+    assertThat(operation.getNotReclaimBefore()).isEqualTo(protectedUntil);
+  }
+
   private static LlmExecutionOperation operation() {
     return LlmExecutionOperation.queued("llmop_test", "llmctx_test", DESCRIPTOR, 1, START);
   }

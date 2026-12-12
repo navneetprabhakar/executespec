@@ -110,6 +110,7 @@ public class PreviewRenderController {
     PreviewRenderBundle bundle =
         renderService
             .bundle(job.getId(), surfaceId)
+            .filter(b -> PreviewRenderJob.Status.READY.name().equals(job.getStatus()))
             .filter(b -> PreviewRenderBundle.Status.RENDERED.name().equals(b.getStatus()))
             .filter(b -> b.getHtml() != null)
             .orElseThrow(

@@ -8,11 +8,7 @@
   <parent>
     <groupId>org.springframework.boot</groupId>
     <artifactId>spring-boot-starter-parent</artifactId>
-    <!-- 2026-05-16: Dependabot #132 bumped 3.3.0 → 3.5.14 (2 minor versions).
-         Spring Boot 3.4/3.5 changes that touch us: Jackson 2.18/2.19 (compatible
-         API), Tomcat 11 baseline (we already require Java 21), tightened auto-
-         config metadata. Validated by `mvn test` (all 1295 tests pass). -->
-    <version>3.5.14</version>
+    <version>3.5.16</version>
     <relativePath/>
   </parent>
 
@@ -33,7 +29,7 @@
 
   <properties>
     <java.version>21</java.version>
-    <spring-ai.version>1.1.6</spring-ai.version>
+    <spring-ai.version>1.1.8</spring-ai.version>
     <!-- Override Spring Boot 3.3's Mockito 5.11 → 5.17 for Java 25 compatibility -->
     <mockito.version>5.17.0</mockito.version>
     <!-- Override ByteBuddy 1.14 → 1.16 (officially supports Java 25, class file version 69) -->

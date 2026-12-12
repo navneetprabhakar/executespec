@@ -68,7 +68,7 @@ public class CodeChunkStore {
         "DELETE FROM project_code_chunk c WHERE c.project_id=? AND c.repo_id=? AND c.file_path=?"
             + " AND EXISTS (SELECT 1 FROM project_code_index_state s WHERE s.project_id=?"
             + " AND s.repo_id=? AND s.status='INDEXING' AND s.lease_owner=? AND s.lease_token=?"
-            + " AND s.lease_expires_at>NOW())",
+            + " AND s.lease_expires_at>clock_timestamp())",
         lease.projectId(),
         lease.repoId().toString(),
         filePath,
@@ -84,7 +84,7 @@ public class CodeChunkStore {
                   + " file_sha, chunk_index, content, token_count, embedding) SELECT ?, ?, ?, ?, ?,"
                   + " ?, ?, ?, ?, ?::vector WHERE EXISTS (SELECT 1 FROM project_code_index_state"
                   + " WHERE project_id=? AND repo_id=? AND status='INDEXING' AND lease_owner=? AND"
-                  + " lease_token=? AND lease_expires_at>NOW())",
+                  + " lease_token=? AND lease_expires_at>clock_timestamp())",
               UUID.randomUUID().toString(),
               lease.projectId(),
               lease.repoId().toString(),
@@ -101,6 +101,7 @@ public class CodeChunkStore {
               lease.fencingToken());
       if (inserted != 1) throw new LeaseLostException();
     }
+    assertLease(lease);
   }
 
   /**
@@ -116,14 +117,47 @@ public class CodeChunkStore {
 
   public List<RetrievedCodeChunk> nearest(
       String projectId, String repoId, float[] query, int k, double maxDistance) {
+    return nearestBound(projectId, repoId, query, k, maxDistance, null);
+  }
+
+  public record Generation(String projectId, String repoId, String sha, long token) {}
+
+  public java.util.Optional<Generation> readyGeneration(
+      String projectId, String repoId, String sha) {
+    return jdbc
+        .query(
+            """
+SELECT lease_token FROM project_code_index_state
+WHERE project_id=? AND repo_id::text=? AND status='READY' AND source_sha=? AND coverage_percent=100
+""",
+            (rs, n) -> new Generation(projectId, repoId, sha, rs.getLong(1)),
+            projectId,
+            repoId,
+            sha)
+        .stream()
+        .findFirst();
+  }
+
+  public List<RetrievedCodeChunk> nearest(Generation generation, float[] query, int k) {
+    return nearestBound(
+        generation.projectId(), generation.repoId(), query, k, maxCosineDistance, generation);
+  }
+
+  private List<RetrievedCodeChunk> nearestBound(
+      String projectId,
+      String repoId,
+      float[] query,
+      int k,
+      double maxDistance,
+      Generation generation) {
     double ceiling = Math.max(0.0, Math.min(2.0, maxDistance));
-    return rawNearest(projectId, repoId, query, k).stream()
+    return rawNearest(projectId, repoId, query, k, generation).stream()
         .filter(hit -> Double.isFinite(hit.distance()) && hit.distance() <= ceiling)
         .toList();
   }
 
   private List<RetrievedCodeChunk> rawNearest(
-      String projectId, String repoId, float[] query, int k) {
+      String projectId, String repoId, float[] query, int k, Generation generation) {
     StringBuilder sql =
         new StringBuilder(
             "SELECT repo_id, repo_full_name, file_path, chunk_index, content, token_count,"
@@ -136,7 +170,18 @@ public class CodeChunkStore {
       sql.append(" AND repo_id = ?");
       params.add(repoId);
     }
-    sql.append(" ORDER BY distance ASC LIMIT ?");
+    // One MVCC snapshot binds visible chunks to a completed generation.
+    sql.append(
+        " AND EXISTS (SELECT FROM project_code_index_state s WHERE"
+            + " s.project_id=project_code_chunk.project_id AND"
+            + " s.repo_id::text=project_code_chunk.repo_id AND s.status='READY' AND"
+            + " s.coverage_percent=100");
+    if (generation != null) {
+      sql.append(" AND s.source_sha=? AND s.lease_token=?");
+      params.add(generation.sha());
+      params.add(generation.token());
+    }
+    sql.append(") ORDER BY distance ASC LIMIT ?");
     params.add(k);
     return jdbc.query(
         sql.toString(),
@@ -167,13 +212,15 @@ public class CodeChunkStore {
   }
 
   /** Delete one removed/no-longer-indexable file under the same fencing contract. */
+  @Transactional
   public boolean deleteFile(CodeIndexStateStore.Lease lease, String filePath) {
+    assertLease(lease);
     int deleted =
         jdbc.update(
             "DELETE FROM project_code_chunk c WHERE c.project_id=? AND c.repo_id=? AND"
                 + " c.file_path=? AND EXISTS (SELECT 1 FROM project_code_index_state s WHERE"
                 + " s.project_id=? AND s.repo_id=? AND s.status='INDEXING' AND s.lease_owner=? AND"
-                + " s.lease_token=? AND s.lease_expires_at>NOW())",
+                + " s.lease_token=? AND s.lease_expires_at>clock_timestamp())",
             lease.projectId(),
             lease.repoId().toString(),
             filePath,
@@ -181,9 +228,7 @@ public class CodeChunkStore {
             lease.repoId(),
             lease.owner(),
             lease.fencingToken());
-    if (deleted == 0) {
-      assertLease(lease); // zero chunks is fine; an invalid fence is not
-    }
+    assertLease(lease);
     return deleted > 0;
   }
 
@@ -210,14 +255,15 @@ public class CodeChunkStore {
   private void assertLease(CodeIndexStateStore.Lease lease) {
     Integer current =
         jdbc.queryForObject(
-            "SELECT COUNT(*) FROM project_code_index_state WHERE project_id=? AND repo_id=?"
-                + " AND status='INDEXING' AND lease_owner=? AND lease_token=?"
-                + " AND lease_expires_at>NOW()",
+            "SELECT COUNT(*) FROM (SELECT 1 FROM project_code_index_state WHERE project_id=? AND"
+                + " repo_id=? AND status='INDEXING' AND lease_owner=? AND lease_token=? AND"
+                + " lease_expires_at>clock_timestamp() AND source_sha=? FOR UPDATE) locked",
             Integer.class,
             lease.projectId(),
             lease.repoId(),
             lease.owner(),
-            lease.fencingToken());
+            lease.fencingToken(),
+            lease.sourceSha());
     if (current == null || current != 1) throw new LeaseLostException();
   }
 

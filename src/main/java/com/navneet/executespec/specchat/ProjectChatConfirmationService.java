@@ -51,7 +51,7 @@ public class ProjectChatConfirmationService {
             ChatToolPolicy.Capability.PROJECT_ANALYSE,
             ChatToolPolicy.Capability.SPEND_AI,
             ChatToolPolicy.Capability.WRITE_REPO),
-        new LlmExecutionBudget(null, null, 1_000_000L, BigDecimal.valueOf(10), 64)),
+        com.navneet.executespec.codeintel.ArchitectureBudget.CONFIRMED_V1.limits()),
     GENERATE_PROJECT_DOC(
         "ProjectDocGeneratorService",
         "generate_project_doc",

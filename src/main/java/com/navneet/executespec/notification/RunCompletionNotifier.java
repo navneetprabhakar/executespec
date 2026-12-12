@@ -226,20 +226,10 @@ public class RunCompletionNotifier {
   public void onQuotaWarning(QuotaEvent.QuotaWarning event) {
     try {
       String monthKey = java.time.YearMonth.now().toString(); // e.g. 2026-04
-      String type = "QUOTA_WARNING_" + monthKey;
+
       // Scope link to org when present so ORG_ADMINs and members each get their own
       // notification; otherwise user-scoped.
       String link = event.orgId() != null ? "/billing?org=" + event.orgId() : "/billing";
-
-      // Per-user dedupe — key includes userId via the existence check path.
-      // Since InAppNotificationService.create is user-scoped and
-      // existsByLinkAndType is global, we embed userId in the type suffix to
-      // get per-user one-shot behaviour without changing the repository API.
-      String dedupType = type + ":" + event.userId();
-      if (notificationRepository.existsByLinkAndType(link, dedupType)) {
-        log.debug("[User {}] Skipping duplicate quota-warning notification", event.userId());
-        return;
-      }
 
       String title = "Approaching run limit — " + event.percentUsed() + "% used";
       String body =
@@ -249,7 +239,8 @@ public class RunCompletionNotifier {
               + event.limit()
               + " runs this cycle. Upgrade your plan or buy a top-up to keep building.";
 
-      notificationService.create(event.userId(), dedupType, title, body, link);
+      if (notificationRepository.createQuotaWarning(event.userId(), title, body, link, monthKey)
+          == 0) return;
       log.debug(
           "[User {}] Created quota-warning notification at {}% ({}/{})",
           event.userId(), event.percentUsed(), event.current(), event.limit());

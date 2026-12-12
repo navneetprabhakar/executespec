@@ -158,7 +158,6 @@ public class PrRefreshService {
           rec.setUpdatedAt(Instant.now());
           if (next == PullRequestRecord.Status.MERGED) rec.setMergedAt(Instant.now());
           if (next == PullRequestRecord.Status.CLOSED) rec.setClosedAt(Instant.now());
-          updated++;
         }
 
         // 2026-05-11 (V186) — CI rollup poll. Only OPEN PRs need a check (merged
@@ -167,6 +166,7 @@ public class PrRefreshService {
         // signal, not a stale main-branch result. Failure / pending / success
         // persisted via setters; ciChecked_at always bumped on a successful poll
         // so the UI can render "as of …" even when nothing changed.
+        boolean failing = false;
         if (next == PullRequestRecord.Status.OPEN
             && snap.headSha() != null
             && !snap.headSha().isBlank()) {
@@ -185,7 +185,7 @@ public class PrRefreshService {
             // Always stamp ciCheckedAt on a successful poll, so the dashboard
             // can show "as of 2 min ago" even when nothing about CI changed.
             rec.setCiCheckedAt(Instant.now());
-            if (mapped == PullRequestRecord.CiCheckStatus.FAILURE) ciFailing++;
+            failing = mapped == PullRequestRecord.CiCheckStatus.FAILURE;
           } catch (Exception ciEx) {
             // CI rollup is best-effort; never fail the whole sweep over a single
             // check-runs poll glitch.
@@ -200,6 +200,8 @@ public class PrRefreshService {
         // Persist once after both state + ci updates so a single save catches both.
         if (stateChanged || rec.getCiCheckedAt() != null) {
           prRepo.save(rec);
+          if (stateChanged) updated++;
+          if (failing) ciFailing++;
         }
 
         // 2026-08-05 — emit the PR lifecycle transition to the project activity feed, guarded on

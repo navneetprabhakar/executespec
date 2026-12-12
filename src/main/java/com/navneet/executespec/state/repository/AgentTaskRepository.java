@@ -87,6 +87,38 @@ public interface AgentTaskRepository extends JpaRepository<AgentTask, String> {
       @Param("action") String action,
       @Param("postReview") boolean postReview);
 
+  @Modifying
+  @org.springframework.transaction.annotation.Transactional
+  @Query(
+      "UPDATE AgentTask t SET t.provider = :provider, t.model = :model, t.routingTier = :tier,"
+          + " t.routingTaskCategory = :category, t.routingSource = :source WHERE t.taskId = :taskId"
+          + " AND t.runId = :runId AND COALESCE(t.recoveryAttempt, 0) = :recovery"
+          + " AND t.status NOT IN ('CANCELLED','ABORTED')")
+  int updateInitialRoute(
+      @Param("taskId") String taskId,
+      @Param("runId") String runId,
+      @Param("recovery") int recovery,
+      @Param("provider") String provider,
+      @Param("model") String model,
+      @Param("tier") String tier,
+      @Param("category") String category,
+      @Param("source") String source);
+
+  /** Appends or unwinds only the exact unstarted approval's history; never merges task state. */
+  @Modifying
+  @org.springframework.transaction.annotation.Transactional
+  @Query(
+      "UPDATE AgentTask t SET t.continuationActionsJson = :replacement WHERE t.taskId = :taskId AND"
+          + " t.continuationApprovalId = :approvalId AND t.continuationApprovalProposalDigest ="
+          + " :digest AND t.continuationApprovalStatus IN ('CLAIMED','QUEUED') AND"
+          + " t.continuationActionsJson IS NOT DISTINCT FROM :expected")
+  int replaceClaimedContinuationHistory(
+      @Param("taskId") String taskId,
+      @Param("approvalId") String approvalId,
+      @Param("digest") String digest,
+      @Param("expected") String expected,
+      @Param("replacement") String replacement);
+
   @Modifying(clearAutomatically = true, flushAutomatically = true)
   @org.springframework.transaction.annotation.Transactional
   @Query(

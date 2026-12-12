@@ -469,3 +469,44 @@ Before/after evidence for the pass lives outside the repo in `ux-gallery/` (92 p
 d3, framer-motion, qrcode.react, recharts, and @types/d3 dependencies are removed after an import
 inventory; no active route or shared primitive imports them. Generated audit/result captures are
 local artifacts rather than application sources.
+
+## Session and action ownership repairs (2026-12-10)
+
+`lib/authSession.ts` owns the identity epoch and access-token writes. `api/transport.refreshSession`
+is the shared cookie-refresh flight for API retry, auth hydration and OAuth callback. Rotation does
+not change actor identity; login, logout, clear and adoption invalidate older work. Preserve the
+unconfirmed-logout marker and transient-failure distinction. Async permissions/hydration must
+check their initiating epoch before publishing. `useSessionGeneration` supplies React boundaries;
+run/SSE caches clear and live SSE effects stop when the identity changes. Browser-managed cookie
+response ordering and cross-tab coordination still need separate qualification.
+
+JSON/text requests use one deadline through headers, body, refresh wait and retry. Ambiguous
+post-dispatch failures retain the original hashed mutation intent/key, including cancellation and
+invalid response JSON. A session change while hashing prevents dispatch. This deadline does not
+apply to dedicated long-lived agent streams; do not add implicit fresh-key retries.
+
+Result, project compose/settings and PR inbox state is owned by an immutable actor/resource
+component key. Navigation invalidates cached evidence and pending consent. `ide/InlineRunDiff.tsx` owns inline agent diff state and proposals. Its
+ownership also includes the accepted workspace generation when available; Content/copy uses the
+bounded head body, not interleaved diff rows. Legacy/PATCH workspace identity is not fabricated.
+Project compose requires successfully loaded repository scope before submission. Empty loaded
+scope retains existing seed-only semantics. Paused runs retain result-owned recovery controls.
+Only explicit PASSED acceptance outcomes count as passed. Filename icon factories use own-key
+lookups so ordinary repository names cannot select inherited object properties.
+
+Validation and remaining review findings are recorded in the local root repair reports. These
+changes preserve endpoint bodies, idempotency headers, approval/publication gates and both workflows;
+passing unit/jsdom checks do not claim live-provider or browser acceptance.
+
+## Actor storage and result evidence
+
+Actor-owned drafts, project handoffs and hidden-decision preferences use versioned keys partitioned
+by user and organization. Legacy unowned keys are not adopted. Session identity changes remount
+agent/decision surfaces and clear transient UI content while preserving appearance preferences;
+token rotation preserves identity. Backend access checks remain authoritative.
+
+Result reconciliation invalidates pending confirmation and cached/lazy evidence before refetching.
+Mutations share a synchronous latch, and rebuilding a settled preview restarts polling. Stale or
+explicitly mismatched-generation validation reports cannot supply current scores/artifact totals.
+Absent build/cost evidence remains unknown; explicit zero remains measured zero. Legacy reports
+without freshness bindings retain compatibility and are not claimed to prove exact generations.

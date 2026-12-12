@@ -588,6 +588,7 @@ public class SolutionExecutionService {
     boolean alreadyTerminal =
         "ABORTED".equals(currentStatus)
             || "CANCELLED".equals(currentStatus)
+            || "PARTIAL".equals(currentStatus)
             || "COMPLETE".equals(currentStatus)
             || "FAILED".equals(currentStatus);
 
@@ -615,20 +616,13 @@ public class SolutionExecutionService {
     // (executeApprovedPlan dispatches each layer in parallel). The
     // mutator re-checks the terminal-state guard so an abort that
     // landed between findById and save still wins.
-    runCas.casUpdate(
-        run.getId(),
-        r -> {
-          String s = r.getStatus() == null ? "" : r.getStatus().toUpperCase();
-          if ("ABORTED".equals(s)
-              || "CANCELLED".equals(s)
-              || "COMPLETE".equals(s)
-              || "FAILED".equals(s)) {
-            return; // honour the terminal write that beat us here
-          }
-          r.setStatus("PAUSED");
-        });
+    boolean paused =
+        runCas.casUpdateIf(
+            run.getId(),
+            current -> "EXECUTING".equals(current.getStatus()) && current.getDeletedAt() == null,
+            current -> current.setStatus("PAUSED"));
     emit(run.getId(), ExecutionEventTypes.EXEC_SOLUTION_FAILED, solution.getId());
-    emit(run.getId(), ExecutionEventTypes.EXEC_PAUSED_FOR_DECISION, solution.getId());
+    if (paused) emit(run.getId(), ExecutionEventTypes.EXEC_PAUSED_FOR_DECISION, solution.getId());
   }
 
   /**
@@ -808,13 +802,20 @@ public class SolutionExecutionService {
     // (processDecision / signalManualFixDone) passes a `run` reference
     // they loaded from the DB before applying their own JIRA sync calls;
     // by the time this resume hits, @Version may have moved on.
-    runCas.casUpdate(run.getId(), r -> r.setStatus("EXECUTING"));
-    emit(run.getId(), ExecutionEventTypes.EXEC_RESUMED, null);
+    boolean won =
+        runCas.casUpdateIf(
+            run.getId(),
+            r -> r.getDeletedAt() == null && "PAUSED".equals(r.getStatus()),
+            r -> r.setStatus("EXECUTING"));
+    if (won) emit(run.getId(), ExecutionEventTypes.EXEC_RESUMED, null);
   }
 
   private void emit(String executionRunId, String type, String payload) {
-    broadcaster.emit(
-        "exec:" + executionRunId, new RunEvent(type, executionRunId, payload, null, Instant.now()));
+    ExecutionRunCasUpdater.afterCommit(
+        () ->
+            broadcaster.emit(
+                "exec:" + executionRunId,
+                new RunEvent(type, executionRunId, payload, null, Instant.now())));
   }
 
   private void recordAttemptTerminal(

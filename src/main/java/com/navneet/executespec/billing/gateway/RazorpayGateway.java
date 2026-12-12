@@ -95,8 +95,12 @@ public class RazorpayGateway implements BillingGateway {
    */
   public String refundPartial(
       String paymentId, long amountPaise, String reason, String idempotencyKey) {
-    var notes = java.util.Map.of("reason", reason);
+    var notes =
+        idempotencyKey == null
+            ? java.util.Map.of("reason", reason)
+            : java.util.Map.of("reason", reason, "obligation", idempotencyKey);
     JsonNode result = client.createRefund(paymentId, amountPaise, notes, idempotencyKey);
+    if (idempotencyKey != null) return confirmed(result, paymentId, amountPaise, idempotencyKey);
     String refundId = result.has("id") ? result.get("id").asText() : null;
     log.info(
         "Razorpay partial refund issued: paymentId={}, amount={} paise, refundId={}",
@@ -106,26 +110,27 @@ public class RazorpayGateway implements BillingGateway {
     return refundId;
   }
 
-  /**
-   * The id of a non-failed refund already issued against {@code paymentId} for exactly {@code
-   * amountPaise}, or {@code null} when none exists. The obligation drainer calls this BEFORE
-   * re-issuing a failed refund: a payment that already carries a matching refund must never be
-   * refunded again, even if the first attempt's local bookkeeping failed.
-   */
-  public String findExistingRefundId(String paymentId, long amountPaise) {
+  private static String confirmed(JsonNode refund, String payment, long amount, String key) {
+    if (refund == null
+        || !payment.equals(refund.path("payment_id").asText())
+        || !refund.path("amount").isIntegralNumber()
+        || !refund.path("amount").canConvertToLong()
+        || amount != refund.path("amount").longValue()
+        || !"INR".equals(refund.path("currency").asText())
+        || !key.equals(refund.path("notes").path("obligation").asText())
+        || !"processed".equals(refund.path("status").asText())
+        || refund.path("id").asText("").isBlank())
+      throw new IllegalStateException("Refund settlement unconfirmed");
+    return refund.path("id").asText();
+  }
+
+  public String findExistingRefundId(String paymentId, long amountPaise, String key) {
     JsonNode refunds = client.fetchPaymentRefunds(paymentId);
-    JsonNode items = refunds != null ? refunds.get("items") : null;
-    if (items == null || !items.isArray()) {
-      return null;
-    }
-    for (JsonNode refund : items) {
-      long refundAmount = refund.has("amount") ? refund.get("amount").asLong(-1) : -1;
-      String status = refund.has("status") ? refund.get("status").asText() : null;
-      // Razorpay refund statuses: created / pending / processed / failed. Only a "failed" refund
-      // did not move money, so any other status for the matching amount counts as already-refunded.
-      if (refundAmount == amountPaise && !"failed".equalsIgnoreCase(status)) {
-        return refund.has("id") ? refund.get("id").asText() : null;
-      }
+    if (refunds == null || !refunds.path("items").isArray())
+      throw new IllegalStateException("Refund lookup unavailable");
+    for (JsonNode item : refunds.path("items")) {
+      if (key.equals(item.path("notes").path("obligation").asText()))
+        return confirmed(item, paymentId, amountPaise, key);
     }
     return null;
   }

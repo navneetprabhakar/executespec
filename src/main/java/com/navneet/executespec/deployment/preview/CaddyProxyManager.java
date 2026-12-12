@@ -21,8 +21,8 @@ import lombok.extern.slf4j.Slf4j;
  * when deployed on a server with Caddy (preview.proxy.enabled=true).
  *
  * <p>Caddy JSON config has a single server "srv0" on :443 with a Cloudflare Origin Certificate (no
- * ACME). This manager prepends preview routes (preview-{shortId}.executespec.ai → localhost:{port})
- * before the catch-all dev.executespec.ai route.
+ * ACME). This manager prepends preview routes (preview-{capability}.executespec.ai →
+ * localhost:{port}) before the catch-all dev.executespec.ai route.
  *
  * <p>Each route gets a unique {@code @id} for removal via {@code DELETE /id/{routeId}}.
  */
@@ -40,6 +40,8 @@ public class CaddyProxyManager {
   private static final Duration TIMEOUT = Duration.ofSeconds(5);
 
   private final PreviewProperties props;
+  private final PreviewPortPool ports;
+  private final java.util.Set<String> pendingRemoval = ConcurrentHashMap.newKeySet();
   private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
 
   /** Tracks route IDs for cleanup. runId → Caddy route @id. */
@@ -70,12 +72,14 @@ public class CaddyProxyManager {
   }
 
   /**
-   * Add a reverse proxy route: preview-{shortId}.{previewDomain} → localhost:{port}. The route is
-   * prepended (index 0) so it takes priority over the catch-all route.
+   * Add a reverse proxy route: preview-{capability}.{previewDomain} → localhost:{port}. The route
+   * is prepended (index 0) so it takes priority over the catch-all route.
    */
-  public void addRoute(String runId, int port) {
-    String shortId = runId.length() > 8 ? runId.substring(0, 8) : runId;
-    String routeId = "preview-" + shortId;
+  public synchronized void addRoute(String runId, int port) {
+    if (ports.getPort(runId) != port || port <= 0 || routeIds.containsKey(runId))
+      throw new PreviewException("Preview route is unavailable");
+    String routeId = "preview-" + ports.hostLabel(runId);
+    routeIds.put(runId, routeId);
     String host = routeId + "." + props.getPreviewDomain();
 
     // Caddy JSON route — prepend at index 0 to take priority over catch-all
@@ -108,7 +112,7 @@ public class CaddyProxyManager {
           httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
       if (response.statusCode() >= 200 && response.statusCode() < 300) {
-        routeIds.put(runId, routeId);
+
         log.info("Caddy route added: {} → localhost:{}", host, port);
       } else {
         throw new PreviewException(
@@ -129,13 +133,14 @@ public class CaddyProxyManager {
   }
 
   /** Remove the reverse proxy route for a run. */
-  public void removeRoute(String runId) {
-    String routeId = routeIds.remove(runId);
+  public synchronized void removeRoute(String runId) {
+    String routeId = routeIds.get(runId);
     if (routeId == null) {
       log.debug("No Caddy route to remove for run {}", runId);
       return;
     }
 
+    pendingRemoval.add(runId);
     try {
       HttpRequest request =
           HttpRequest.newBuilder()
@@ -147,7 +152,10 @@ public class CaddyProxyManager {
       HttpResponse<String> response =
           httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
-      if (response.statusCode() >= 200 && response.statusCode() < 300) {
+      if (response.statusCode() == 404
+          || (response.statusCode() >= 200 && response.statusCode() < 300)) {
+        routeIds.remove(runId, routeId);
+        pendingRemoval.remove(runId);
         log.info("Caddy route removed for run {} (id={})", runId, routeId);
       } else {
         log.warn(
@@ -164,7 +172,21 @@ public class CaddyProxyManager {
 
   /** Build the preview URL for a given run. */
   public String buildUrl(String runId) {
-    String shortId = runId.length() > 8 ? runId.substring(0, 8) : runId;
-    return "https://preview-" + shortId + "." + props.getPreviewDomain();
+    var id = routeIds.get(runId);
+    if (id == null || pendingRemoval.contains(runId))
+      throw new PreviewException("Missing preview route");
+    return "https://" + id + "." + props.getPreviewDomain();
+  }
+
+  boolean pending(String runId) {
+    return pendingRemoval.contains(runId);
+  }
+
+  @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 60000)
+  public synchronized void retryPending() {
+    for (String id : java.util.Set.copyOf(pendingRemoval)) {
+      removeRoute(id);
+      if (!pending(id)) ports.release(id);
+    }
   }
 }

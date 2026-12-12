@@ -182,23 +182,35 @@ class LlmAttemptUsageMigrationIntegrationTest {
              5, 2, 1, 0, 1, 0.05, 1, 1, 'FULL', 'FULL')
           """);
 
+      assertThat(upgrade.migrate().migrationsExecuted).isZero();
+      // Keep the historical upgrade check above. Today's reader needs the current schema.
+      flyway(dataSource, schema, null).migrate();
       LlmUsageAuditService reporting = new LlmUsageAuditService(jdbc);
-      var report =
-          reporting.report(
-              LlmUsageAuditQuery.of(
-                  "org-usage",
-                  java.time.LocalDate.now(java.time.ZoneOffset.UTC).minusDays(1),
-                  java.time.LocalDate.now(java.time.ZoneOffset.UTC).plusDays(1),
-                  "UTC",
-                  0,
-                  100));
+      var query =
+          LlmUsageAuditQuery.of(
+              "org-usage",
+              java.time.LocalDate.now(java.time.ZoneOffset.UTC).minusDays(1),
+              java.time.LocalDate.now(java.time.ZoneOffset.UTC).plusDays(1),
+              "UTC",
+              0,
+              100);
+      // Matching legacy amounts alone do not prove a managed-event association.
+      assertThat(reporting.report(query).reconciliation().managedAiEvents().status())
+          .isEqualTo("COVERAGE_INCOMPLETE_OR_NOT_MANAGED");
+      assertThat(
+              jdbc.update(
+                  "UPDATE managed_ai_usage_event SET usage_event_id='usage-session'"
+                      + " WHERE id='managed-usage' AND usage_event_id IS NULL"))
+          .isOne();
+      var report = reporting.report(query);
       assertThat(report.totals().attempts()).isEqualTo(3);
       assertThat(report.totals().knownCostUsdLowerBound()).isEqualByComparingTo("0.30");
       assertThat(report.totals().unknownCostAttempts()).isOne();
       assertThat(report.attempts())
           .anyMatch(
               attempt ->
-                  "usage-failed".equals(attempt.id())
+                  "legacy:usage-failed".equals(attempt.id())
+                      && attempt.id().equals(attempt.physicalAttemptId())
                       && attempt.knownCostUsd() == null
                       && "UNKNOWN_PROVIDER_NOT_REPORTED".equals(attempt.costStatus()));
       assertThat(report.rollups())
@@ -221,7 +233,6 @@ class LlmAttemptUsageMigrationIntegrationTest {
                       VALUES ('usage-invalid', 'run-usage', 'UNKNOWN', 1, 0)
                       """))
           .isInstanceOf(DataIntegrityViolationException.class);
-      assertThat(upgrade.migrate().migrationsExecuted).isZero();
     } finally {
       jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
     }

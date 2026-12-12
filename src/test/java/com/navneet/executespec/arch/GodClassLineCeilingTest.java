@@ -50,7 +50,7 @@ class GodClassLineCeilingTest {
     // Lowered 2026-07-22 (P1 audit-remediation): SequentialExecutor shed the legacy cross-provider
     // retry lane (RR-269) and WorkerAgent extracted helpers into ContinuationEscalationBudget /
     // WorkerAgentSupport. The ratchet only moves DOWN — these are the new measured line counts.
-    ceilings.put("src/main/java/com/navneet/executespec/harness/SequentialExecutor.java", 4693);
+    ceilings.put("src/main/java/com/navneet/executespec/harness/SequentialExecutor.java", 4255);
     ceilings.put("src/main/java/com/navneet/executespec/engine/WorkerAgent.java", 3415);
     ceilings.put("frontend/src/lib/api/core.ts", 1681);
     // Lowered 2026-08-06 (chat/agent design pass): the tool-call grammar moved to
@@ -60,7 +60,7 @@ class GodClassLineCeilingTest {
     // the approval cards out of this file. An earlier revision of this branch
     // set 1547, which the file never actually reached — the ratchet must be the
     // measured size, not an aspiration, or it fails closed for everyone else.
-    ceilings.put("frontend/src/ide/agentPanels.tsx", 1617);
+    ceilings.put("frontend/src/ide/agentPanels.tsx", 1421);
     return Map.copyOf(ceilings);
   }
 

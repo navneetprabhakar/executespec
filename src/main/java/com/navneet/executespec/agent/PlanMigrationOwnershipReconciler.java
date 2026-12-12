@@ -1,5 +1,7 @@
 package com.navneet.executespec.agent;
 
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyPlan;
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyTask;
 import static com.navneet.executespec.agent.TaskExpanderAgent.safe;
 
 import java.util.ArrayList;
@@ -18,6 +20,10 @@ final class PlanMigrationOwnershipReconciler {
   private PlanMigrationOwnershipReconciler() {}
 
   static Plan reconcile(Plan plan) {
+    return reconcile(plan, null);
+  }
+
+  static Plan reconcile(Plan plan, java.nio.file.Path workspace) {
     if (plan == null || plan.tasks() == null || plan.tasks().isEmpty()) return plan;
     // Migration ownership is derived from concrete model ownership. Close explicit cross-task
     // scope bindings here as well as in the outer normalizer so a reassigned model can never be
@@ -37,13 +43,15 @@ final class PlanMigrationOwnershipReconciler {
             || requirements.contains("alembic")
             || requirements.matches("(?s).*\\bmust\\s+migrate\\b.*");
     if (!requiresMigration) return plan;
+    if (requirements.matches("(?s).*\\b(?:flyway|liquibase|prisma|django)\\b.*")
+        && !requirements.contains("alembic")) return plan;
 
     PlannedTask consolidatedOwner = PlanSafetyMigrationSupport.consolidatedMigrationOwner(plan);
     boolean explicitlyConsolidated =
         PlanSafetyMigrationSupport.hasExplicitConsolidatedOwnership(consolidatedOwner);
     if (PlanSafetyMigrationSupport.requiresConsolidatedMigration(plan)
         && (explicitlyConsolidated || !hasCrossTaskModelReassignment(plan))) {
-      return reconcileConsolidatedMigration(plan);
+      return reconcileConsolidatedMigration(plan, workspace);
     }
 
     List<PlannedTask> withIdempotencyOwner = new ArrayList<>(plan.tasks());
@@ -78,7 +86,9 @@ final class PlanMigrationOwnershipReconciler {
       List<String> migrations =
           files.stream().filter(PlanSafetyMigrationSupport::isVersionMigrationPath).toList();
       if (!models.isEmpty() && migrations.isEmpty()) {
-        revision++;
+        revision =
+            Math.incrementExact(
+                Math.max(revision, AlembicRevisionInventory.maximum(workspace, versionsPrefix)));
         String slug =
             models.stream()
                 .map(PlanMigrationOwnershipReconciler::basename)
@@ -101,7 +111,9 @@ final class PlanMigrationOwnershipReconciler {
           String binding =
               "MIGRATION SCOPE CONTRACT (binding and superseding broad initial-schema wording): "
                   + String.join(", ", migrations)
-                  + " creates and downgrades only the tables/constraints for this task's owned"
+                  + (PlanSafetyMigrationSupport.forwardOnly(plan)
+                      ? " creates only the forward-only schema for this task's owned"
+                      : " creates and downgrades only the tables/constraints for this task's owned")
                   + " models "
                   + models
                   + "; sibling-owned models are forbidden from this revision.";
@@ -113,10 +125,10 @@ final class PlanMigrationOwnershipReconciler {
     return copyPlan(ownerPlan, tasks);
   }
 
-  private static Plan reconcileConsolidatedMigration(Plan plan) {
+  private static Plan reconcileConsolidatedMigration(Plan plan, java.nio.file.Path workspace) {
     PlannedTask owner = PlanSafetyMigrationSupport.consolidatedMigrationOwner(plan);
     if (owner == null) return plan;
-    String migrationPath = PlanSafetyMigrationSupport.consolidatedMigrationPath(plan);
+    String migrationPath = PlanSafetyMigrationSupport.consolidatedMigrationPath(plan, workspace);
     String ownerReference = PlanSafetyMigrationSupport.consolidatedMigrationOwnerReference(plan);
     List<PlannedTask> tasks = new ArrayList<>(plan.tasks().size());
     for (PlannedTask task : plan.tasks()) {
@@ -140,16 +152,20 @@ final class PlanMigrationOwnershipReconciler {
       List<String> constraints =
           new ArrayList<>(
               task.hardConstraints() == null ? List.<String>of() : task.hardConstraints());
-      constraints.removeIf(PlanMigrationOwnershipReconciler::isMigrationDirectionConstraint);
+      boolean forwardOnly = PlanSafetyMigrationSupport.forwardOnly(plan);
+      if (!forwardOnly)
+        constraints.removeIf(PlanMigrationOwnershipReconciler::isMigrationDirectionConstraint);
       if (migrationOwner) {
         description =
             PlanSafetyMigrationSupport.normalizeOwnershipDescription(
-                description, true, migrationPath, ownerReference);
+                description, true, migrationPath, ownerReference, forwardOnly);
         String binding =
-            "Own the single consolidated initial migration at "
-                + migrationPath
-                + "; its upgrade creates every required table and constraint exactly once and its"
-                + " downgrade removes them in reverse dependency order.";
+            forwardOnly
+                ? "Own the single forward-only migration at " + migrationPath
+                : "Own the single consolidated initial migration at "
+                    + migrationPath
+                    + "; its upgrade creates every required table and constraint exactly once and"
+                    + " its downgrade removes them in reverse dependency order.";
         constraints.add(binding);
       } else if (mentionsMigration) {
         description =
@@ -204,7 +220,8 @@ final class PlanMigrationOwnershipReconciler {
   private static boolean isConcreteModelPath(String rawPath) {
     String path = safe(rawPath).replace('\\', '/').toLowerCase(Locale.ROOT);
     if (path.endsWith("/models.py")) return true;
-    return path.contains("/models/")
+    return path.endsWith(".py")
+        && path.contains("/models/")
         && !path.endsWith("/models/__init__.py")
         && !path.endsWith("/models/base.py");
   }
@@ -220,11 +237,12 @@ final class PlanMigrationOwnershipReconciler {
         || normalized.contains("downgrade");
   }
 
-  private static String versionsPrefix(Plan plan) {
+  static String versionsPrefix(Plan plan) {
     for (PlannedTask task : plan.tasks()) {
       if (task == null) continue;
       for (String rawPath : safeFiles(task)) {
         String path = safe(rawPath).replace('\\', '/');
+        if (path.startsWith("alembic/versions/")) return "alembic/versions/";
         int marker = path.toLowerCase(Locale.ROOT).indexOf("/alembic/versions/");
         if (marker >= 0) return path.substring(0, marker + "/alembic/versions/".length());
       }
@@ -267,35 +285,5 @@ final class PlanMigrationOwnershipReconciler {
                 + " migration(?: or any future domain table)?\\.?",
             "")
         .strip();
-  }
-
-  private static PlannedTask copyTask(
-      PlannedTask source, String description, List<String> files, List<String> constraints) {
-    return PlannedTask.builder()
-        .id(source.id())
-        .title(source.title())
-        .description(description)
-        .complexity(source.complexity())
-        .touchesFiles(files)
-        .requiredArtifacts(source.requiredArtifacts())
-        .dependsOn(source.dependsOn())
-        .hardConstraints(constraints == null ? List.of() : constraints)
-        .meetsRequirements(source.meetsRequirements())
-        .taskType(source.taskType())
-        .build();
-  }
-
-  private static Plan copyPlan(Plan source, List<PlannedTask> tasks) {
-    return Plan.builder()
-        .planTitle(source.planTitle())
-        .planSummary(source.planSummary())
-        .projectType(source.projectType())
-        .buildCommand(source.buildCommand())
-        .smokeTestStrategy(source.smokeTestStrategy())
-        .runtimeSurface(source.runtimeSurface())
-        .tasks(tasks)
-        .classification(source.classification())
-        .requirements(source.requirements())
-        .build();
   }
 }

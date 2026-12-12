@@ -187,7 +187,7 @@ class PlanGateAdmissionPersistenceIntegrationTest extends PostgresIntegrationBas
                         + " binding_mode='ENFORCED' WHERE gate_key=?",
                     gateKey))
         .isInstanceOf(DataAccessException.class)
-        .hasMessageContaining("exact READY zero-blocker RequirementIR");
+        .hasMessageContaining("exact RequirementIR");
 
     jdbc.update(
         "UPDATE gate_record SET status='REJECTED', resolved_at=NOW() WHERE gate_key=?", gateKey);
@@ -317,8 +317,8 @@ class PlanGateAdmissionPersistenceIntegrationTest extends PostgresIntegrationBas
   private void insertRun(String runId, String status) {
     jdbc.update(
         "INSERT INTO pipeline_run"
-            + " (run_id,status,started_at,plan_json,org_id,created_by_user_id)"
-            + " VALUES (?,?,?,?,?,?)",
+            + " (run_id,status,started_at,plan_json,org_id,created_by_user_id,build_protocol_version)"
+            + " VALUES (?,?,?,?,?,?,'SHARED_KERNEL_V2')",
         runId,
         status,
         Timestamp.from(Instant.now()),

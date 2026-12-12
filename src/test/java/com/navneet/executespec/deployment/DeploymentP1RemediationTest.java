@@ -35,6 +35,23 @@ class DeploymentP1RemediationTest {
   // ---- RR-689 — real credential values from .env.example must never become display defaults ----
 
   @Test
+  void springDefaultsUseTheSameSanitizer(@TempDir Path root) throws Exception {
+    var resources = Files.createDirectories(root.resolve("src/main/resources"));
+    Files.writeString(
+        resources.resolve("application.properties"),
+        "pass=${APP_PASSWORD:synthetic}\ntitle=${APP_TITLE:Example}\n");
+    var vars = new EnvVarDetector().detect(root);
+    assertThat(vars)
+        .filteredOn(v -> v.name().equals("APP_PASSWORD"))
+        .singleElement()
+        .satisfies(v -> assertThat(v.defaultValue()).isNull());
+    assertThat(vars)
+        .filteredOn(v -> v.name().equals("APP_TITLE"))
+        .singleElement()
+        .satisfies(v -> assertThat(v.defaultValue()).isEqualTo("Example"));
+  }
+
+  @Test
   void secretClassifiedVarNeverExposesItsExampleValue(@TempDir Path root) throws Exception {
     Path ws = Files.createDirectory(root.resolve("ws"));
     Files.writeString(
@@ -159,6 +176,11 @@ class DeploymentP1RemediationTest {
     CloudRunClient cloudRun = mock(CloudRunClient.class);
     Deployment d = new Deployment();
     d.setId("dep-1");
+    d.setRevisionName("old");
+    d.setStatus(Deployment.DeployStatus.LIVE);
+    when(repo.findByServiceNameAndGcpProjectAndGcpRegion("demo-run-1", null, null))
+        .thenReturn(java.util.List.of(d));
+    when(cloudRun.servingRevision("demo-run-1")).thenReturn(Optional.of("old"));
     d.setRunId("run-1");
     d.setVersionTag("v1");
     d.setServiceName("demo-run-1");
@@ -172,17 +194,86 @@ class DeploymentP1RemediationTest {
 
     assertThatThrownBy(() -> service.deleteDeployment("dep-1"))
         .isInstanceOf(DeploymentService.DeploymentCleanupException.class);
-    // The row is marked FAILED for retry — not silently marked deleted.
-    assertThat(d.getStatus()).isEqualTo(Deployment.DeployStatus.FAILED);
+    verify(cloudRun).deleteService("demo-run-1");
+    assertThat(d.getStatus()).isEqualTo(Deployment.DeployStatus.CLEANING_UP);
   }
 
-  // The delete-failure path exercises only deploymentRepo + cloudRun; the remaining constructor
-  // deps
-  // are unused here (DeploymentProperties/AgentProperties are final and unmockable), so pass null.
+  @Test
+  void oldVersionSkipsSharedServiceAndRetriesOnlyFailedImage() throws Exception {
+    var repo = mock(DeploymentRepository.class);
+    var cloud = mock(CloudRunClient.class);
+    var old =
+        Deployment.builder()
+            .runId("run")
+            .id("old")
+            .status(Deployment.DeployStatus.LIVE)
+            .serviceName("demo-run")
+            .revisionName("r1")
+            .versionTag("v1")
+            .imageUri("img")
+            .build();
+    var current =
+        Deployment.builder()
+            .runId("run")
+            .id("new")
+            .status(Deployment.DeployStatus.LIVE)
+            .serviceName("demo-run")
+            .revisionName("r2")
+            .versionTag("v2")
+            .imageUri("img2")
+            .build();
+    when(repo.findByServiceNameAndGcpProjectAndGcpRegion("demo-run", null, null))
+        .thenReturn(java.util.List.of(old, current));
+    when(cloud.servingRevision("demo-run")).thenReturn(Optional.of("r2"));
+    org.mockito.Mockito.doThrow(new java.io.IOException("registry offline"))
+        .doNothing()
+        .when(cloud)
+        .deleteImage("img");
+    var svc = deploymentServiceWith(repo, cloud);
+    assertThat(svc.cleanupDeployment(old, "manual")).isFalse();
+    assertThat(old.isCleanupServiceSettled()).isTrue();
+    assertThat(svc.cleanupDeployment(old, "ttl_expired")).isTrue();
+    verify(cloud, never()).deleteService("demo-run");
+    verify(cloud).servingRevision("demo-run");
+    verify(cloud, org.mockito.Mockito.times(2)).deleteImage("img");
+    assertThat(old.getStatus()).isEqualTo(Deployment.DeployStatus.DELETED);
+    assertThat(current.getStatus()).isEqualTo(Deployment.DeployStatus.LIVE);
+    current.setRunId("collision");
+    assertThat(svc.cleanupDeployment(current, "manual")).isFalse();
+    verify(cloud, never()).deleteImage("img2");
+  }
+
   private static DeploymentService deploymentServiceWith(
       DeploymentRepository repo, CloudRunClient cloudRun) {
+    var registry = mock(ArtifactRegistryClient.class);
+    when(registry.fullImageUri("v1")).thenReturn("img");
+    var resources =
+        new DeploymentResources(
+            repo,
+            mock(org.springframework.jdbc.core.JdbcTemplate.class),
+            mock(jakarta.persistence.EntityManager.class),
+            new DeploymentProperties(
+                false, null, null, null, null, 0, null, null, null, null, null),
+            cloudRun,
+            registry);
     return new DeploymentService(
-        null, null, repo, null, null, null, cloudRun, null, null, null, null, null, null, null,
-        null, null, null);
+        null,
+        null,
+        repo,
+        null,
+        null,
+        null,
+        cloudRun,
+        null,
+        mock(com.navneet.executespec.sse.SseBroadcaster.class),
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        resources);
   }
 }

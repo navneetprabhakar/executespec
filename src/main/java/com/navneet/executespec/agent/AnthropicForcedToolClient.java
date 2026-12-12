@@ -31,12 +31,9 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * RL-2026-05-059 — Anthropic FORCED-tool-call salvage client.
  *
- * <p><b>Why this exists.</b> Spring AI 1.1.6's {@code AnthropicChatOptions} does not expose
- * Anthropic's {@code tool_choice}, so the {@code LlmRouter.callAnthropic} path (which uses {@code
- * AnthropicChatModel}) can never FORCE a tool call. The WorkerAgent Lever-B salvage (V224, flag
- * {@code worker.salvage-force-tool-choice.enabled}) sets {@code tool_choice="required"} to make a
- * zero-write terminal emit an actual edit — honoured by the OpenAI-wire clients, but IGNORED by
- * Anthropic, so Sonnet's no-edit runs (6/50 on the 2026-05-31 eval) survive even with the flag on.
+ * <p>Worker salvage requests a required tool call after a zero-write turn. Spring AI 1.1.8 exposes
+ * tool choice on the chat options. This path retains the existing single-turn request shape,
+ * restricted tool set, deadline and provider-start accounting.
  *
  * <p>This client bypasses {@code AnthropicChatModel} for the salvage call ONLY: it POSTs a
  * single-turn request via the low-level {@link AnthropicApi} with {@code tool_choice =

@@ -41,6 +41,30 @@ public class TaskStatusPersistenceService {
     this(taskRepo, costTracker, null);
   }
 
+  /** Post-review advice carries the same captured recovery identity as its task outcome. */
+  @Transactional
+  @Retryable(
+      retryFor = DataAccessException.class,
+      maxAttempts = 3,
+      backoff = @Backoff(delay = 100, multiplier = 2.0))
+  public Result persistContinuationDecisionJson(
+      String runId, String taskIdShort, String continuationJson, int expectedRecovery) {
+    if (runId == null || runId.length() < 8 || taskIdShort == null || expectedRecovery < 0) {
+      return Result.STALE_RECOVERY_ATTEMPT;
+    }
+    var existing = taskRepo.findByIdForUpdate(runId.substring(0, 8) + "_" + taskIdShort);
+    if (existing.isEmpty()) return Result.ROW_NOT_FOUND;
+    var task = existing.get();
+    if (!SequentialExecutor.recoveryAttemptMatches(expectedRecovery, task.getRecoveryAttempt())) {
+      return Result.STALE_RECOVERY_ATTEMPT;
+    }
+    if ("CANCELLED".equals(task.getStatus()) || "ABORTED".equals(task.getStatus()))
+      return Result.CANCELLED_WINS;
+    task.setContinuationDecisionJson(continuationJson);
+    taskRepo.saveAndFlush(task);
+    return Result.UPDATED;
+  }
+
   /**
    * RR-265 — a self-contained mapper for the continuation-action-history read/modify/write. Jackson
    * {@link ObjectMapper} is thread-safe once configured; this is a bounded internal helper, not an
@@ -227,6 +251,21 @@ public class TaskStatusPersistenceService {
       backoff = @Backoff(delay = 100, multiplier = 2.0))
   public Result persistGoalDecisionJson(
       String runId, String taskIdShort, String goalDonenessJson, String continuationDecisionJson) {
+    return persistGoalDecisionJson(
+        runId, taskIdShort, goalDonenessJson, continuationDecisionJson, 0);
+  }
+
+  @Transactional
+  @Retryable(
+      retryFor = DataAccessException.class,
+      maxAttempts = 3,
+      backoff = @Backoff(delay = 100, multiplier = 2.0))
+  public Result persistGoalDecisionJson(
+      String runId,
+      String taskIdShort,
+      String goalDonenessJson,
+      String continuationDecisionJson,
+      int expectedRecoveryAttempt) {
     if (runId == null || runId.length() < 8 || taskIdShort == null) {
       return Result.ROW_NOT_FOUND;
     }
@@ -236,6 +275,14 @@ public class TaskStatusPersistenceService {
       return Result.ROW_NOT_FOUND;
     }
     var task = existing.get();
+    if (expectedRecoveryAttempt < 0
+        || !SequentialExecutor.recoveryAttemptMatches(
+            expectedRecoveryAttempt, task.getRecoveryAttempt())) {
+      return Result.STALE_RECOVERY_ATTEMPT;
+    }
+    if ("CANCELLED".equals(task.getStatus()) || "ABORTED".equals(task.getStatus()))
+      return Result.CANCELLED_WINS;
+
     task.setGoalDonenessJson(goalDonenessJson);
     task.setContinuationDecisionJson(continuationDecisionJson);
     taskRepo.saveAndFlush(task);

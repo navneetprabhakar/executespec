@@ -1,8 +1,5 @@
 package com.navneet.executespec.deployment.preview.vm;
 
-import java.time.Instant;
-import java.util.List;
-
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -32,23 +29,17 @@ public class PreviewGarbageCollector {
 
   @Scheduled(fixedRate = 600_000) // 10 minutes
   public void collectExpired() {
-    Instant cutoff = Instant.now();
-    List<PreviewRegistry> expired =
-        registryRepo.findByStatusAndExpiresAtBeforeOrderByExpiresAtAsc(
-            "active", cutoff, PageRequest.of(0, MAX_PER_SWEEP));
-
+    var expired = registryRepo.reapable(PageRequest.of(0, MAX_PER_SWEEP));
     for (PreviewRegistry entry : expired) {
-      if (registryRepo.claimExpiredForGc(entry.getId(), cutoff) != 1) {
+      var token = java.util.UUID.randomUUID();
+      if (registryRepo.claimTeardown(entry.getId(), token, false) != 1) {
         continue;
       }
       try {
-        previewService.teardownClaimed(entry.getId());
+        previewService.teardownClaimed(entry.getId(), token);
         log.info("GC: torn down expired preview {}", entry.getId());
       } catch (Exception e) {
         log.error("GC: failed to teardown {}", entry.getId(), e);
-        entry.setStatus("failed");
-        entry.setErrorMessage("GC teardown failed: " + e.getMessage());
-        registryRepo.save(entry);
       }
     }
   }

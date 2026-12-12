@@ -113,11 +113,14 @@ public class LlmUsageTerminalOutbox {
 
   private PersistResult materialize(LlmUsageTerminalOutboxStore.Lease lease, RunStepUsage row) {
     try {
-      if (!store.materialize(lease, row)) {
+      if (!store.materializeForProjection(lease, row)) {
         throw new IllegalStateException("terminal usage recovery lease was lost");
       }
       if (tokenAttributor != null) {
         tokenAttributor.reconcileRunTotalsIfTerminal(row.getRunId());
+      }
+      if (!store.acknowledge(lease)) {
+        throw new IllegalStateException("terminal usage projection acknowledgment lease was lost");
       }
       metrics.recordLlmUsagePersistence(row.getAttemptStatus(), "outbox_materialized");
       return PersistResult.MATERIALIZED;
@@ -141,8 +144,9 @@ public class LlmUsageTerminalOutbox {
             materializationFailure.getClass().getSimpleName());
         return PersistResult.DURABLY_QUEUED;
       }
-      store.retry(lease, materializationFailure, retryDelay(lease.attempt()));
-      metrics.recordLlmUsagePersistence(row.getAttemptStatus(), "outbox_retry");
+      boolean queued = store.retry(lease, materializationFailure, retryDelay(lease.attempt()));
+      metrics.recordLlmUsagePersistence(
+          row.getAttemptStatus(), queued ? "outbox_retry" : "outbox_lease_lost");
       log.error(
           "Canonical terminal usage remains durably queued attemptId={} errorClass={}",
           lease.physicalAttemptId(),

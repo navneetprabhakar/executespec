@@ -1,3 +1,4 @@
+import {actorStorageKey} from '@/lib/actorStorage';
 import {useEffect, useMemo, useState} from 'react';
 import {Link, useNavigate, useSearchParams} from 'react-router-dom';
 import {FolderGit2, Plus, X} from 'lucide-react';
@@ -31,7 +32,8 @@ export default function IdeProjects() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const agentHandoffId = searchParams.get('agentProjectHandoff');
-  const agentHandoff = readAgentProjectHandoff(agentHandoffId);
+  const actorKey = useAuthStore((state) => actorStorageKey(state.user));
+  const agentHandoff = readAgentProjectHandoff(agentHandoffId, actorKey);
   const isSuperAdmin = useAuthStore(selectIsSuperAdmin);
   const [stats, setStats] = useState<Record<string, Dash>>({});
   // Tech-debt count keyed by project id, fetched lazily alongside the dashboard.

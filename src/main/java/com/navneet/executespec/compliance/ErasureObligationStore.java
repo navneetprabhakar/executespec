@@ -23,48 +23,56 @@ import lombok.RequiredArgsConstructor;
 public class ErasureObligationStore {
 
   private final PipelineRunRepository runRepository;
-  private final PendingErasureObligationRepository obligationRepository;
+  private final org.springframework.jdbc.core.JdbcTemplate jdbc;
 
   /** Tombstones the user's terminal runs (GDPR right-to-erasure). Returns the count tombstoned. */
-  @Transactional
+  @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
   public int softDeleteTerminal(String userId) {
     return runRepository.softDeleteTerminalByUserId(
         userId, Instant.now(), PipelineRunRepository.TERMINAL_STATUSES);
   }
 
-  /**
-   * Records (or refreshes) the durable obligation that erasure is not yet complete for this user.
-   * Idempotent per user: the first attempt inserts; a retry preserves {@code requestedAt}, bumps
-   * {@code attempts}, and updates the residual count and reason.
-   */
-  @Transactional
-  public void recordObligation(String userId, long liveRunsRemaining, String reason) {
-    Instant now = Instant.now();
-    PendingErasureObligation existing = obligationRepository.findById(userId).orElse(null);
-    if (existing == null) {
-      obligationRepository.save(
-          PendingErasureObligation.builder()
-              .userId(userId)
-              .requestedAt(now)
-              .lastAttemptAt(now)
-              .attempts(1)
-              .liveRunsRemaining(liveRunsRemaining)
-              .lastReason(reason)
-              .build());
-    } else {
-      existing.setLastAttemptAt(now);
-      existing.setAttempts(existing.getAttempts() + 1);
-      existing.setLiveRunsRemaining(liveRunsRemaining);
-      existing.setLastReason(reason);
-      obligationRepository.save(existing);
-    }
+  @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+  public java.util.UUID begin(String userId) {
+    if (userId == null || userId.isBlank())
+      throw new IllegalArgumentException("Missing erasure actor");
+    var id = java.util.UUID.randomUUID();
+    jdbc.query(
+        "select pg_advisory_xact_lock(hashtextextended(?,0))", rs -> {}, "run-erasure:" + userId);
+    jdbc.update(
+        """
+        insert into pending_erasure_obligation(user_id,attempt_id,last_reason)
+        values (?,?,'Run settlement in progress')
+        on conflict(user_id) do update set attempt_id=excluded.attempt_id, last_attempt_at=now(),
+          attempts=pending_erasure_obligation.attempts+1,last_reason=excluded.last_reason
+        """,
+        userId,
+        id);
+    return id;
   }
 
-  /** Clears a satisfied obligation. Idempotent — a no-op when none is open for the user. */
-  @Transactional
-  public void clearObligation(String userId) {
-    if (obligationRepository.existsById(userId)) {
-      obligationRepository.deleteById(userId);
-    }
+  @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+  public void recordObligation(
+      String userId, java.util.UUID id, long liveRunsRemaining, String reason) {
+    jdbc.update(
+        "update pending_erasure_obligation set live_runs_remaining=?,last_reason=? where user_id=?"
+            + " and attempt_id=?",
+        liveRunsRemaining,
+        reason,
+        userId,
+        id);
+  }
+
+  @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+  public boolean clearObligation(String userId, java.util.UUID id) {
+    return jdbc.update(
+            """
+delete from pending_erasure_obligation where user_id=? and attempt_id=?
+  and not exists(select 1 from pipeline_run where created_by_user_id=? and deleted_at is null)
+""",
+            userId,
+            id,
+            userId)
+        == 1;
   }
 }

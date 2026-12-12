@@ -53,6 +53,26 @@ class DataRetentionErasureLifecycleTest {
         obligationStore);
   }
 
+  private final java.util.UUID attempt = java.util.UUID.randomUUID();
+
+  @org.junit.jupiter.api.BeforeEach
+  void arrangeAttempt() {
+    org.mockito.Mockito.lenient().when(obligationStore.begin("user-1")).thenReturn(attempt);
+    org.mockito.Mockito.lenient()
+        .when(obligationStore.clearObligation("user-1", attempt))
+        .thenReturn(true);
+  }
+
+  @Test
+  void intentPrecedesFirstReadEvenOnFailure() {
+    when(runRepo.findNonTerminalByUserId(eq("user-1"), eq(PipelineRunRepository.TERMINAL_STATUSES)))
+        .thenThrow(new IllegalStateException("fixture"));
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> service().eraseUserData("user-1"))
+        .hasMessage("fixture");
+    verify(obligationStore).begin("user-1");
+    verify(obligationStore, never()).clearObligation("user-1", attempt);
+  }
+
   private static PipelineRun run(String id, String status) {
     PipelineRun r = new PipelineRun();
     r.setRunId(id);
@@ -92,8 +112,9 @@ class DataRetentionErasureLifecycleTest {
     // Terminal rows are tombstoned only after settling.
     verify(obligationStore).softDeleteTerminal("user-1");
     // Fully settled ⇒ any prior obligation is cleared and none recorded.
-    verify(obligationStore).clearObligation("user-1");
-    verify(obligationStore, never()).recordObligation(anyString(), anyLong(), anyString());
+    verify(obligationStore).clearObligation("user-1", attempt);
+    verify(obligationStore, never())
+        .recordObligation(anyString(), org.mockito.ArgumentMatchers.any(), anyLong(), anyString());
 
     assertThat(result.runsSoftDeleted()).isEqualTo(2);
     assertThat(result.liveRunsSkipped()).isZero();
@@ -111,8 +132,8 @@ class DataRetentionErasureLifecycleTest {
     var result = service().eraseUserData("user-1");
 
     // Incompleteness is a tracked, retryable state — a durable obligation, not a dropped log line.
-    verify(obligationStore).recordObligation(eq("user-1"), eq(1L), anyString());
-    verify(obligationStore, never()).clearObligation("user-1");
+    verify(obligationStore).recordObligation(eq("user-1"), eq(attempt), eq(1L), anyString());
+    verify(obligationStore, never()).clearObligation("user-1", attempt);
 
     assertThat(result.runsSoftDeleted()).isZero();
     assertThat(result.liveRunsSkipped()).isEqualTo(1L);
@@ -127,7 +148,7 @@ class DataRetentionErasureLifecycleTest {
     var result = service().eraseUserData("user-1");
 
     verify(runLifecycle, never()).cancel(anyString());
-    verify(obligationStore).clearObligation("user-1");
+    verify(obligationStore).clearObligation("user-1", attempt);
     assertThat(result.runsSoftDeleted()).isEqualTo(3);
     assertThat(result.liveRunsSkipped()).isZero();
   }

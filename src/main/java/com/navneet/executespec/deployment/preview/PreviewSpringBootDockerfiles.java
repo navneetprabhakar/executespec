@@ -32,6 +32,7 @@ final class PreviewSpringBootDockerfiles {
       sb.append("RUN mvn dependency:go-offline -q -B || true\n");
       sb.append("COPY . .\n");
       sb.append("RUN mvn compile -DskipTests -q -B\n");
+      sb.append("RUN test ! -e /app/.m2 && mv /root/.m2/repository /app/.m2\n");
       sb.append("EXPOSE 8080\n");
       sb.append(PreviewDockerfileSnippets.cloudRunNonRootUser(false));
       sb.append(
@@ -92,6 +93,8 @@ CMD ["sh", "-c", "if [ -f gradlew ]; then ./gradlew bootRun --no-daemon; else gr
            RUN cd backend && mvn dependency:go-offline -q -B || true
            COPY . .
            RUN cd backend && mvn compile -DskipTests -q -B
+           RUN test ! -e /app/.m2 && mv /root/.m2/repository /app/.m2
+           ENV MAVEN_OPTS=-Dmaven.repo.local=/app/.m2
            EXPOSE 8080
            WORKDIR /app/backend
            CMD ["mvn", "spring-boot:run", "-DskipTests", "-q"]
@@ -124,6 +127,8 @@ CMD ["sh", "-c", "if [ -f gradlew ]; then ./gradlew bootRun --no-daemon; else gr
            RUN mvn dependency:go-offline -q -B || true
            COPY . .
            RUN mvn compile -DskipTests -q -B
+           RUN test ! -e /app/.m2 && mv /root/.m2/repository /app/.m2
+           ENV MAVEN_OPTS=-Dmaven.repo.local=/app/.m2
            EXPOSE 8080
            CMD ["mvn", "spring-boot:run", "-DskipTests", "-q"]
            """;

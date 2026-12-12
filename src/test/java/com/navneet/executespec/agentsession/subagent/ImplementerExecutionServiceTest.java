@@ -41,6 +41,8 @@ class ImplementerExecutionServiceTest {
   private final AgentTurnRepository turns = org.mockito.Mockito.mock(AgentTurnRepository.class);
   private final AgentActionEventRepository events =
       org.mockito.Mockito.mock(AgentActionEventRepository.class);
+  private final ImplementerTurnLifecycle lifecycle =
+      org.mockito.Mockito.mock(ImplementerTurnLifecycle.class);
   private final ImplementerMutationService mutations =
       org.mockito.Mockito.mock(ImplementerMutationService.class);
   private final SubagentProtocolService protocol =
@@ -63,7 +65,7 @@ class ImplementerExecutionServiceTest {
     // The authorized root is derived from the session, never from the caller's request.
     root = workspaceScope.resolve(session("CLI"), null);
     when(flags.isEnabled(ImplementerExecutionService.FLAG)).thenReturn(true);
-    when(turns.countBySessionId("session")).thenReturn(0L);
+    when(lifecycle.finish(any(), any(), any(), any(), any())).thenReturn(true);
     when(events.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
   }
 
@@ -107,7 +109,22 @@ class ImplementerExecutionServiceTest {
               sink.toolCall("writeFile", "{}", "write-1");
               sink.toolResult("write-1", "{\"ok\":true}");
               sink.toolCall("buildProject", "{}", "build-1");
-              sink.toolResult("build-1", "{\"ok\":true}");
+              sink.toolResult(
+                  "build-1",
+                  new ObjectMapper()
+                      .writeValueAsString(
+                          java.util.Map.of(
+                              "ok",
+                              true,
+                              "content",
+                              "command=mvn test\n"
+                                  + "cwd=.\n"
+                                  + "source=detected\n"
+                                  + "smokeSignal=EXECUTED\n"
+                                  + "noOp=false\n"
+                                  + "exit=0\n"
+                                  + "output:\n"
+                                  + "BUILD SUCCESS")));
               sink.token("implemented and verified");
               sink.done(1, new RunCostTracker.Snapshot(3, 2, 0, 0, 0.01, 0));
               return null;
@@ -142,7 +159,8 @@ class ImplementerExecutionServiceTest {
             eq("org"));
     ArgumentCaptor<com.navneet.executespec.agentsession.entity.AgentActionEvent> captured =
         ArgumentCaptor.forClass(com.navneet.executespec.agentsession.entity.AgentActionEvent.class);
-    verify(events, org.mockito.Mockito.atLeast(2)).save(captured.capture());
+    verify(lifecycle).begin(any(), any(), any(), captured.capture());
+    verify(lifecycle).finish(any(), eq("COMPLETED"), any(), any(), captured.capture());
     assertThat(captured.getAllValues()).extracting("type").contains("IMPLEMENTER_CHECKPOINT");
   }
 
@@ -248,7 +266,22 @@ class ImplementerExecutionServiceTest {
               sink.toolCall("writeFile", "{}", "write-1");
               sink.toolResult("write-1", "{\"ok\":true}");
               sink.toolCall("buildProject", "{}", "build-1");
-              sink.toolResult("build-1", "{\"ok\":true}");
+              sink.toolResult(
+                  "build-1",
+                  new ObjectMapper()
+                      .writeValueAsString(
+                          java.util.Map.of(
+                              "ok",
+                              true,
+                              "content",
+                              "command=mvn test\n"
+                                  + "cwd=.\n"
+                                  + "source=detected\n"
+                                  + "smokeSignal=EXECUTED\n"
+                                  + "noOp=false\n"
+                                  + "exit=0\n"
+                                  + "output:\n"
+                                  + "BUILD SUCCESS")));
               sink.done(1, new RunCostTracker.Snapshot(0, 0, 0, 0, 0, 0));
               return null;
             })
@@ -318,12 +351,35 @@ class ImplementerExecutionServiceTest {
     verify(protocol, never()).authorizeWriter(any(), any(), any(), any(), any());
   }
 
+  @Test
+  void preparationFailureStillReleasesAuthorizedWriterReservation() {
+    when(sessions.findById("session")).thenReturn(Optional.of(session("CLI")));
+    doThrow(new IllegalStateException("synthetic preparation failure"))
+        .when(lifecycle)
+        .begin(any(), any(), any(), any());
+    assertThatThrownBy(
+            () ->
+                service()
+                    .execute(
+                        "session",
+                        "reservation",
+                        null,
+                        "change it",
+                        null,
+                        null,
+                        1,
+                        null,
+                        user,
+                        "org"))
+        .hasMessage("synthetic preparation failure");
+    verify(protocol).releaseWriter(eq("session"), eq("reservation"), any(), eq("u1"), eq("org"));
+  }
+
   private ImplementerExecutionService service() {
     return new ImplementerExecutionService(
         flags,
         sessions,
-        turns,
-        events,
+        lifecycle,
         mutations,
         workspaceScope,
         protocol,

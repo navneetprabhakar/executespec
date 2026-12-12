@@ -56,4 +56,40 @@ class TerminalStatusResolverTest {
     assertThat(result.status()).isEqualTo("PARTIAL");
     assertThat(result.reason()).isEqualTo("FINAL_TASK_WARNING");
   }
+
+  @Test
+  void allFailedTasksTakePrecedenceOverEveryReviewerVerdict() {
+    var execution =
+        ExecutionResult.builder()
+            .overall(ExecutionResult.Overall.FAILED)
+            .tasksExecuted(1)
+            .tasksFailed(1)
+            .finalTaskStatus(TaskOutcome.Status.WORKER_FAILED)
+            .build();
+    for (var verdict : ReviewerResult.Overall.values()) {
+      for (boolean buildPassed : List.of(true, false)) {
+        var review =
+            ReviewerResult.builder().overall(verdict).finalBuildPassed(buildPassed).build();
+        var result = TerminalStatusResolver.resolve(execution, review);
+        assertThat(result.status()).as("%s build=%s", verdict, buildPassed).isEqualTo("FAILED");
+        assertThat(result.reason()).isEqualTo("ALL_TASKS_FAILED");
+      }
+    }
+  }
+
+  @Test
+  void successfulExecutionWithCleanReviewStillCompletes() {
+    var execution =
+        ExecutionResult.builder()
+            .overall(ExecutionResult.Overall.ALL_SUCCESS)
+            .tasksExecuted(1)
+            .tasksSuccessful(1)
+            .build();
+    var review =
+        ReviewerResult.builder()
+            .overall(ReviewerResult.Overall.CLEAN)
+            .finalBuildPassed(true)
+            .build();
+    assertThat(TerminalStatusResolver.resolve(execution, review).status()).isEqualTo("COMPLETE");
+  }
 }

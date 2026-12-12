@@ -20,6 +20,29 @@ class ArtifactPublicationGuardTest {
   @TempDir Path temp;
 
   @Test
+  void publicationScansReceiptTreeEvenAfterIndexAndHeadMove() throws Exception {
+    var fixture = fixture("prepared");
+    var repo = fixture.repo();
+    git(repo, "config", "user.email", "fixture@example.test");
+    git(repo, "config", "user.name", "Fixture");
+    Files.writeString(repo.resolve("config.txt"), "AWS=" + "AKIA" + "A".repeat(16));
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "fixture");
+    String first = gitOutput(repo, "rev-parse", "HEAD").trim();
+    String original = gitOutput(repo, "rev-parse", "HEAD^{tree}").trim();
+    Files.writeString(repo.resolve("config.txt"), "safe");
+    git(repo, "commit", "-qam", "second");
+    String second = gitOutput(repo, "rev-parse", "HEAD").trim();
+    String current = gitOutput(repo, "rev-parse", "HEAD^{tree}").trim();
+    var guard = fixture.guard();
+    guard.assertPreparedCommitSafe("prepared", ".", second, current);
+    assertThatThrownBy(() -> guard.assertPreparedCommitSafe("prepared", ".", first, original))
+        .hasMessageContaining("AWS_ACCESS_KEY");
+    assertThatThrownBy(() -> guard.assertPreparedCommitSafe("prepared", ".", second, original))
+        .hasMessageContaining("TREE_IDENTITY_MISMATCH");
+  }
+
+  @Test
   void blocksShellOrLocalHandsCreatedUntrackedSecretBeforePushWithoutDisclosingValue()
       throws Exception {
     Fixture fixture = fixture("run-shell");
@@ -224,12 +247,12 @@ class ArtifactPublicationGuardTest {
    * than silently skipped as "does not exist on disk".
    */
   @Test
-  void undecodableGitPathBytesAreParsedAsBytesAndNeverSilentlySkipped() {
+  void undecodableGitPathBytesAreParsedAsBytesAndNeverSilentlySkipped() throws Exception {
     byte[] invalid = {'b', 'a', 'd', (byte) 0xff, '.', 't', 'x', 't'};
 
     byte[] untracked = invalid.clone();
     ArtifactPublicationGuard.GitCandidate untrackedCandidate =
-        ArtifactPublicationGuard.parseGitCandidate(untracked);
+        ArtifactPublicationGuard.parseGitCandidate(untracked, false);
     assertThat(untrackedCandidate.pathDecodable()).isFalse();
     assertThat(untrackedCandidate.objectId()).isNull();
     assertThat(untrackedCandidate.label()).isEqualTo("(undecodable git path)");
@@ -240,14 +263,14 @@ class ArtifactPublicationGuardTest {
     System.arraycopy(prefix, 0, tracked, 0, prefix.length);
     System.arraycopy(invalid, 0, tracked, prefix.length, invalid.length);
     ArtifactPublicationGuard.GitCandidate trackedCandidate =
-        ArtifactPublicationGuard.parseGitCandidate(tracked);
+        ArtifactPublicationGuard.parseGitCandidate(tracked, true);
     assertThat(trackedCandidate.pathDecodable()).isFalse();
     assertThat(trackedCandidate.objectId()).isEqualTo(oid);
     assertThat(trackedCandidate.gitlink()).isFalse();
 
     ArtifactPublicationGuard.GitCandidate ordinary =
         ArtifactPublicationGuard.parseGitCandidate(
-            ("100644 " + oid + " 0\tsrc/app.ts").getBytes(StandardCharsets.UTF_8));
+            ("100644 " + oid + " 0\tsrc/app.ts").getBytes(StandardCharsets.UTF_8), true);
     assertThat(ordinary.pathDecodable()).isTrue();
     assertThat(ordinary.relativePath()).isEqualTo("src/app.ts");
     assertThat(ordinary.label()).isEqualTo("src/app.ts");
@@ -292,4 +315,37 @@ class ArtifactPublicationGuardTest {
   }
 
   private record Fixture(Path repo, ArtifactPublicationGuard guard) {}
+
+  @Test
+  void rawNamesRemainRawAndIndexMetadataMustBeWellFormed() throws Exception {
+    String ordinaryName = "report\tsection.txt";
+    var candidate =
+        ArtifactPublicationGuard.parseGitCandidate(
+            ordinaryName.getBytes(StandardCharsets.UTF_8), false);
+    assertThat(candidate.relativePath()).isEqualTo(ordinaryName);
+    assertThat(candidate.objectId()).isNull();
+    assertThatThrownBy(
+            () ->
+                ArtifactPublicationGuard.parseGitCandidate(
+                    "invalid index record".getBytes(StandardCharsets.UTF_8), true))
+        .isInstanceOf(java.io.IOException.class);
+  }
+
+  @Test
+  void directoryEntriesMustBeEmptyAndNormalDirectoriesRemainSupported() throws Exception {
+    Fixture fixture = fixture("directory-contract");
+    for (boolean empty : new boolean[] {true, false}) {
+      Path archive = temp.resolve("directory-" + empty + ".zip");
+      try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive))) {
+        zip.putNextEntry(new ZipEntry("folder/"));
+        if (!empty) zip.write('x');
+        zip.closeEntry();
+      }
+      if (empty) fixture.guard().assertZipSafe(archive);
+      else
+        assertThatThrownBy(() -> fixture.guard().assertZipSafe(archive))
+            .isInstanceOf(java.io.IOException.class)
+            .hasMessageContaining("NONEMPTY_ARCHIVE_DIRECTORY");
+    }
+  }
 }

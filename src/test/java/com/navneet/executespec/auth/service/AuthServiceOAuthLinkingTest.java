@@ -70,8 +70,11 @@ class AuthServiceOAuthLinkingTest {
 
   @Test
   void unverifiedProviderEmailCannotLinkIntoExistingAccount() {
-    when(userRepo.findByOauthProviderAndOauthId("github", "gh-1")).thenReturn(Optional.empty());
-    when(userRepo.findByEmail("owner@test.local")).thenReturn(Optional.of(passwordAccount()));
+    when(userRepo.findIdForOAuthIdentity("github", "gh-1")).thenReturn(Optional.empty());
+    when(userRepo.findIdForOAuthEmail("owner@test.local"))
+        .thenReturn(Optional.of(passwordAccount().getId()));
+
+    when(userRepo.findByIdForUpdate("existing-1")).thenReturn(Optional.of(passwordAccount()));
 
     assertThatThrownBy(
             () ->
@@ -85,8 +88,10 @@ class AuthServiceOAuthLinkingTest {
   @Test
   void verifiedProviderEmailLinksIntoExistingAccount() {
     AppUser existing = passwordAccount();
-    when(userRepo.findByOauthProviderAndOauthId("google", "goog-1")).thenReturn(Optional.empty());
-    when(userRepo.findByEmail("owner@test.local")).thenReturn(Optional.of(existing));
+    when(userRepo.findIdForOAuthIdentity("google", "goog-1")).thenReturn(Optional.empty());
+    when(userRepo.findIdForOAuthEmail("owner@test.local"))
+        .thenReturn(Optional.of(existing.getId()));
+    when(userRepo.findByIdForUpdate(existing.getId())).thenReturn(Optional.of(existing));
     when(userRepo.save(any(AppUser.class))).thenAnswer(inv -> inv.getArgument(0));
 
     AppUser linked =
@@ -103,14 +108,43 @@ class AuthServiceOAuthLinkingTest {
     AppUser existing = passwordAccount();
     existing.setOauthProvider("github");
     existing.setOauthId("gh-1");
-    when(userRepo.findByOauthProviderAndOauthId("github", "gh-1"))
-        .thenReturn(Optional.of(existing));
+    when(userRepo.findIdForOAuthIdentity("github", "gh-1"))
+        .thenReturn(Optional.of(existing.getId()));
+    when(userRepo.findByIdForUpdate(existing.getId())).thenReturn(Optional.of(existing));
     when(userRepo.save(any(AppUser.class))).thenAnswer(inv -> inv.getArgument(0));
 
     AppUser result =
         svc.findOrCreateFromOAuth("github", "gh-1", "owner@test.local", "Owner", null, false);
 
     assertThat(result.getId()).isEqualTo("existing-1");
-    verify(userRepo, never()).findByEmail(anyString());
+    verify(userRepo, never()).findIdForOAuthEmail(anyString());
+  }
+
+  @Test
+  void unverifiedNewAccountIsRefusedBeforePersistence() {
+    assertThatThrownBy(
+            () ->
+                svc.findOrCreateFromOAuth(
+                    "github", "new-id", "new@example.test", "New", null, false))
+        .isInstanceOf(OAuthEmailConflictException.class);
+    verify(userRepo, never()).save(any());
+  }
+
+  @Test
+  void verifiedProviderActivatesPendingAccountWhileSuspendedStateIsPreserved() {
+    AppUser existing = passwordAccount();
+    existing.setStatus("PENDING_VERIFICATION");
+    when(userRepo.findIdForOAuthEmail(existing.getEmail()))
+        .thenReturn(Optional.of(existing.getId()));
+    when(userRepo.findByIdForUpdate(existing.getId())).thenReturn(Optional.of(existing));
+    svc.findOrCreateFromOAuth("google", "google-id", existing.getEmail(), "Owner", null, true);
+    assertThat(existing.getStatus()).isEqualTo("ACTIVE");
+    existing.setStatus("SUSPENDED");
+    assertThatThrownBy(
+            () ->
+                svc.findOrCreateFromOAuth(
+                    "google", "google-id", existing.getEmail(), "Owner", null, true))
+        .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+    assertThat(existing.getStatus()).isEqualTo("SUSPENDED");
   }
 }

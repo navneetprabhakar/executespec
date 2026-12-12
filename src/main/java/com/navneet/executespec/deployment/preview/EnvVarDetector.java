@@ -393,8 +393,7 @@ public class EnvVarDetector {
       // If value is empty or a placeholder, it's required
       String raw = (value.isEmpty() || isPlaceholder(value)) ? null : value;
       // RR-689 — never surface a real credential (secret-classified or scanner-recognised) default.
-      String safe = scanSafety.sanitizeDefault(category == EnvVarCategory.SECRET, raw);
-      addVar(result, name, category, source, safe);
+      addVar(result, name, category, source, raw);
     }
   }
 
@@ -471,20 +470,20 @@ public class EnvVarDetector {
       String source,
       String defaultValue) {
     // Only add if not already present (first source wins)
-    result.putIfAbsent(name, new DetectedEnvVar(name, category, source, defaultValue));
+    result.putIfAbsent(
+        name,
+        new DetectedEnvVar(
+            name,
+            category,
+            source,
+            scanSafety.sanitizeDefault(category == EnvVarCategory.SECRET, defaultValue)));
   }
 
   private EnvVarCategory classifyVar(String name) {
-    String upper = name.toUpperCase();
-    // Check for known secret/API key patterns
-    for (String keyword : SECRET_KEYWORDS) {
-      if (upper.contains(keyword)) return EnvVarCategory.SECRET;
-    }
-    // Check for known third-party service prefix → treat as SECRET
-    for (String prefix : THIRD_PARTY_PREFIXES) {
-      if (upper.startsWith(prefix)) return EnvVarCategory.SECRET;
-    }
-    return EnvVarCategory.STANDARD;
+    String upper = name.toUpperCase(java.util.Locale.ROOT);
+    return isThirdParty(upper) || upper.contains("PASSWORD")
+        ? EnvVarCategory.SECRET
+        : EnvVarCategory.STANDARD;
   }
 
   /**

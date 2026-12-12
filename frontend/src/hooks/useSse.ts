@@ -1,3 +1,4 @@
+import {observeSession} from '@/lib/authSession';
 import {useEffect, useRef} from 'react';
 import {useSseStore} from '@/stores/useSseStore';
 import {useRunStore} from '@/stores/useRunStore';
@@ -95,6 +96,7 @@ export function useSse(runId: string | null) {
         });
       getMessages(runId)
         .then((msgs) => {
+          if (!active) return;
           msgs.forEach((msg, i) => {
             addEntry({
               id: `hist-${i}-${msg.sentAt}`,
@@ -299,12 +301,19 @@ export function useSse(runId: string | null) {
 
     if (!isNewRun) void connect();
 
-    return () => {
+    const stop = () => {
       active = false;
       esRef.current?.close();
       clearTimeout(timeoutRef.current);
       clearStableTimer();
       setStatus('DISCONNECTED');
+    };
+    const unobserve = observeSession((_token, identityChanged) => {
+      if (identityChanged) stop();
+    });
+    return () => {
+      unobserve();
+      stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runId]);

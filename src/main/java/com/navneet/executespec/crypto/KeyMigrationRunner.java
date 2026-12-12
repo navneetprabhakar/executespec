@@ -46,6 +46,13 @@ public class KeyMigrationRunner {
       return;
     }
 
+    String writer = cryptoProperties.getMigrationWriterVersion();
+    if (writer != null
+        && !writer.isBlank()
+        && !writer.trim().equals(cryptoProperties.getKeyVersion().trim())) {
+      log.info("[KeyMigration] Skipped on a non-writer instance");
+      return;
+    }
     log.info("[KeyMigration] Starting credential envelope migration...");
 
     int totalMigrated = 0;
@@ -64,7 +71,7 @@ public class KeyMigrationRunner {
       log.info(
           "[KeyMigration] Re-wrote {} credential values into versioned envelopes", totalMigrated);
     } else {
-      log.info("[KeyMigration] No plaintext/legacy credentials found — all already enveloped");
+      log.info("[KeyMigration] No rewrites confirmed on this pass");
     }
   }
 
@@ -144,7 +151,16 @@ public class KeyMigrationRunner {
               + keyColumn
               + " ASC LIMIT "
               + MIGRATION_PAGE_SIZE;
-      String updateSql = "UPDATE " + table + " SET " + column + " = ? WHERE " + keyColumn + " = ?";
+      String updateSql =
+          "UPDATE "
+              + table
+              + " SET "
+              + column
+              + " = ? WHERE "
+              + keyColumn
+              + " = ? AND "
+              + column
+              + " = ?";
 
       int count = 0;
       Object cursor = null;
@@ -178,12 +194,33 @@ public class KeyMigrationRunner {
             plaintext = encryptionService.decrypt(value);
           }
 
-          batchArgs.add(new Object[] {encryptionService.encrypt(plaintext), row.get(keyColumn)});
+          batchArgs.add(
+              new Object[] {encryptionService.encrypt(plaintext), row.get(keyColumn), value});
         }
 
         if (!batchArgs.isEmpty()) {
-          jdbcTemplate.batchUpdate(updateSql, batchArgs);
-          count += batchArgs.size();
+          int[] results = jdbcTemplate.batchUpdate(updateSql, batchArgs);
+          if (results.length != batchArgs.size())
+            throw new IllegalStateException("Incomplete migration results");
+          for (int index = 0; index < results.length; index++) {
+            if (results[index] == 1) {
+              count++;
+              continue;
+            }
+            if (results[index] != 0 && results[index] != java.sql.Statement.SUCCESS_NO_INFO)
+              throw new IllegalStateException("Invalid migration result");
+            var current =
+                jdbcTemplate.queryForList(
+                    "SELECT " + column + " FROM " + table + " WHERE " + keyColumn + " = ?",
+                    String.class,
+                    batchArgs.get(index)[1]);
+            if (!current.isEmpty()
+                && current.getFirst() != null
+                && !current.getFirst().isBlank()
+                && !encryptionService.isCurrentEnvelope(current.getFirst())) {
+              throw new IllegalStateException("Concurrent change still requires migration");
+            }
+          }
         }
 
         if (rows.size() < MIGRATION_PAGE_SIZE) break;

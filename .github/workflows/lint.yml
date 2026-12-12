@@ -5,7 +5,7 @@ name: Lint
 # Test workflow (test.yml) so a single Java runner does spotless + the unit
 # suite in one Maven invocation, and the warn-only npm-audit job was removed
 # (it never gated anything). See docs/reason-log/2026-06.md.
-# Cheap, fast feedback loop so the deploy pipeline never fails on style.
+# Fast frontend formatting and lint feedback before merging changes.
 #
 # Triggers:
 #   - Every pull request opened against dev, main, or benchmark

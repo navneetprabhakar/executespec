@@ -31,6 +31,7 @@ public interface BillingSubscriptionRepository extends JpaRepository<BillingSubs
           + " 'CANCELLING_AT_PERIOD_END')")
   List<BillingSubscription> findAllActiveOrPastDue();
 
+  @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
   Optional<BillingSubscription> findByGatewaySubscriptionId(String gatewaySubscriptionId);
 
   @Query(
@@ -91,15 +92,20 @@ public interface BillingSubscriptionRepository extends JpaRepository<BillingSubs
    * {@code FREE} placeholder status.
    */
   @Query(
-      "SELECT s FROM BillingSubscription s WHERE s.userId = :userId AND s.id <> :excludeId AND"
-          + " s.status IN ('ACTIVE', 'PAST_DUE', 'CANCELLING_AT_PERIOD_END')")
+      "SELECT s FROM BillingSubscription s WHERE s.userId = :userId AND s.id is distinct from"
+          + " :excludeId AND (s.status IN ('ACTIVE', 'PAST_DUE', 'CANCELLING_AT_PERIOD_END') or"
+          + " (s.status='CANCELLED' and s.currentPeriodEnd>CURRENT_TIMESTAMP))")
   List<BillingSubscription> findOtherLiveByUserId(
       @Param("userId") String userId, @Param("excludeId") UUID excludeId);
 
   /** RR-517 — org-scoped counterpart of {@link #findOtherLiveByUserId}. */
   @Query(
-      "SELECT s FROM BillingSubscription s WHERE s.orgId = :orgId AND s.id <> :excludeId AND"
-          + " s.status IN ('ACTIVE', 'PAST_DUE', 'CANCELLING_AT_PERIOD_END')")
+      "SELECT s FROM BillingSubscription s WHERE s.orgId = :orgId AND s.id is distinct from"
+          + " :excludeId AND (s.status IN ('ACTIVE', 'PAST_DUE', 'CANCELLING_AT_PERIOD_END') or"
+          + " (s.status='CANCELLED' and s.currentPeriodEnd>CURRENT_TIMESTAMP))")
   List<BillingSubscription> findOtherLiveByOrgId(
       @Param("orgId") String orgId, @Param("excludeId") UUID excludeId);
+
+  @Query(value = "select pg_try_advisory_xact_lock(hashtextextended(:scope,2))", nativeQuery = true)
+  boolean tryEntitlementLock(@Param("scope") String scope);
 }

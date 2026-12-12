@@ -109,9 +109,10 @@ class FlywayMigrationInventoryTest {
     // repairs pre-dispatch rollback identity and bounds durable recovery, bringing it to 386.
     // V401 binds corrections to the exact accepted prefix; V402 orders generation-bound concrete
     // test execution evidence; V403 freezes plan-bound BUILD recovery settings. Historical V-files
-    // remain immutable; the exact inventory is now 389 source files through V403.
-    assertThat(migrations).hasSize(389);
-    assertThat(migrations.getLast().version()).isEqualTo("403");
+    // remain immutable; V404 restores publication identity and retention constraints.
+    // The exact inventory is now 408 source files through V422.
+    assertThat(migrations).hasSize(408);
+    assertThat(migrations.getLast().version()).isEqualTo("422");
 
     assertThat(migrations.stream().map(MigrationFile::version)).doesNotHaveDuplicates();
     assertThat(migrations.stream().map(MigrationFile::fileName))

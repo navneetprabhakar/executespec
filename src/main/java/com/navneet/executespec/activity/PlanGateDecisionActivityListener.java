@@ -41,10 +41,20 @@ import lombok.RequiredArgsConstructor;
 public class PlanGateDecisionActivityListener {
 
   private final ActivityEventEmitter emitter;
+  private final PlanActivityDelivery delivery;
 
   @Async
   @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
   public void onDecisionCommitted(PlanGateDecisionCommitted event) {
+    delivery.drain(event.runId(), this::project);
+  }
+
+  @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 30000)
+  public void retryDue() {
+    delivery.drain(null, this::project);
+  }
+
+  void project(PlanGateDecisionCommitted event, ActivityEventType.Surface surface) {
     ActivityEventType type =
         switch (event.decision()) {
           case APPROVE -> ActivityEventType.RUN_PLAN_APPROVED;
@@ -76,8 +86,12 @@ public class PlanGateDecisionActivityListener {
         "actorDisplayName", event.actorDisplayName() == null ? "" : event.actorDisplayName());
     // A plan-gate decision always has a human decider; pass the raw id as fallback so a non-UUID
     // principal (seeded operator accounts) still projects actorType=USER instead of SYSTEM.
-    emitter.emitWithActor(
-        projectId, type, actor, event.actorUserId(), "RUN", event.runId(), summary, payload);
+    if (surface == ActivityEventType.Surface.AUDIT)
+      emitter.writeAuditEntry(
+          projectId, type, actor, event.actorUserId(), "RUN", event.runId(), summary, payload);
+    else
+      emitter.writeFeedEntry(
+          projectId, type, actor, event.actorUserId(), "RUN", event.runId(), summary, payload);
   }
 
   private static UUID parseUuid(String s) {

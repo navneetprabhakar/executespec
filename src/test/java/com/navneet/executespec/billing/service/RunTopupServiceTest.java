@@ -38,7 +38,7 @@ class RunTopupServiceTest {
   private final BillingSubscriptionRepository subscriptionRepo =
       mock(BillingSubscriptionRepository.class);
   private final BillingGateway razorpayGateway = mock(BillingGateway.class);
-  private final InvoiceService invoiceService = mock(InvoiceService.class);
+  private final TopupInvoiceQueue invoices = mock(TopupInvoiceQueue.class);
   private final ManagedAiUsageService managedAiUsageService = mock(ManagedAiUsageService.class);
   private final ActivityAuditService auditService = mock(ActivityAuditService.class);
   private final RunTopupService service =
@@ -50,7 +50,7 @@ class RunTopupServiceTest {
           mock(AppUserRepository.class),
           auditService,
           mock(BillingNotificationService.class),
-          invoiceService,
+          invoices,
           managedAiUsageService,
           mock(BillingEntityResolver.class),
           mock(PaymentGatewayRouter.class),
@@ -144,7 +144,7 @@ class RunTopupServiceTest {
             org.mockito.ArgumentMatchers.eq("pay_1"),
             any(Instant.class));
     verify(managedAiUsageService).grantPurchasedCredits("user-1", null, 10);
-    verify(invoiceService).generateTopupInvoice(active, null, "pay_1");
+    verify(invoices).enqueue(active, "pay_1", "RAZORPAY", active.getAmountPaidInr());
     verify(topupRepo, never()).save(pending);
   }
 
@@ -183,7 +183,7 @@ class RunTopupServiceTest {
     RunTopup credited = service.verifyAndCredit("user-1", "order_1", "pay_1", "sig_1");
 
     assertThat(credited.getStatus()).isEqualTo("CREDITED");
-    verify(invoiceService, never()).generateTopupInvoice(any(), any(), any());
+    org.mockito.Mockito.verifyNoInteractions(invoices);
     verify(managedAiUsageService, never())
         .grantPurchasedCredits(any(), any(), org.mockito.ArgumentMatchers.anyLong());
     verify(topupRepo, never()).save(pending);
@@ -201,6 +201,8 @@ class RunTopupServiceTest {
             .id(topupId)
             .userId("user-1")
             .quantity(500)
+            .gatewayOrderId("cs_1")
+            .quotedUsdCents(500L)
             .status("PENDING")
             .source("AI_CREDIT_PURCHASE")
             .build();
@@ -210,14 +212,14 @@ class RunTopupServiceTest {
         .thenReturn(1)
         .thenReturn(0);
 
-    service.creditStripeTopup(topupId.toString(), "cs_1", "pay_1");
-    service.creditStripeTopup(topupId.toString(), "cs_1", "pay_1");
+    service.creditStripeTopup(topupId.toString(), "cs_1", "pay_1", 500, "usd");
+    service.creditStripeTopup(topupId.toString(), "cs_1", "pay_1", 500, "usd");
 
     verify(managedAiUsageService, times(1)).grantPurchasedCredits("user-1", null, 500);
   }
 
   @Test
-  void stripeCreditPathGeneratesInvoice() {
+  void stripeCreditPathRecordsInvoiceObligation() {
     // RR-113: the Stripe credit path previously generated no invoice at all.
     UUID topupId = UUID.randomUUID();
     RunTopup pending =
@@ -225,6 +227,8 @@ class RunTopupServiceTest {
             .id(topupId)
             .userId("user-1")
             .quantity(500)
+            .gatewayOrderId("cs_1")
+            .quotedUsdCents(500L)
             .status("PENDING")
             .source("AI_CREDIT_PURCHASE")
             .build();
@@ -232,38 +236,34 @@ class RunTopupServiceTest {
     when(topupRepo.claimPendingStripeTopup(eq(topupId), eq("cs_1"), eq("pay_1"), any()))
         .thenReturn(1);
 
-    service.creditStripeTopup(topupId.toString(), "cs_1", "pay_1");
+    service.creditStripeTopup(topupId.toString(), "cs_1", "pay_1", 500, "usd");
 
-    verify(invoiceService).generateTopupInvoice(pending, null, "pay_1");
+    verify(invoices).enqueue(pending, "pay_1", "STRIPE", 500);
   }
 
   @Test
-  void invoiceGenerationFailureRecordsDurableObligationInsteadOfSwallowing() {
-    // RR-113: an invoice failure after a completed payment must leave a recoverable work item
-    // (TOPUP_INVOICE_GENERATION_FAILED), not a swallowed log line.
-    UUID topupId = UUID.randomUUID();
-    RunTopup pending =
+  void mismatchedStripeSettlementNeverClaimsOrGrants() {
+    var id = UUID.randomUUID();
+    var topup =
         RunTopup.builder()
-            .id(topupId)
-            .userId("user-1")
-            .quantity(500)
+            .id(id)
             .status("PENDING")
-            .source("AI_CREDIT_PURCHASE")
+            .gatewayOrderId("cs_1")
+            .quotedUsdCents(500L)
             .build();
-    when(topupRepo.findById(topupId)).thenReturn(Optional.of(pending));
-    when(topupRepo.claimPendingStripeTopup(eq(topupId), eq("cs_1"), eq("pay_1"), any()))
-        .thenReturn(1);
-    when(invoiceService.generateTopupInvoice(any(), any(), any()))
-        .thenThrow(new RuntimeException("PDF renderer down"));
-
-    // Credit still succeeds (payment already taken); the obligation is recorded.
-    service.creditStripeTopup(topupId.toString(), "cs_1", "pay_1");
-
-    ArgumentCaptor<com.navneet.executespec.auth.entity.ActivityAudit> cap =
-        ArgumentCaptor.forClass(com.navneet.executespec.auth.entity.ActivityAudit.class);
-    verify(auditService, org.mockito.Mockito.atLeastOnce()).record(cap.capture());
-    assertThat(cap.getAllValues())
-        .anyMatch(a -> "TOPUP_INVOICE_GENERATION_FAILED".equals(a.getEventType()));
+    when(topupRepo.findById(id)).thenReturn(Optional.of(topup));
+    for (String session : java.util.List.of("wrong", "cs_1")) {
+      org.assertj.core.api.Assertions.assertThatThrownBy(
+              () ->
+                  service.creditStripeTopup(
+                      id.toString(), session, "pay", session.equals("wrong") ? 500 : 1, "usd"))
+          .isInstanceOf(com.navneet.executespec.billing.exception.BillingException.class);
+    }
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> service.creditStripeTopup(id.toString(), "cs_1", "pay", 500, "inr"))
+        .isInstanceOf(com.navneet.executespec.billing.exception.BillingException.class);
+    verify(topupRepo, never()).claimPendingStripeTopup(any(), any(), any(), any());
+    org.mockito.Mockito.verifyNoInteractions(managedAiUsageService, invoices);
   }
 
   @Test
@@ -273,7 +273,7 @@ class RunTopupServiceTest {
         RunTopup.builder().id(topupId).userId("user-1").quantity(500).status("CREDITED").build();
     when(topupRepo.findById(topupId)).thenReturn(Optional.of(credited));
 
-    service.creditStripeTopup(topupId.toString(), "cs_1", "pay_1");
+    service.creditStripeTopup(topupId.toString(), "cs_1", "pay_1", 500, "usd");
 
     verify(topupRepo, never()).claimPendingStripeTopup(any(), any(), any(), any());
     verify(managedAiUsageService, never()).grantPurchasedCredits(any(), any(), anyInt());

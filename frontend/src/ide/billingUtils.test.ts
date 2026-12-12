@@ -47,6 +47,10 @@ describe('RR-359 — payment audit rows map to invoice display', () => {
     expect(invoiceDisplay(row).amount).toBe('USD 20.00');
   });
 
+  it.each(['CHARGE_FAILED', 'UNPAID', 'SUBSCRIPTION_ACTIVATED'])('keeps %s unpaid', (eventType) => {
+    expect(paymentAuditToRow({eventType, createdAt: '2026-07-02'}).paidAt).toBeUndefined();
+  });
+
   it('renders a null amount as — rather than crashing', () => {
     const row = paymentAuditToRow({id: 'p3', amountMinor: null, eventType: 'SUBSCRIPTION_CREATED'});
     expect(row.amount).toBeUndefined();
@@ -136,6 +140,17 @@ describe('billingUtils', () => {
       paid: false,
       statusLabel: 'created',
     });
+  });
+
+  it('binds checkout to the displayed row including annual-only prices', () => {
+    const annual = plan({id: 'annual', period: 'ANNUAL', baseAmountUsd: 24000});
+    const monthly = plan({id: 'monthly', baseAmountUsd: 2500});
+    const choice = (...rows: BillingPlan[]) =>
+      planCardsFrom(rows).find((card) => card.tier === 'PRO')?.planId;
+    expect(choice(annual)).toBe('annual');
+    expect(choice(annual, monthly)).toBe('monthly');
+    expect(choice({...monthly, active: false}, annual)).toBe('annual');
+    expect(choice({...monthly, id: ''}, annual)).toBe('');
   });
 
   it('groups active plan rows, prefers USD, computes yearly discount, and synthesizes bookends', () => {

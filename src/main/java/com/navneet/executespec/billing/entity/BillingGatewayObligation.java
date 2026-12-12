@@ -126,6 +126,34 @@ public class BillingGatewayObligation {
   @Column(name = "resolved_at")
   private Instant resolvedAt;
 
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "refund_invoice_id", updatable = false)
+  private UUID refundInvoiceId;
+
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "refund_plan_name", updatable = false)
+  private String refundPlanName;
+
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "refund_plan_tier", updatable = false)
+  private String refundPlanTier;
+
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "refund_unused_runs", updatable = false)
+  private Long refundUnusedRuns;
+
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "refund_total_runs", updatable = false)
+  private Long refundTotalRuns;
+
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "refund_document_state", updatable = false)
+  private String refundDocumentState;
+
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "refund_credit_id", updatable = false)
+  private UUID refundCreditId;
+
   /** True once the gateway confirmed the action actually happened. */
   public boolean isConfirmed() {
     return STATUS_SUCCEEDED.equals(status);

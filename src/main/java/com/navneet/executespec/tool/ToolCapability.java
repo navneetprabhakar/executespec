@@ -72,7 +72,7 @@ public enum ToolCapability {
 
   /** True when invoking this capability runs an arbitrary command. */
   public boolean executesCommands() {
-    return this == SHELL || this == BACKGROUND_PROCESS;
+    return this == SHELL || this == BACKGROUND_PROCESS || this == DIAGNOSTICS;
   }
 
   /**

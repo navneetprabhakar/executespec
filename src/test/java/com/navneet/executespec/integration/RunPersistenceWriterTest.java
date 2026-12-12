@@ -2,7 +2,10 @@ package com.navneet.executespec.integration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -43,10 +46,16 @@ class RunPersistenceWriterTest {
     Plan plan =
         Plan.builder().planTitle("Exact plan").requirements(List.of()).tasks(List.of()).build();
 
+    when(runRepo.updatePlanMetadata(
+            eq("run-plan"), anyInt(), eq("PLANNING"), anyString(), isNull()))
+        .thenReturn(1);
     RunPersistenceWriter.PersistedCompiledPlan persisted =
         writer.persistCompiledPlan("run-plan", plan);
 
-    assertThat(persisted.exactPlanJson()).isNotBlank().isEqualTo(run.getPlanJson());
+    assertThat(persisted.exactPlanJson()).isNotBlank();
+    verify(runRepo)
+        .updatePlanMetadata(
+            "run-plan", run.getPlanVersion(), "PLANNING", persisted.exactPlanJson(), null);
   }
 
   @Test
@@ -77,12 +86,23 @@ class RunPersistenceWriterTest {
   void updateStatusPersistsAndBroadcastsActiveRun() {
     PipelineRun run = PipelineRun.builder().runId("run-3").status("WORKING").build();
     when(runRepo.findById("run-3")).thenReturn(Optional.of(run));
+    when(runRepo.transitionActiveStatus("run-3", "WORKING", "REVIEWING")).thenReturn(1);
 
     writer.updateStatus("run-3", "REVIEWING");
 
-    assertThat(run.getStatus()).isEqualTo("REVIEWING");
-    verify(runRepo).save(run);
+    verify(runRepo).transitionActiveStatus("run-3", "WORKING", "REVIEWING");
+    verify(runRepo, never()).save(any());
     verify(broadcaster).emit(eq("run-3"), any(RunEvent.class));
+  }
+
+  @Test
+  void lostStatusClaimDoesNotPublishTheRequestedState() {
+    PipelineRun run = PipelineRun.builder().runId("run-race").status("WORKING").build();
+    when(runRepo.findById("run-race")).thenReturn(Optional.of(run));
+    when(runRepo.transitionActiveStatus("run-race", "WORKING", "REVIEWING")).thenReturn(0);
+    writer.updateStatus("run-race", "REVIEWING");
+    verify(broadcaster, never()).emit(eq("run-race"), any(RunEvent.class));
+    verify(runRepo, never()).save(any());
   }
 
   @Test

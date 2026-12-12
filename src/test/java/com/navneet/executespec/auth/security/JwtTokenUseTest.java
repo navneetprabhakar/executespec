@@ -122,4 +122,51 @@ class JwtTokenUseTest {
         .as("the legacy type=refresh marker still rotates")
         .isTrue();
   }
+
+  @Test
+  void sseTokenHonorsGlobalRevocation() {
+    FeatureFlagService flags = mock(FeatureFlagService.class);
+    JwtUtil scoped = new JwtUtil(SECRET, 15, 7, TestObjectProviders.of(flags));
+    String token = scoped.generateSseToken("user-1", "run-1");
+    when(flags.getString("force_logout_epoch", null))
+        .thenReturn(Instant.now().plusSeconds(1).toString());
+    assertThat(scoped.validateSseToken(token, "run-1")).isNull();
+  }
+
+  @Test
+  void sseRejectsExpiredOrUnboundedCredentialsAndPerUserInvalidation() {
+    Instant now = Instant.now();
+    String expired =
+        Jwts.builder()
+            .subject("user-1")
+            .claim("scope", "sse")
+            .claim("runId", "run-1")
+            .issuedAt(Date.from(now.minusSeconds(600)))
+            .expiration(Date.from(now.minusSeconds(1)))
+            .signWith(key)
+            .compact();
+    String noExpiry =
+        Jwts.builder()
+            .subject("user-1")
+            .claim("scope", "sse")
+            .claim("runId", "run-1")
+            .issuedAt(Date.from(now))
+            .signWith(key)
+            .compact();
+    String noIssuedAt =
+        Jwts.builder()
+            .subject("user-1")
+            .claim("scope", "sse")
+            .claim("runId", "run-1")
+            .expiration(Date.from(now.plusSeconds(300)))
+            .signWith(key)
+            .compact();
+    for (String token : java.util.List.of(expired, noExpiry, noIssuedAt)) {
+      assertThat(jwtUtil.validateSseToken(token, "run-1")).isNull();
+    }
+    assertThat(
+            jwtUtil.validateSseToken(
+                jwtUtil.generateSseToken("user-1", "run-1"), "run-1", Instant.now().plusSeconds(1)))
+        .isNull();
+  }
 }

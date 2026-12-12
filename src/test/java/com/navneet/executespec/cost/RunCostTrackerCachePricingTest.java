@@ -204,4 +204,11 @@ class RunCostTrackerCachePricingTest {
         .thenReturn(Optional.empty());
     assertThat(price("anthropic", "no-such-model", 1_000_000, 1_000_000, 0, 0)).isZero();
   }
+
+  @Test
+  void openRouterOwnerFallbackStillUsesCachedInclusiveWireTokens() throws Exception {
+    seedPricing("anthropic", "claude-synthetic", 10.0, 1.0, 20.0);
+    assertThat(price("openrouter", "claude-synthetic", 100, 20, 0, 50))
+        .isEqualTo(0.00095, within(0.000000001));
+  }
 }

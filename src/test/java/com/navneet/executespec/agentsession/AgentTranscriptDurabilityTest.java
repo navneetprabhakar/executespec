@@ -35,7 +35,7 @@ class AgentTranscriptDurabilityTest {
       throws Exception {
     String response = responseWithLines(lineCount);
     AgentTurn turn = streamingTurn();
-    when(turnRepository.findById("turn-1")).thenReturn(Optional.of(turn));
+    when(turnRepository.findByIdForUpdate("turn-1")).thenReturn(Optional.of(turn));
     when(eventRepository.findByTurnIdOrderByCreatedAtAsc("turn-1")).thenReturn(java.util.List.of());
 
     service().completeStreamTurn(context(), response, null, "OK");

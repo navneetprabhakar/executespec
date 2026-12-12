@@ -488,3 +488,61 @@ turns separately from runs.
   route/reason-code hydration from stored trace events.
 - `AgentSessionServiceActionLifecycleTest` also pins run-scoped session creation: `RunAccessGuard`
   is required, the run's project is persisted, and the response carries `runId`.
+
+## Session replay tenant guard (2026-12-10)
+
+Creation replay checks both owner and the effective organization supplied by the facade before
+returning an existing session. `AgentSessionTenantPolicy` holds the tenant comparison shared by
+reads and replay. Legacy null-org rows retain owner-only eligibility; reserved fixture IDs stay
+rejected before lookup. Replay does not update provider preferences, models or persistence.
+The historical terminal audit register referenced above is absent from this checkout; no audit
+tag or terminal qualification is inferred from it. This change repairs session authorization,
+without changing CLI/web DTOs or turn lifecycle.
+
+## Atomic streamed-turn settlement (2026-12-10, repair batch 2)
+
+`AgentStreamTurnLifecycle` requires an owning transaction (MANDATORY). Completion, failure and
+disconnect load the turn using `AgentTurnRepository.findByIdForUpdate`, the same row-lock seam
+used by recovery. The first committed transition out of STREAMING owns the turn update, usage
+projection and terminal event in that transaction. Subsequent callbacks are no-ops, including
+terminal events; committed cancellation cannot be overwritten by a late success/failure.
+Completing back into STREAMING is invalid. A simultaneous race follows the committed winner;
+this does not change the independent operation lease/cancellation protocol.
+
+Event names/payloads and usage source identity remain unchanged. INCLUDED usage is not customer
+billing. Historical ledger rows are not rewritten, and the existing nonunique usage source index
+is unchanged: at-most-once projection is guaranteed by the locked turn transition, not a new
+index. All writers must run the repaired protocol; mixed old/new writer deployment is unqualified.
+
+`AgentStreamSettlementPostgresIntegrationTest` executes the real repositories, Spring transaction
+proxy and owning migration subset (V240, V247, V262, V356) in a fresh isolated PostgreSQL schema.
+It covers two-way/three-way races, committed-cancel replay, event-write rollback and mandatory
+transaction enforcement. Run explicitly with Java 21:
+
+```bash
+mvn -Pintegration -Dtest=AgentStreamSettlementPostgresIntegrationTest test
+```
+
+By default it uses a disposable PostgreSQL 16 Testcontainer. A disposable local database can be
+selected with `-Drepair.postgres.url=jdbc:postgresql://127.0.0.1:55439/executespec_repair_test`,
+`-Drepair.postgres.user=repair_test` and `-Drepair.postgres.password=synthetic`. The local repair
+qualification used PostgreSQL 18.1 because Docker was unavailable. This is transaction-boundary
+qualification, not a full migration-chain, application boot, process-crash or live-provider test.
+
+## History reset and writer workspace admission (2026-12-11)
+
+Explicit history reset shares archive's session-row lock and live-work checks. Streaming turns,
+client-owed tool results, writer reservations, active children and unfinished linked runs refuse
+reset; archived sessions retain their transcript. Successful idle reset keeps its existing response
+and spend-ledger preservation contract. Writer workspace IDs reject dot segments, and derived
+session/run roots are checked for containment and symlink components before and after creation.
+This does not turn the default-disabled implementer into client-side execution.
+
+`ImplementerTurnLifecycle` now owns prepared and terminal turn/checkpoint transactions. It inserts
+the STREAMING parent before the PREPARED event, preserves terminal/cancelled status under a turn
+lock, and stores FAILED as a bounded state with diagnostic detail in the checkpoint. Preparation
+and tool binding run inside the reservation-release scope. The migration-subset PostgreSQL fixture
+covers FK ordering, event-write rollback, terminal replay and history-reset admission.
+`ImplementerVerificationTracker` requires successful mutation receipts and concrete post-mutation
+build/test evidence. A transport OK, nonzero build, unavailable test run, later write or stale result
+does not certify completion. This seam remains disabled unless its existing flag is enabled.

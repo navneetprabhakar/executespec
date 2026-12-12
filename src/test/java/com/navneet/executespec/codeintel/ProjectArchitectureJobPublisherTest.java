@@ -808,6 +808,7 @@ class ProjectArchitectureJobPublisherTest {
     Instant now = Instant.now();
     return new ProjectArchitectureJobStore.Job(
         UUID.randomUUID(),
+        ArchitectureBudget.STANDARD_V1,
         "project-1",
         "org-1",
         "actor-1",

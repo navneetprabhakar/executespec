@@ -261,9 +261,7 @@ public class RunCostEvidenceService {
    * genuine zero-token, zero-cost SUCCESS stays KNOWN.
    */
   private static boolean isUnknownCost(RunStepUsage row) {
-    if (!SUCCESS.equalsIgnoreCase(row.getAttemptStatus())) return true;
-    if (row.getCostUsd() < 0d) return true;
-    return row.getCostUsd() == 0d && (row.getInputTokens() > 0 || row.getOutputTokens() > 0);
+    return !SuccessfulCostEvidence.known(row);
   }
 
   private static long orZero(Long value) {

@@ -241,3 +241,27 @@ Two defects made every project-chat turn fail while runs kept working:
    drift failed every dispatch `POLICY_STALE` on a policy that never changed. The snapshot now uses
    the resolver's normalized mode — one derivation on both sides. Pinned by
    `LlmExecutionPolicyFactoryAggregatorTest.snapshotUsesResolverNormalizedKeySourceModeNotRawOrgColumn`.
+
+
+## Monotonic operation heartbeats (2026-12-10)
+
+`LlmExecutionOperation.heartbeat` preserves the maximum of the current lease expiry and the
+requested renewal. Admission may already have extended ownership beyond a short worker heartbeat;
+shortening it violates the V351 same-attempt trigger. Heartbeats still require the exact live
+owner/token/attempt and reject cancellation. They do not rewrite the separate no-reclaim horizon.
+No migration or LEGACY/SHADOW/ENFORCED default changed.
+
+`LlmOperationHeartbeatPostgresIntegrationTest` qualifies real Hibernate repositories and the
+Spring-proxied heartbeat/resume service against verbatim V282/V316/V350/V351/V354 lifecycle DDL.
+Dependency-only tables are minimal fixtures; this is not the full migration chain or the atomic
+provider budget/intent admission cohort. The disposable local PostgreSQL override follows the
+settlement fixture; the default CI path uses PostgreSQL 16 Testcontainers.
+
+### Missing usage and token ceilings (2026-12-10)
+
+`LlmExecutionBudgetGate` refuses another reservation under an input/output/total-token ceiling
+when the successful canonical ledger contains explicit `usage_reported=0` evidence for that
+context. This closes the gap between a completed attempt and known token spend. Existing dollar
+unknown-cost checks, exact context locking, in-flight output reservation and V0/V1 policy remain.
+Legacy rows without the marker are not reclassified. See cost/CLAUDE.md and the PostgreSQL usage
+repository fixture; no operation or policy migration/rollout is changed.

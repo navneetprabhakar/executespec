@@ -46,6 +46,38 @@ import org.mockito.junit.jupiter.MockitoExtension;
 class ScmPushServiceApplyPublicationAdmissionTest {
 
   @Mock private GitTool gitTool;
+  @Mock private PublicationDispatchService dispatch;
+
+  private void prepare(String path) {
+    var repo =
+        new PublicationPreparationStore.PreparedRepository(
+            java.util.UUID.randomUUID(),
+            "acme/customer-repo",
+            "b".repeat(64),
+            path,
+            "executespec/run-appl",
+            "c".repeat(40),
+            "d".repeat(40),
+            "a".repeat(40),
+            true,
+            false,
+            "fixture",
+            java.time.Instant.now());
+    var prepared = new PublicationPreparationService.RequiredPreparation(null, List.of(repo));
+    var admission =
+        new PublicationAdmissionService.Admission(
+            "a".repeat(64), "PUBLICATION_ELIGIBLE", null, prepared);
+    when(publicationAdmissionService.assertEligible(org.mockito.ArgumentMatchers.any()))
+        .thenReturn(admission);
+    when(dispatch.push(
+            eq(admission),
+            eq(repo),
+            anyString(),
+            org.mockito.ArgumentMatchers.isNull(),
+            org.mockito.ArgumentMatchers.any()))
+        .thenAnswer(inv -> inv.<java.util.function.Supplier<GitToolResult>>getArgument(4).get());
+  }
+
   @Mock private GitHubRepoService gitHubRepoService;
   @Mock private BitbucketRepoService bitbucketRepoService;
   @Mock private AgentProperties props;
@@ -172,13 +204,15 @@ class ScmPushServiceApplyPublicationAdmissionTest {
     when(appUserRepository.findById("user-1")).thenReturn(Optional.of(user));
     when(pullRequestRecordRepository.findByRunIdOrderByCreatedAtAsc(run.getRunId()))
         .thenReturn(List.of());
-    when(gitTool.pushToExistingBranch(
+    prepare(".");
+    when(gitTool.pushPreparedCommit(
             eq(run.getRunId()),
             eq("."),
             eq(run.getRepoUrl()),
             eq("ghp_test"),
             anyString(),
-            eq("fix: preserve endpoint")))
+            eq("a".repeat(40)),
+            org.mockito.ArgumentMatchers.isNull()))
         .thenReturn(GitToolResult.ok("executespec/run-appl"));
 
     ScmPushService.ApplyPushResult result = service.pushApplyChanges(run, "fix: preserve endpoint");
@@ -197,13 +231,14 @@ class ScmPushServiceApplyPublicationAdmissionTest {
     order.verify(publicationGuard).assertGitWorkspaceSafe(run.getRunId());
     order
         .verify(gitTool)
-        .pushToExistingBranch(
+        .pushPreparedCommit(
             eq(run.getRunId()),
             eq("."),
             eq(run.getRepoUrl()),
             eq("ghp_test"),
             anyString(),
-            eq("fix: preserve endpoint"));
+            eq("a".repeat(40)),
+            org.mockito.ArgumentMatchers.isNull());
     verify(gitTool, never())
         .pushToBranch(anyString(), anyString(), anyString(), anyString(), anyString());
   }
@@ -217,13 +252,15 @@ class ScmPushServiceApplyPublicationAdmissionTest {
     when(appUserRepository.findById("user-1")).thenReturn(Optional.of(user));
     when(pullRequestRecordRepository.findByRunIdOrderByCreatedAtAsc(run.getRunId()))
         .thenReturn(List.of());
-    when(gitTool.pushToExistingBranch(
+    prepare(".");
+    when(gitTool.pushPreparedCommit(
             eq(run.getRunId()),
             eq("."),
             eq(run.getRepoUrl()),
             eq("ghp_test"),
             anyString(),
-            eq("fix: preserve endpoint")))
+            eq("a".repeat(40)),
+            org.mockito.ArgumentMatchers.isNull()))
         .thenReturn(GitToolResult.err("push failed: rejected (non-fast-forward)"));
 
     ScmPushService.ApplyPushResult result = service.pushApplyChanges(run, "fix: preserve endpoint");
@@ -261,13 +298,15 @@ class ScmPushServiceApplyPublicationAdmissionTest {
     when(projectRepoRepository.findById(missingId)).thenReturn(Optional.empty());
     when(pullRequestRecordRepository.findByRunIdOrderByCreatedAtAsc(run.getRunId()))
         .thenReturn(List.of());
-    when(gitTool.pushToExistingBranch(
+    prepare("repos/customer-repo");
+    when(gitTool.pushPreparedCommit(
             eq(run.getRunId()),
             eq("repos/customer-repo"),
             eq("https://github.com/acme/customer-repo"),
             eq("ghp_test"),
             anyString(),
-            eq("fix: endpoint")))
+            eq("a".repeat(40)),
+            org.mockito.ArgumentMatchers.isNull()))
         .thenReturn(GitToolResult.ok("executespec/run-appl"));
 
     ScmPushService.ApplyPushResult result = service.pushApplyChanges(run, "fix: endpoint");
@@ -292,5 +331,17 @@ class ScmPushServiceApplyPublicationAdmissionTest {
         .repoMode("EXISTING")
         .repoUrl("https://github.com/acme/customer-repo")
         .build();
+  }
+
+  @Test
+  void missingPreparedReceiptCannotPushMutableWorkspace() {
+    var run = existingRun();
+    var user = new AppUser();
+    user.setId("user-1");
+    user.setGithubPat("synthetic");
+    when(appUserRepository.findById("user-1")).thenReturn(Optional.of(user));
+    var result = service.pushApplyChanges(run, "test");
+    assertThat(result.publicationEligible()).isFalse();
+    verifyNoInteractions(gitTool, dispatch);
   }
 }

@@ -1004,9 +1004,10 @@ claim in a tool result — never invent a runId, score, or status.""";
               + "the user to continue merely because the tool budget ended.";
     }
     conversation.add(new UserMessage(finalSynthesisInstruction));
+    beforeRound.run();
+    if (turnGuard != null) turnGuard.beforeModelRound(providerName, modelName);
+    ChatResponse finalResponse;
     try {
-      beforeRound.run();
-      if (turnGuard != null) turnGuard.beforeModelRound(providerName, modelName);
       LlmRequest finalRequest =
           LlmRequest.builder()
               .retryProfile(LlmRequest.RetryProfile.INTERACTIVE)
@@ -1020,25 +1021,12 @@ claim in a tool result — never invent a runId, score, or status.""";
               .maxTokens(FINAL_SYNTHESIS_MAX_TOKENS)
               .toolsOverride(List.of())
               .build();
-      ChatResponse finalResponse = router.call(finalRequest);
-      String finalText =
-          finalResponse.getResults().stream()
-              .map(generation -> generation.getOutput().getText())
-              .filter(text -> text != null && !text.isBlank())
-              .collect(java.util.stream.Collectors.joining("\n"));
-      if (!finalText.isBlank() && !ToolProtocolLeakGuard.containsProtocolMarkup(finalText)) {
-        sink.token(contextSanitizer.sanitizeOutput(finalText));
-        if (responseWasTruncated(finalResponse)) {
-          sink.token(
-              "\n\n_(The provider stopped at its output limit, so this synthesis is incomplete.)_");
-        }
-      } else {
-        sink.token(
-            "_(I could not produce a safe grounded answer. Internal provider tool output was "
-                + "suppressed.)_");
+      finalResponse = router.call(finalRequest);
+    } catch (RuntimeException synthesisFailure) {
+      if (com.navneet.executespec.agent.LlmFailurePolicy.isTerminalControlFailure(
+          synthesisFailure)) {
+        throw synthesisFailure;
       }
-      return completedRounds + 1;
-    } catch (Exception synthesisFailure) {
       log.warn(
           "spec-chat final synthesis failed for session {}: {}",
           sessionId,
@@ -1048,6 +1036,23 @@ claim in a tool result — never invent a runId, score, or status.""";
               + "executed.)_");
       return completedRounds + 1;
     }
+    String finalText =
+        finalResponse.getResults().stream()
+            .map(generation -> generation.getOutput().getText())
+            .filter(text -> text != null && !text.isBlank())
+            .collect(java.util.stream.Collectors.joining("\n"));
+    if (!finalText.isBlank() && !ToolProtocolLeakGuard.containsProtocolMarkup(finalText)) {
+      sink.token(contextSanitizer.sanitizeOutput(finalText));
+      if (responseWasTruncated(finalResponse)) {
+        sink.token(
+            "\n\n_(The provider stopped at its output limit, so this synthesis is incomplete.)_");
+      }
+    } else {
+      sink.token(
+          "_(I could not produce a safe grounded answer. Internal provider tool output was "
+              + "suppressed.)_");
+    }
+    return completedRounds + 1;
   }
 
   static boolean responseWasTruncated(ChatResponse response) {
@@ -1148,7 +1153,8 @@ claim in a tool result — never invent a runId, score, or status.""";
     // truncation marker rather than silently starving the request.
     int lastIndex = conversation.size() - 1;
     Map<String, Object> latestRow = conversation.get(lastIndex);
-    Message latest = translateRow(latestRow, ChatToolPolicy.MAX_CONVERSATION_CHARS);
+    InlineMediaBudget mediaBudget = new InlineMediaBudget();
+    Message latest = translateRow(latestRow, ChatToolPolicy.MAX_CONVERSATION_CHARS, mediaBudget);
     int remaining = ChatToolPolicy.MAX_CONVERSATION_CHARS - rowContentLength(latestRow);
     if (remaining < 0) remaining = 0;
 
@@ -1156,7 +1162,9 @@ claim in a tool result — never invent a runId, score, or status.""";
     // chronological order for the model.
     List<Message> older = new ArrayList<>();
     boolean truncated = false;
-    for (int i = lastIndex - 1; i >= 0; i--) {
+    int firstIndex = Math.max(0, conversation.size() - ChatToolPolicy.MAX_CONVERSATION_ROWS);
+    truncated = firstIndex > 0;
+    for (int i = lastIndex - 1; i >= firstIndex; i--) {
       Map<String, Object> m = conversation.get(i);
       if (m == null) continue;
       if (remaining <= 0) {
@@ -1165,7 +1173,7 @@ claim in a tool result — never invent a runId, score, or status.""";
       }
       int len = rowContentLength(m);
       if (len > remaining) truncated = true; // this row will be truncated to fit
-      Message translated = translateRow(m, remaining);
+      Message translated = translateRow(m, remaining, mediaBudget);
       if (translated == null) continue;
       older.add(translated);
       remaining -= Math.min(len, remaining);
@@ -1202,7 +1210,8 @@ claim in a tool result — never invent a runId, score, or status.""";
    * context; they never become an authoritative {@link AssistantMessage}, so a caller cannot forge
    * a prior model conclusion or completion claim that the next model call would treat as its own.
    */
-  private Message translateRow(Map<String, Object> row, int maxContentChars) {
+  private Message translateRow(
+      Map<String, Object> row, int maxContentChars, InlineMediaBudget mediaBudget) {
     if (row == null) return null;
     Object c = row.get("content");
     String content = c == null ? "" : String.valueOf(c);
@@ -1227,7 +1236,7 @@ claim in a tool result — never invent a runId, score, or status.""";
                     "CLIENT_CONTEXT", sanitizeUserContent(content)));
       default:
         String text = sanitizeUserContent(content);
-        List<Media> media = boundedMedia(row.get("mediaAttachments"));
+        List<Media> media = boundedMedia(row.get("mediaAttachments"), mediaBudget);
         if (media.isEmpty()) return new UserMessage(text);
         UserMessage.Builder builder = UserMessage.builder().text(text);
         media.forEach(builder::media);
@@ -1241,24 +1250,39 @@ claim in a tool result — never invent a runId, score, or status.""";
    * one turn's rows, so a request cannot allocate many large decoded images while its declared
    * conversation budget stays empty. Over-limit or non-image rows are dropped, not decoded.
    */
-  private List<Media> boundedMedia(Object rawMedia) {
+  private record InlineMediaIdentity(String mime, String base64) {}
+
+  private static final class InlineMediaBudget {
+    int items;
+    int candidates;
+    long totalBytes;
+    final java.util.Set<InlineMediaIdentity> seen = new java.util.HashSet<>();
+  }
+
+  private List<Media> boundedMedia(Object rawMedia, InlineMediaBudget budget) {
     if (!(rawMedia instanceof List<?> mediaRows) || mediaRows.isEmpty()) return List.of();
     List<Media> out = new ArrayList<>();
-    long totalBytes = 0;
-    java.util.Set<String> seen = new java.util.HashSet<>();
     for (Object raw : mediaRows) {
-      if (out.size() >= ChatToolPolicy.MAX_MEDIA_ITEMS) break;
+      if (budget.items >= ChatToolPolicy.MAX_MEDIA_ITEMS
+          || budget.candidates++ >= ChatToolPolicy.MAX_MEDIA_CANDIDATES) break;
       if (!(raw instanceof Map<?, ?> row)) continue;
       String mime = row.get("mimeType") == null ? "" : String.valueOf(row.get("mimeType"));
       String base64 = row.get("dataBase64") == null ? "" : String.valueOf(row.get("dataBase64"));
       if (base64.isBlank() || !mime.startsWith("image/")) continue;
       // Dedup identical payloads so N copies of one image count once against the caps.
-      if (!seen.add(mime + "|" + base64)) continue;
+      var identity = new InlineMediaIdentity(mime, base64);
+      if (budget.seen.contains(identity)) continue;
       // Bound the DECODED size from the encoded length before allocating: Base64 decodes to ~3/4 of
       // its character count, so an oversized item is rejected without ever decoding it.
       long estimatedBytes = (long) (base64.length() * 3L / 4L);
       if (estimatedBytes > ChatToolPolicy.MAX_MEDIA_ITEM_BYTES) continue;
-      if (totalBytes + estimatedBytes > ChatToolPolicy.MAX_MEDIA_TOTAL_BYTES) break;
+      if (budget.totalBytes + estimatedBytes > ChatToolPolicy.MAX_MEDIA_TOTAL_BYTES) continue;
+      org.springframework.util.MimeType parsedMime;
+      try {
+        parsedMime = MimeTypeUtils.parseMimeType(mime);
+      } catch (IllegalArgumentException invalidMime) {
+        continue;
+      }
       byte[] bytes;
       try {
         bytes = java.util.Base64.getDecoder().decode(base64);
@@ -1266,13 +1290,15 @@ claim in a tool result — never invent a runId, score, or status.""";
         continue; // fail-closed on malformed payloads
       }
       if (bytes.length > ChatToolPolicy.MAX_MEDIA_ITEM_BYTES) continue;
-      if (totalBytes + bytes.length > ChatToolPolicy.MAX_MEDIA_TOTAL_BYTES) break;
-      totalBytes += bytes.length;
+      if (budget.totalBytes + bytes.length > ChatToolPolicy.MAX_MEDIA_TOTAL_BYTES) continue;
+      budget.totalBytes += bytes.length;
+      budget.items++;
+      budget.seen.add(identity);
       String filename =
           row.get("filename") == null ? "attachment" : String.valueOf(row.get("filename"));
       out.add(
           new Media(
-              MimeTypeUtils.parseMimeType(mime),
+              parsedMime,
               new ByteArrayResource(bytes) {
                 @Override
                 public String getFilename() {

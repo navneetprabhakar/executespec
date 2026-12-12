@@ -1,5 +1,6 @@
 import {Check} from 'lucide-react';
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
+import {useSessionGeneration} from '@/hooks/useSessionGeneration';
 import {Link, Navigate, useLocation, useNavigate, useParams} from 'react-router-dom';
 import * as api from '@/lib/api';
 import {IdeBadge, IdeLoader, statusKind} from '@/ide/IdeKit';
@@ -33,6 +34,20 @@ function fmtWhen(iso?: string | null): string {
 // recent project work, all inside the Console route outlet.
 export default function IdeProject() {
   const {projectId} = useParams();
+  const generation = useSessionGeneration();
+  return <ScopedIdeProject key={`${generation}:${projectId}`} />;
+}
+
+function ScopedIdeProject() {
+  const {projectId} = useParams();
+  const mounted = useRef(false);
+  const submitting = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const navigate = useNavigate();
   const location = useLocation();
   // §3.4 — explicit compose intent (the Start tab + Overview CTA
@@ -43,6 +58,7 @@ export default function IdeProject() {
   const tier = useAuthStore(selectNormalizedTier);
   const [project, setProject] = useState<api.ProjectDto | null>(null);
   const [repos, setRepos] = useState<Repo[]>([]);
+  const [reposLoaded, setReposLoaded] = useState(false);
   // D4 — this effect coordinates three loads against a shared `loading` /
   // `runsLoaded` gate, so it keeps manual state and uses the shared classifier
   // rather than the `useAsyncData` hook.
@@ -83,6 +99,7 @@ export default function IdeProject() {
       .then((list) => {
         const loadedRepos = (list as unknown as Repo[]) ?? [];
         setRepos(loadedRepos);
+        setReposLoaded(true);
         setReposFailure(null);
         // Project runs are explicit about their code boundary. The previous UI displayed every
         // linked repo as selected while leaving this array empty, so the request omitted
@@ -146,6 +163,11 @@ export default function IdeProject() {
   useEffect(() => setModelName(''), [provider]);
 
   async function submit() {
+    if (!mounted.current || submitting.current) return;
+    if (!projectId || !reposLoaded || reposFailure) {
+      setErr('Load the project repositories before starting work.');
+      return;
+    }
     if (!spec.trim()) {
       setErr('Describe what to build first.');
       return;
@@ -165,6 +187,7 @@ export default function IdeProject() {
       );
       return;
     }
+    submitting.current = true;
     setBusy(true);
     setErr('');
     try {
@@ -195,8 +218,11 @@ export default function IdeProject() {
       // handling, so sending it to /live stranded the user on a live console for a run that is not
       // running and shows no approve/reject control. Route PRODUCTION to the plan gate (which owns
       // the tested approve/cancel flow and forwards already-approved runs), PROTOTYPE to /live.
-      navigate(mode === 'PRODUCTION' ? `/plan/${res.runId}` : `/live/${res.runId}`);
+      if (mounted.current)
+        navigate(mode === 'PRODUCTION' ? `/plan/${res.runId}` : `/live/${res.runId}`);
     } catch (e: unknown) {
+      if (!mounted.current) return;
+      submitting.current = false;
       setErr(e instanceof Error ? e.message : 'Submit failed.');
       setBusy(false);
     }
@@ -494,7 +520,12 @@ export default function IdeProject() {
         className='ide-btn'
         onClick={submit}
         disabled={
-          busy || providerReadiness.loading || providerReadiness.error || !selectedProviderReady
+          busy ||
+          !reposLoaded ||
+          !!reposFailure ||
+          providerReadiness.loading ||
+          providerReadiness.error ||
+          !selectedProviderReady
         }
       >
         {busy ? 'Submitting…' : 'Start work'}

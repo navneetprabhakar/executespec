@@ -43,6 +43,7 @@ class ActivityAuditAppendContractTest {
             .eventType("CHAT_CONFIRMATION_CONSUMED")
             .entityType("PROJECT_CHAT")
             .entityId("confirmation-1")
+            .createdAt(java.time.Instant.parse("2026-12-12T01:02:03.123456789Z"))
             .build());
 
     var order = inOrder(lockQuery, repository);
@@ -50,6 +51,11 @@ class ActivityAuditAppendContractTest {
     order.verify(repository).findChainTail();
     ArgumentCaptor<ActivityAudit> saved = ArgumentCaptor.forClass(ActivityAudit.class);
     verify(repository).save(saved.capture());
+    assertThat(saved.getValue().getCreatedAt())
+        .isEqualTo(java.time.Instant.parse("2026-12-12T01:02:03.123456Z"));
+    assertThat(saved.getValue().getRowHash())
+        .isEqualTo(
+            ActivityAuditService.computeRowHash(saved.getValue().getPrevHash(), saved.getValue()));
     assertThat(saved.getValue().getChainSeq()).isEqualTo(42L);
     assertThat(saved.getValue().getPrevHash()).isEqualTo("0".repeat(64));
     assertThat(saved.getValue().getRowHash()).hasSize(64);

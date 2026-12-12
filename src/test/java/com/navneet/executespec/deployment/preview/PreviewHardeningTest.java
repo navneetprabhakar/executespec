@@ -324,16 +324,13 @@ class PreviewHardeningTest {
     }
 
     @Test
-    @DisplayName("a pattern present in both files is not duplicated in the merged output")
-    void dedupesSharedPatterns() {
-      String merged =
-          PreviewArtifactWriter.mergeDockerIgnore(
-              "node_modules\ncoverage\n", "node_modules\n.env\n");
-
-      int first = merged.indexOf("node_modules");
-      int last = merged.lastIndexOf("node_modules");
-      assertThat(first).isEqualTo(last); // appears exactly once
-      assertThat(merged).contains(".env"); // non-duplicate generated pattern still added
+    @DisplayName("mandatory exclusions win after customer negations and repeated writes")
+    void finalExclusions() {
+      String customer = "node_modules\n!node_modules\n";
+      String generated = "node_modules\n.env\n";
+      String merged = PreviewArtifactWriter.mergeDockerIgnore(customer, generated);
+      assertThat(merged).startsWith(customer).endsWith(generated);
+      assertThat(PreviewArtifactWriter.mergeDockerIgnore(merged, generated)).isEqualTo(merged);
     }
 
     @Test

@@ -408,3 +408,16 @@ its exact `workspaceGenerationAttemptId`. Historical or other-attempt snapshots 
 even if run/task ids and timestamps match or best-effort snapshot deletion failed. Final acceptance
 failure output reaches only the private retry diagnostics and a wrapped provider recovery note;
 `TaskOutcome.acceptanceDiagnostics` is excluded from public JSON.
+
+## Captured recovery identity for evidence writes (2026-12-11)
+
+Sequential task and continuation dispatch capture the task recovery generation before provider work.
+Goal-decision and initial-route persistence receive that captured value rather than reading a newer
+worker's mutable map entry at completion. Missing identity refuses the evidence write. Goal updates
+check the generation under the existing transactional row lock and preserve CANCELLED/ABORTED;
+route updates touch only requested-route fields under run/task/generation predicates. Physical-route
+usage remains ledger-owned. This does not replace workspace-generation/operation dispatch authority.
+The legacy four-argument goal writer is generation-zero only; current executor paths pass an explicit
+captured generation. Post-review orchestrator evidence carries the captured generation through JSON-ignored
+`TaskOutcome.recoveryAttempt` and persists before broadcasting or authorizing continuation.
+`TaskDecisionPersistence` isolates capture and persistence delegation from the executor.

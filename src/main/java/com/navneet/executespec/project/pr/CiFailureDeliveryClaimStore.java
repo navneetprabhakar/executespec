@@ -17,6 +17,7 @@ import lombok.RequiredArgsConstructor;
  * token; an in-flight or dispatched claim can never be acquired by a second delivery.
  */
 @Component
+@lombok.extern.slf4j.Slf4j
 @RequiredArgsConstructor
 class CiFailureDeliveryClaimStore {
 
@@ -190,18 +191,103 @@ class CiFailureDeliveryClaimStore {
     throw new IllegalStateException("CI delivery claim conflict after locked admission");
   }
 
+  /**
+   * Repair abandoned reservations even when no redelivery arrives. Lock the PR first, just as claim
+   * and bindAtInsert do. Only a signed delivery may initiate work. This sweep never spends.
+   */
+  @org.springframework.scheduling.annotation.Scheduled(
+      fixedDelayString = "PT2M",
+      initialDelayString = "PT2M")
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public void reconcileExpired() {
+    var candidates =
+        jdbc.query(
+            """
+select p.id,c.finding_key,c.claim_token
+  from ci_failure_delivery_claim c join pull_request_record p on p.id=c.pull_request_record_id
+ where c.status='CLAIMED' and c.lease_expires_at<=clock_timestamp()
+ order by c.lease_expires_at,c.finding_key limit 32 for update of p skip locked
+""",
+            (rs, n) -> new Expired(rs.getObject(1, UUID.class), rs.getString(2), rs.getLong(3)));
+    for (var candidate : candidates) {
+      var existing =
+          jdbc.queryForList(
+              """
+select run_id from pipeline_run where triggered_by_finding=? and run_mode='PATCH' limit 2
+""",
+              String.class,
+              candidate.key());
+      if (existing.size() > 1) {
+        log.error("Ambiguous CI delivery for PR {}", candidate.pr());
+        continue;
+      }
+      boolean missing = existing.isEmpty();
+      int changed =
+          jdbc.update(
+              """
+              update ci_failure_delivery_claim set status=?, run_id=?, error_code=?,
+                completed_at=clock_timestamp(),updated_at=clock_timestamp(),lease_expires_at=null
+              where finding_key=? and claim_token=? and status='CLAIMED'
+                and pull_request_record_id=? and lease_expires_at<=clock_timestamp()
+              """,
+              missing ? "FAILED" : "DISPATCHED",
+              missing ? null : existing.getFirst(),
+              missing ? "EXPIRED_REDELIVERY_REQUIRED" : null,
+              candidate.key(),
+              candidate.token(),
+              candidate.pr());
+      if (changed == 1 && missing) {
+        jdbc.update(
+            """
+            update pull_request_record set ci_auto_fix_attempts=greatest(0,ci_auto_fix_attempts-1),
+              updated_at=clock_timestamp() where id=?
+            """,
+            candidate.pr());
+        log.warn("Expired CI reservation for PR {} requires signed redelivery", candidate.pr());
+      }
+    }
+  }
+
+  private record Expired(UUID pr, String key, long token) {}
+
+  @Transactional(propagation = Propagation.MANDATORY)
+  void bindAtInsert(Claim claim, String run, UUID pr, String head) {
+    String status =
+        jdbc.queryForObject(
+            "select status from pull_request_record where id=? for update", String.class, pr);
+    if (!"OPEN".equals(status)
+        || jdbc.update(
+                """
+update ci_failure_delivery_claim set status='DISPATCHED',run_id=?,lease_expires_at=null,
+completed_at=clock_timestamp(),updated_at=clock_timestamp(),error_code=null
+where finding_key=? and claim_token=? and status='CLAIMED'
+and lease_expires_at>clock_timestamp() and pull_request_record_id=? and head_sha=?
+and exists(select 1 from pipeline_run where run_id=? and triggered_by_finding=? and run_mode='PATCH')
+""",
+                run,
+                claim.findingKey(),
+                claim.token(),
+                pr,
+                head,
+                run,
+                claim.findingKey())
+            != 1)
+      throw new IllegalStateException("CI delivery no longer owns this PATCH insertion");
+  }
+
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   boolean complete(Claim claim, String runId) {
     return jdbc.update(
             """
-            UPDATE ci_failure_delivery_claim
-            SET status='DISPATCHED', run_id=?, lease_expires_at=NULL, error_code=NULL,
-                completed_at=clock_timestamp(), updated_at=clock_timestamp()
-            WHERE finding_key=? AND status='CLAIMED' AND claim_token=?
-            """,
+UPDATE ci_failure_delivery_claim
+SET status='DISPATCHED', run_id=?, lease_expires_at=NULL, error_code=NULL,
+    completed_at=clock_timestamp(), updated_at=clock_timestamp()
+WHERE finding_key=? AND claim_token=? AND ((status='CLAIMED' AND lease_expires_at>clock_timestamp()) OR (status='DISPATCHED' AND run_id=?))
+""",
             runId,
             claim.findingKey(),
-            claim.token())
+            claim.token(),
+            runId)
         == 1;
   }
 

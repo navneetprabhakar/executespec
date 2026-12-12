@@ -127,12 +127,7 @@ final class RunTestsEnvelope {
     return env.toString();
   }
 
-  /**
-   * Non-pytest envelope — same field shape so the V182 completeTask gate works on every stack:
-   * green run ⇒ {@code "failed":[]} + {@code "errored":[]} + {@code "exit_code":0}; red run ⇒ a
-   * failed entry (Go gets real {@code --- FAIL:} names; others get a framework-level entry) so the
-   * gate blocks. Deliberately under-parsed beyond that — the model reads raw_tail.
-   */
+  /** Same envelope fields across frameworks; exit zero alone never proves test execution. */
   String genericEnvelope(
       ExecutionContext ctx,
       TestCommandResolver.Framework framework,
@@ -168,15 +163,35 @@ final class RunTestsEnvelope {
       entry.put("test_id", framework.name().toLowerCase() + " suite");
       entry.put("message", "non-zero exit " + exit + " — see raw_tail");
     }
-    if (exit == 0) {
-      for (String id : requestedIds) passed.add(id);
-    }
-
+    var counts = com.navneet.executespec.smoketest.TestOutputParser.parse(framework, output, exit);
+    boolean provenPassing =
+        exit == 0
+            && failed.isEmpty()
+            && counts.isPresent()
+            && counts.get().getPassed() > 0
+            && counts.get().getFailed() == 0
+            && counts.get().getErrors() == 0;
+    counts.ifPresent(
+        count -> {
+          env.put("tests_passed", count.getPassed());
+          env.put("tests_total", count.getTotalTests());
+          env.put("tests_failed", count.getFailed());
+          env.put("tests_errors", count.getErrors());
+        });
+    // Aggregate counts cannot identify which requested selectors actually ran.
+    ArrayNode unreported = env.putArray("unreported_requested_ids");
+    for (String id : requestedIds) unreported.add(id);
+    if (exit == 0 && !provenPassing) errored.add(framework.name() + "_EXECUTION_UNPROVEN");
     env.put(
         "summary",
-        exit == 0
-            ? framework.name().toLowerCase() + " tests passed (exit=0)"
-            : framework.name().toLowerCase() + " tests FAILED (exit=" + exit + ")");
+        provenPassing
+            ? framework.name().toLowerCase()
+                + " tests passed ("
+                + counts.get().getPassed()
+                + " executed)"
+            : exit == 0
+                ? "test execution unproven"
+                : framework.name().toLowerCase() + " tests FAILED (exit=" + exit + ")");
     env.put("exit_code", exit);
     env.put("raw_tail", tailLines(output, RunTestsTool.RAW_TAIL_CHARS));
     if (output != null && output.length() > ToolOutput.DEFAULT_INLINE_CAP) {

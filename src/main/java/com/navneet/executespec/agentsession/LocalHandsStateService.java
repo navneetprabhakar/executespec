@@ -109,6 +109,44 @@ public class LocalHandsStateService {
         resultEnvelope);
   }
 
+  public enum SettlementStatus {
+    PERSISTED,
+    ALREADY_RECORDED,
+    UNAVAILABLE
+  }
+
+  public record Settlement(SettlementStatus status, String envelope) {}
+
+  public Settlement settle(
+      String runId,
+      String callId,
+      String taskId,
+      String toolName,
+      String permission,
+      String frame,
+      String result) {
+    if (recordCompleted(runId, callId, taskId, toolName, permission, frame, result))
+      return new Settlement(SettlementStatus.PERSISTED, result);
+    try {
+      for (var session : sessionRepo.findByRunIdAndStatusOrderByUpdatedAtDesc(runId, "ACTIVE")) {
+        var existing =
+            eventRepo.findFirstBySessionIdAndActionIdAndTypeOrderByCreatedAtAscIdAsc(
+                session.getId(), callId, EVENT_PREFIX + "COMPLETED");
+        if (existing.isEmpty()) continue;
+        var payload = readPayload(existing.get());
+        if (payload != null
+            && runId.equals(text(payload, "runId"))
+            && callId.equals(text(payload, "callId"))
+            && payload.hasNonNull("result"))
+          return new Settlement(
+              SettlementStatus.ALREADY_RECORDED, payload.get("result").toString());
+      }
+    } catch (RuntimeException failure) {
+      log.warn("Unable to confirm remote result for run {} call {}", runId, callId);
+    }
+    return new Settlement(SettlementStatus.UNAVAILABLE, null);
+  }
+
   /**
    * Accept a result that arrived after a JVM restart. There is no worker future to unblock, but
    * recording the terminal response prevents a client retry from being treated as an unknown call
@@ -142,21 +180,25 @@ public class LocalHandsStateService {
         Instant cutoff = Instant.now().minusMillis(maxAgeMillis);
         if (updatedAt == null || updatedAt.isBefore(cutoff)) return false;
       }
-      return recordCompleted(
-          runId,
-          callId,
-          restarted.taskId(),
-          restarted.toolName(),
-          restarted.permissionKind(),
-          restarted.frameJson(),
-          resultEnvelope);
+      var settled =
+          settle(
+              runId,
+              callId,
+              restarted.taskId(),
+              restarted.toolName(),
+              restarted.permissionKind(),
+              restarted.frameJson(),
+              resultEnvelope);
+      if (settled.status() == SettlementStatus.UNAVAILABLE)
+        throw new IllegalStateException("Remote result unavailable");
+      return true;
     } catch (RuntimeException ex) {
       log.warn(
           "[LocalHands] failed to persist restarted result for run {} call {}: {}",
           runId,
           callId,
           ex.getMessage());
-      return false;
+      throw new IllegalStateException("Remote result storage unavailable", ex);
     }
   }
 
@@ -181,6 +223,7 @@ public class LocalHandsStateService {
       if (sessions == null || sessions.isEmpty()) return java.util.Optional.empty();
       String requestedArgs = canonicalArgs(argsJson);
       RestartedResult best = null;
+      var unresolved = new java.util.HashSet<String>();
       for (AgentSession session : sessions) {
         List<AgentActionEvent> events =
             eventRepo.findBySessionIdAndTypeInOrderByCreatedAtAsc(
@@ -189,7 +232,7 @@ public class LocalHandsStateService {
         for (AgentActionEvent event : events) {
           if (event == null || event.getActionId() == null) continue;
           JsonNode payload = readPayload(event);
-          if (payload == null) continue;
+          if (payload == null) throw new IllegalStateException("Invalid replay evidence");
           LocalHandsState state;
           try {
             state = LocalHandsState.valueOf(payload.path("state").asText());
@@ -198,6 +241,12 @@ public class LocalHandsStateService {
           }
           if (state == LocalHandsState.WORKER_RESTARTED) {
             restarted.add(event.getActionId());
+            var old = payload.get("frame");
+            if (old != null
+                && toolName.equals(text(old, "name"))
+                && java.util.Objects.equals(taskId, text(old, "taskId"))
+                && requestedArgs.equals(canonicalArgs(old.get("args"))))
+              unresolved.add(event.getActionId());
             continue;
           }
           if (state != LocalHandsState.COMPLETED || !restarted.contains(event.getActionId())) {
@@ -212,11 +261,13 @@ public class LocalHandsStateService {
           }
           JsonNode result = payload.get("result");
           if (result == null || result.isNull()) continue;
+          unresolved.remove(event.getActionId());
           RestartedResult candidate =
               new RestartedResult(event.getActionId(), result.toString(), event.getCreatedAt());
           if (best == null || isAfter(candidate.updatedAt(), best.updatedAt())) best = candidate;
         }
       }
+      if (!unresolved.isEmpty()) throw new IllegalStateException("Unsettled restarted call");
       return java.util.Optional.ofNullable(best);
     } catch (RuntimeException ex) {
       log.warn(
@@ -224,7 +275,7 @@ public class LocalHandsStateService {
           runId,
           taskId,
           ex.getMessage());
-      return java.util.Optional.empty();
+      throw new IllegalStateException("Remote replay evidence unavailable", ex);
     }
   }
 
@@ -280,22 +331,12 @@ public class LocalHandsStateService {
       put(payload, "frame", parseJson(frameJson));
       put(payload, "result", parseJson(resultEnvelope));
       payload.put("recordedAt", Instant.now().toString());
-      boolean persisted = false;
-      for (AgentSession session : sessions) {
-        try {
-          eventRecorder.appendAction(session.getId(), callId, EVENT_PREFIX + state.name(), payload);
-          persisted = true;
-        } catch (RuntimeException ex) {
-          // V264 makes COMPLETED first-writer-wins across JVMs. A duplicate terminal insert is an
-          // expected retry outcome, not a worker-path failure.
-          log.debug(
-              "[LocalHands] terminal state already recorded for run {} call {} session {}",
-              runId,
-              callId,
-              session.getId());
-        }
-      }
-      return persisted;
+      eventRecorder.appendCompletion(
+          sessions.stream().map(AgentSession::getId).toList(),
+          callId,
+          EVENT_PREFIX + state.name(),
+          payload);
+      return true;
     } catch (RuntimeException ex) {
       log.warn(
           "[LocalHands] failed to persist {} for run {} call {}: {}",

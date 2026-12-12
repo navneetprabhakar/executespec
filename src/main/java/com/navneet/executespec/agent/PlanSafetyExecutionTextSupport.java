@@ -11,21 +11,31 @@ final class PlanSafetyExecutionTextSupport {
   private PlanSafetyExecutionTextSupport() {}
 
   static String idempotencyMigrationPath(List<PlannedTask> tasks) {
-    if (tasks != null) {
-      for (PlannedTask candidate : tasks) {
-        if (candidate == null || candidate.touchesFiles() == null) continue;
-        for (String path : candidate.touchesFiles()) {
-          if (path == null) continue;
-          String normalized = path.replace('\\', '/');
-          int versions = normalized.toLowerCase(Locale.ROOT).indexOf("/alembic/versions/");
-          if (versions >= 0) {
-            return normalized.substring(0, versions + "/alembic/versions/".length())
-                + "002_add_idempotency_record.py";
-          }
-        }
+    return idempotencyMigrationPath(tasks, null);
+  }
+
+  static String idempotencyMigrationPath(List<PlannedTask> tasks, java.nio.file.Path workspace) {
+    String prefix = null;
+    int highest = 1;
+    var version = java.util.regex.Pattern.compile("(?i)^(.*?alembic/versions/)([0-9]+)_(.+)\\.py$");
+    for (var task : tasks == null ? List.<PlannedTask>of() : tasks) {
+      if (task == null || task.touchesFiles() == null) continue;
+      for (String path : task.touchesFiles()) {
+        if (path == null) continue;
+        var match = version.matcher(path.replace('\\', '/'));
+        if (!match.matches()) continue;
+        if (prefix != null && !prefix.equals(match.group(1)))
+          throw new IllegalStateException("Ambiguous Alembic migration roots");
+        prefix = match.group(1);
+        if (match.group(3).equalsIgnoreCase("add_idempotency_record")) return path;
+        highest = Math.max(highest, Integer.parseInt(match.group(2)));
       }
     }
-    return "backend/alembic/versions/002_add_idempotency_record.py";
+    if (prefix == null) prefix = "backend/alembic/versions/";
+    highest = Math.max(highest, AlembicRevisionInventory.maximum(workspace, prefix));
+    return prefix
+        + String.format(
+            Locale.ROOT, "%03d_add_idempotency_record.py", Math.incrementExact(highest));
   }
 
   static String canonicalIdempotencyModelPath(Plan plan) {
@@ -82,30 +92,24 @@ final class PlanSafetyExecutionTextSupport {
                 + " remains restored exactly once");
   }
 
-  static String rewriteRootBuildExecution(String value) {
-    String canonical =
-        "Root `./build.sh` runs from the repository root: `python3.12 -m compileall -q backend/app`"
-            + " followed by `npm --prefix frontend run build`, using already-installed"
-            + " dependencies.";
-    String rewritten =
-        safe(value)
-            .replaceAll(
-                "(?i)cd backend\\s*&&\\s*\\(?python(?:3\\.12)?\\s+-m\\s+compileall(?:\\s+-q)?"
-                    + "\\s+[^;&\\n`)]+\\)?",
-                "python3.12 -m compileall -q backend/app")
-            .replaceAll(
-                "(?i)(?:cd \\.\\./frontend|cd frontend)\\s*&&\\s*npm run build",
-                "npm --prefix frontend run build");
-    boolean mentionsRootBuild = rewritten.toLowerCase(Locale.ROOT).contains("build.sh");
-    boolean hasCanonicalCommands =
-        rewritten.contains("python3.12 -m compileall -q backend/app")
-            && rewritten.contains("npm --prefix frontend run build");
-    if (mentionsRootBuild && !hasCanonicalCommands) return canonical + "\n\n" + rewritten;
-    if (mentionsRootBuild
-        && hasCanonicalCommands
-        && !rewritten.toLowerCase(Locale.ROOT).contains("repository root")) {
-      return "Root ./build.sh executes from the repository root.\n\n" + rewritten;
+  static String rewriteRootBuildExecution(String value, RootBuildContract contract) {
+    String rewritten = safe(value);
+    if (contract.python()) {
+      rewritten =
+          rewritten.replaceAll(
+              "(?i)cd"
+                  + " backend\\s*&&\\s*\\(?(python(?:3(?:\\.\\d+)?)?\\s+-m\\s+compileall(?:\\s+-q)?)\\s+(?:\\./)?app\\b\\)?",
+              "$1 backend/app");
     }
+    if (contract.npm()) {
+      rewritten =
+          rewritten.replaceAll(
+              "(?i)(?:cd \\.\\./frontend|cd frontend)\\s*&&\\s*npm run build",
+              "npm --prefix frontend run build");
+    }
+    if (rewritten.contains("build.sh")
+        && !rewritten.toLowerCase(Locale.ROOT).contains("repository root"))
+      return contract.build() + "\n\n" + rewritten;
     return rewritten;
   }
 

@@ -113,6 +113,19 @@ class ExecutionRunCasUpdaterTest {
     verify(runRepo, never()).save(any());
   }
 
+  @Test
+  void admissionIsRecheckedAfterAnAbortWinsAnOptimisticConflict() {
+    when(runRepo.findById("exec-1"))
+        .thenReturn(Optional.of(withStatus("EXECUTING")), Optional.of(withStatus("ABORTED")));
+    when(runRepo.save(any(ExecutionRun.class)))
+        .thenThrow(new ObjectOptimisticLockingFailureException(ExecutionRun.class, "exec-1"));
+    assertThat(
+            cas.casUpdateIf(
+                "exec-1", r -> "EXECUTING".equals(r.getStatus()), r -> r.setStatus("COMPLETE")))
+        .isFalse();
+    verify(runRepo, times(1)).save(any());
+  }
+
   private ExecutionRun withStatus(String status) {
     ExecutionRun run = new ExecutionRun();
     run.setId("exec-1");

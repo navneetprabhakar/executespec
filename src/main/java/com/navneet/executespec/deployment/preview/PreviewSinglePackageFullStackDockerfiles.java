@@ -106,7 +106,7 @@ final class PreviewSinglePackageFullStackDockerfiles {
    * compete with Vite for 8080.
    */
   static String cloudRun(Path workspace) {
-    String viteInstall = crInstallMissingViteDeps(workspace);
+    String viteInstall = PreviewFileSignals.viteInstallSuffix(workspace);
     // Also ensure concurrently is available
     if (!PreviewFileSignals.fileContainsPattern(
         workspace.resolve("package.json"), "\"concurrently\"")) {
@@ -145,30 +145,5 @@ final class PreviewSinglePackageFullStackDockerfiles {
             + " s=JSON.parse(require('fs').readFileSync('package.json')).scripts;process.exit(s['dev:all']?0:1)\\\""
             + " && npm run dev:all || npm run dev\"\n");
     return sb.toString();
-  }
-
-  /**
-   * Detect missing vite/react deps and return an `npm install -D ...` suffix string. Returns empty
-   * string if all deps present.
-   */
-  private static String crInstallMissingViteDeps(Path workspace) {
-    StringBuilder missing = new StringBuilder();
-    Path pkgJson = workspace.resolve("package.json");
-    if (!Files.exists(pkgJson)) return "";
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"vite\"")) missing.append(" vite");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"@vitejs/plugin-react\""))
-      missing.append(" @vitejs/plugin-react");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"react\"")) missing.append(" react");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"react-dom\""))
-      missing.append(" react-dom");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"prop-types\""))
-      missing.append(" prop-types");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"lucide-react\""))
-      missing.append(" lucide-react");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"clsx\"")) missing.append(" clsx");
-    if (!PreviewFileSignals.fileContainsPattern(pkgJson, "\"tailwind-merge\""))
-      missing.append(" tailwind-merge");
-    if (missing.isEmpty()) return "";
-    return " && npm install -D" + missing + " --legacy-peer-deps";
   }
 }

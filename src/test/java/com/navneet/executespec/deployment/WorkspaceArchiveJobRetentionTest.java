@@ -69,7 +69,11 @@ class WorkspaceArchiveJobRetentionTest {
     gcsStore = mock(GcsWorkspaceStore.class);
     when(exportService.exportWorkspace("run-1")).thenReturn(zip);
 
-    job = new WorkspaceArchiveJob(props, agentProps, stateStore, exportService, gcsStore);
+    var guard = mock(WorkspaceDeletionGuard.class);
+    when(guard.deleteIfSafe(any(), org.mockito.ArgumentMatchers.eq(false), any()))
+        .thenAnswer(
+            call -> call.getArgument(2, java.util.function.BooleanSupplier.class).getAsBoolean());
+    job = new WorkspaceArchiveJob(props, agentProps, stateStore, exportService, gcsStore, guard);
   }
 
   private void candidate(String gcsWorkspaceKey) {
@@ -127,5 +131,17 @@ class WorkspaceArchiveJobRetentionTest {
 
     assertThat(workspace).doesNotExist();
     verify(stateStore).markGcsArchived("run-1", "workspaces/run-1.zip");
+  }
+
+  @Test
+  void localHandsRunIsRefusedAtFinalArchiveAdmission() throws Exception {
+    var run = PipelineRun.builder().runId("run-1").localExecutionRequested(true).build();
+    when(stateStore.findRunsToCleanup(any())).thenReturn(List.of(run));
+    when(stateStore.findRun("run-1")).thenReturn(Optional.of(run));
+    job.archiveOldWorkspaces();
+    verify(exportService, never()).exportWorkspace(any());
+    verify(gcsStore, never()).uploadZip(any(), any());
+    verify(stateStore, never()).markGcsArchived(any(), any());
+    assertThat(workspace).exists();
   }
 }

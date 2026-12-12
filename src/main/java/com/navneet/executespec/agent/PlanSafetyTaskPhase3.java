@@ -77,8 +77,11 @@ final class PlanSafetyTaskPhase3 {
             patch.task.id() + " replaces per-line Reservation with parent aggregate schema");
       }
       String aggregateSchemaCorrection =
-          "CONTRACT CORRECTION (binding schema): Order persists status (string: PENDING |"
-              + " RESERVED, default PENDING) and owns OrderLine rows; Reservation persists"
+          "CONTRACT CORRECTION (binding schema): Order persists "
+              + (policy.orderStatusContract() == null
+                  ? "the specified status"
+                  : policy.orderStatusContract().persistedStatus())
+              + " and owns OrderLine rows; Reservation persists"
               + " order_id, status (default ACTIVE), and owns ReservationLine rows;"
               + " Each ReservationLine"
               + " persists reservation_id, order_line_id, inventory_id, sku, and reserved"

@@ -27,28 +27,19 @@ public class BillingTierBridgeService {
   private final BillingNotificationService notificationService;
 
   public void upgradeTier(String userId, String orgId, BillingPlan plan) {
-    AppUser user = userRepo.findById(userId).orElseThrow();
-    String authTier = authTierFor(plan.getTier());
-    user.setTier(authTier);
-    userRepo.save(user);
+    userRepo.findById(userId).orElseThrow();
+    var user =
+        EntitlementTransitionPolicy.projection(
+            planRepo, subRepo.findOtherLiveByUserId(userId, null), plan);
 
+    user.applyUser(userRepo, userId);
     if (orgId != null) {
-      orgRepo
-          .findById(orgId)
-          .ifPresent(
-              org -> {
-                org.setKeySourceMode(keySourceModeFor(plan.getKeyMode()));
-                org.setTier(authTier);
-                orgRepo.save(org);
-              });
-    }
+      var org =
+          EntitlementTransitionPolicy.projection(
+              planRepo, subRepo.findOtherLiveByOrgId(orgId, null), plan);
 
-    log.info(
-        "Tier upgraded: user={}, authTier={}, planTier={}, keyMode={}",
-        userId,
-        authTier,
-        plan.getTier(),
-        plan.getKeyMode());
+      org.applyOrg(orgRepo, orgId);
+    }
   }
 
   public void downgradeToFree(BillingSubscription sub) {
@@ -57,20 +48,16 @@ public class BillingTierBridgeService {
     subRepo.save(sub);
 
     AppUser user = userRepo.findById(sub.getUserId()).orElseThrow();
-    user.setTier("FREE");
-    userRepo.save(user);
-
+    var remaining =
+        EntitlementTransitionPolicy.projection(
+            planRepo, subRepo.findOtherLiveByUserId(sub.getUserId(), sub.getId()), null);
+    remaining.applyUser(userRepo, sub.getUserId());
     if (sub.getOrgId() != null) {
-      orgRepo
-          .findById(sub.getOrgId())
-          .ifPresent(
-              org -> {
-                org.setKeySourceMode("SYSTEM");
-                org.setTier("FREE");
-                orgRepo.save(org);
-              });
+      EntitlementTransitionPolicy.projection(
+              planRepo, subRepo.findOtherLiveByOrgId(sub.getOrgId(), sub.getId()), null)
+          .applyOrg(orgRepo, sub.getOrgId());
     }
-
+    if (!remaining.free()) return;
     log.warn(
         "Downgraded to free: user={}, previousPlan={}", sub.getUserId(), sub.getBillingPlanId());
 

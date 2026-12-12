@@ -8,8 +8,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.data.jpa.repository.Query;
 
 /**
- * Pins the known/unknown-cost partition in the repository queries. The router deliberately writes a
- * negative sentinel after a successful response whose price projection failed; silently removing
+ * Pins shared known/unknown policy wiring in the repository queries. PostgreSQL truth tables
+ * execute the predicates in UsageAccountingPostgresIntegrationTest. The router deliberately writes
+ * a negative sentinel after a successful response whose price projection failed; silently removing
  * either predicate would let that unknown spend lower run totals or execution budgets.
  */
 class RunStepUsageRepositoryQueryContractTest {
@@ -21,7 +22,7 @@ class RunStepUsageRepositoryQueryContractTest {
         .contains("u.attemptStatus")
         .contains("SUCCESS");
     assertThat(query("countUnknownCostAttemptsByRunId", String.class))
-        .contains("u.costUsd < 0.0")
+        .contains(SuccessfulCostEvidence.JPQL_UNKNOWN)
         .contains("u.attemptStatus")
         .contains("SUCCESS");
   }
@@ -32,7 +33,7 @@ class RunStepUsageRepositoryQueryContractTest {
         .contains("u.costUsd >= 0.0")
         .contains("u.llmExecutionContextId = :contextId");
     assertThat(query("countUnknownSuccessfulCostAttemptsByContextId", String.class))
-        .contains("u.costUsd < 0.0")
+        .contains(SuccessfulCostEvidence.JPQL_UNKNOWN)
         .contains("u.attemptStatus = 'SUCCESS'");
   }
 

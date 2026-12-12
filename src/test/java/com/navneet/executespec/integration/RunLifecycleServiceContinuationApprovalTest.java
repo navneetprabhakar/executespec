@@ -205,6 +205,9 @@ class RunLifecycleServiceContinuationApprovalTest {
                     UUID.randomUUID()));
     when(operationService.complete(any(), anyString())).thenReturn(true);
     when(operationService.fail(any(), anyString(), any())).thenReturn(true);
+    when(taskRepo.replaceClaimedContinuationHistory(
+            anyString(), anyString(), anyString(), any(), any()))
+        .thenReturn(1);
     when(taskRepo.claimContinuationApproval(
             anyString(),
             anyString(),

@@ -1,5 +1,7 @@
 package com.navneet.executespec.agent;
 
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyPlan;
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyTask;
 import static com.navneet.executespec.agent.TaskExpanderAgent.safe;
 
 import java.util.LinkedHashMap;
@@ -249,35 +251,6 @@ final class PlanRequirementCoverageGate {
         + String.join("\n", task.hardConstraints() == null ? List.of() : task.hardConstraints())
         + "\n"
         + String.join("\n", task.touchesFiles() == null ? List.of() : task.touchesFiles());
-  }
-
-  private static PlannedTask copyTask(PlannedTask source, String description) {
-    return PlannedTask.builder()
-        .id(source.id())
-        .title(source.title())
-        .description(description)
-        .complexity(source.complexity())
-        .touchesFiles(source.touchesFiles())
-        .requiredArtifacts(source.requiredArtifacts())
-        .dependsOn(source.dependsOn())
-        .hardConstraints(source.hardConstraints())
-        .meetsRequirements(source.meetsRequirements())
-        .taskType(source.taskType())
-        .build();
-  }
-
-  private static Plan copyPlan(Plan source, List<PlannedTask> tasks) {
-    return Plan.builder()
-        .planTitle(source.planTitle())
-        .planSummary(source.planSummary())
-        .projectType(source.projectType())
-        .buildCommand(source.buildCommand())
-        .smokeTestStrategy(source.smokeTestStrategy())
-        .runtimeSurface(source.runtimeSurface())
-        .tasks(tasks)
-        .classification(source.classification())
-        .requirements(source.requirements())
-        .build();
   }
 
   private static String normalizeStructured(String value) {

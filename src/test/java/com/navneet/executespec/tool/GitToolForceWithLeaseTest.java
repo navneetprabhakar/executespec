@@ -28,7 +28,13 @@ class GitToolForceWithLeaseTest {
   @TempDir Path tmp;
 
   private GitTool newGitTool(Path workspaceRoot) {
-    GitTool tool = new GitTool(null); // commitAndPushSubdir never touches the redis lock
+    GitTool tool =
+        new GitTool(
+            null,
+            new com.navneet.executespec.security.ArtifactPublicationGuard(
+                new com.navneet.executespec.config.AgentProperties(),
+                new com.navneet.executespec.security
+                    .GeneratedSecretScanner())); // commitAndPushSubdir never touches the redis lock
     ReflectionTestUtils.setField(tool, "workspaceRoot", workspaceRoot.toString());
     return tool;
   }

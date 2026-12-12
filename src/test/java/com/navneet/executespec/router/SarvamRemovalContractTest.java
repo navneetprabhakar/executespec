@@ -45,6 +45,8 @@ class SarvamRemovalContractTest {
   @Test
   void customerWebAndWebsiteSourcesContainNoRetiredSarvamToken() throws Exception {
     for (Path root : List.of(Path.of("frontend/src"), Path.of("website"))) {
+      // Only the retired website is optional; missing frontend sources must still fail.
+      if (root.equals(Path.of("website")) && Files.notExists(root)) continue;
       try (Stream<Path> files = Files.walk(root)) {
         files
             .filter(Files::isRegularFile)

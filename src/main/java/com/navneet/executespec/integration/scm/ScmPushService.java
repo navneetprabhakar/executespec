@@ -636,7 +636,7 @@ public class ScmPushService {
       GitToolResult bitbucketPush;
       if (admission.prepared() != null) {
         PublicationPreparationStore.PreparedRepository prepared =
-            preparedRepository(admission, ".", branchName);
+            preparedRepository(admission, run.getRunId(), ".", branchName);
         bitbucketPush =
             publicationDispatchService.push(
                 admission,
@@ -1000,7 +1000,7 @@ public class ScmPushService {
           String preparedRemote = remote;
           String preparedBranch = branchName;
           PublicationPreparationStore.PreparedRepository prepared =
-              preparedRepository(admission, ".", preparedBranch);
+              preparedRepository(admission, run.getRunId(), ".", preparedBranch);
           if (!prepared.hasChanges() && !existingBranchTarget) {
             return PushResult.noChanges("GITHUB", "No prepared Git changes", 1);
           }
@@ -1158,7 +1158,7 @@ public class ScmPushService {
         if (admission.prepared() != null) {
           String preparedRemote = remote;
           PublicationPreparationStore.PreparedRepository prepared =
-              preparedRepository(admission, ".", "main");
+              preparedRepository(admission, run.getRunId(), ".", "main");
           if (!prepared.hasChanges()) {
             return PushResult.noChanges("GITHUB", "No prepared Git changes", 1);
           }
@@ -1510,7 +1510,7 @@ public class ScmPushService {
         GitToolResult pushResult;
         if (admission.prepared() != null) {
           PublicationPreparationStore.PreparedRepository prepared =
-              preparedRepository(admission, subPath, branchName);
+              preparedRepository(admission, run.getRunId(), subPath, branchName);
           if (!prepared.hasChanges() && !existingBranchTarget) {
             clean++;
             continue;
@@ -1887,8 +1887,11 @@ public class ScmPushService {
     }
   }
 
-  private static PublicationPreparationStore.PreparedRepository preparedRepository(
-      PublicationAdmissionService.Admission admission, String relativePath, String branch) {
+  private PublicationPreparationStore.PreparedRepository preparedRepository(
+      PublicationAdmissionService.Admission admission,
+      String runId,
+      String relativePath,
+      String branch) {
     if (admission == null || admission.prepared() == null) {
       throw new IllegalStateException("PUBLICATION_PREPARATION_ADMISSION_MISSING");
     }
@@ -1902,7 +1905,14 @@ public class ScmPushService {
     if (matches.size() != 1) {
       throw new IllegalStateException("PUBLICATION_PREPARED_REPOSITORY_IDENTITY_MISMATCH");
     }
-    return matches.getFirst();
+    var receipt = matches.getFirst();
+    try {
+      publicationGuard.assertPreparedCommitSafe(
+          runId, relativePath, receipt.commitId(), receipt.treeId());
+    } catch (java.io.IOException failed) {
+      throw new IllegalStateException("PUBLICATION_PREPARED_TREE_NOT_CLEARED", failed);
+    }
+    return receipt;
   }
 
   private static String lastPathSegment(String fullName) {
@@ -2170,7 +2180,7 @@ public class ScmPushService {
 
   /**
    * Push apply-suggestion changes to each repo's existing PR branch (or {@code
-   * executespec/<runIdShort>} when no PR is open). Uses {@link GitTool#pushToExistingBranch} —
+   * executespec/<runIdShort>} when no PR is open). Dispatches the admitted immutable commit —
    * fast-forward only, no force-push, no PR creation. The existing PR (if any) picks up the new
    * commit automatically; no new PR is opened.
    *
@@ -2315,8 +2325,7 @@ public class ScmPushService {
           }
 
           GitToolResult res =
-              gitTool.pushToExistingBranch(
-                  run.getRunId(), subPath, remote, pat, branchName, commitMessage);
+              pushApplyCommit(admission, run.getRunId(), subPath, remote, pat, branchName);
           boolean ok = res.isOk();
           boolean clean = ok && "CLEAN".equals(res.value());
           outcomes.add(
@@ -2371,8 +2380,7 @@ public class ScmPushService {
                       + " retry Apply to Run."));
         }
         GitToolResult res =
-            gitTool.pushToExistingBranch(
-                run.getRunId(), ".", run.getRepoUrl(), pat, branch, commitMessage);
+            pushApplyCommit(admission, run.getRunId(), ".", run.getRepoUrl(), pat, branch);
         String repoName = repoFullNameFromUrl(run.getRepoUrl());
         ApplyRepoOutcome outcome =
             res.isOk()
@@ -2396,6 +2404,34 @@ public class ScmPushService {
           "No publishable repository is configured for this run",
           false,
           "Link a repository and start a repository-backed run before using Apply to Run.");
+    }
+  }
+
+  private GitToolResult pushApplyCommit(
+      PublicationAdmissionService.Admission admission,
+      String run,
+      String path,
+      String remote,
+      String pat,
+      String branch) {
+    try {
+      admission.assertOwned();
+      var prepared = preparedRepository(admission, run, path, branch);
+      if (prepared.provisionRequired())
+        return GitToolResult.err("Apply requires an existing repository");
+      if (!prepared.hasChanges()) return GitToolResult.ok("CLEAN");
+      // A null expected revision keeps Git in fast-forward-only mode.
+      return publicationDispatchService.push(
+          admission,
+          prepared,
+          remote,
+          null,
+          () ->
+              gitTool.pushPreparedCommit(
+                  run, path, remote, pat, branch, prepared.commitId(), null));
+    } catch (IllegalStateException failure) {
+      log.warn("Apply admission refused for run {} ({})", run, failure.getClass().getSimpleName());
+      return GitToolResult.err("Prepared publication unavailable or no longer current");
     }
   }
 }

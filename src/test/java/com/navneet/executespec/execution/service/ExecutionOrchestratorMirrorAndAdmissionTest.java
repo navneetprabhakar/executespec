@@ -64,6 +64,7 @@ class ExecutionOrchestratorMirrorAndAdmissionTest {
   @Mock ExecutionCostAggregator costAggregator;
   @Mock EntityManager em;
 
+  @Mock ExecutionLaunchPhaseStore phases;
   ExecutionOrchestrator orchestrator;
   ExecutionRunCasUpdater runCas;
 
@@ -97,7 +98,8 @@ class ExecutionOrchestratorMirrorAndAdmissionTest {
                 return selfHolder[0];
               }
             },
-            new PipelineExecutorPool());
+            new PipelineExecutorPool(),
+            phases);
     selfHolder[0] = orchestrator;
     ReflectionTestUtils.setField(orchestrator, "em", em);
   }
@@ -243,7 +245,8 @@ class ExecutionOrchestratorMirrorAndAdmissionTest {
 
   @Test
   void mirrorV2Terminal_partialStaysPartialAndPropagatesReason() {
-    ExecutionRun row = ExecutionRun.builder().id("exec-1").status("EXECUTING").build();
+    ExecutionRun row =
+        ExecutionRun.builder().id("exec-1").pipelineRunId("pr-1").status("EXECUTING").build();
     when(runRepo.findById("exec-1")).thenReturn(Optional.of(row));
     when(runRepo.save(any(ExecutionRun.class))).thenAnswer(inv -> inv.getArgument(0));
     PipelineRun v2 =
@@ -263,6 +266,50 @@ class ExecutionOrchestratorMirrorAndAdmissionTest {
     verify(broadcaster).emit(anyString(), event.capture());
     // Terminal-with-a-PR reaches the completion event so the frontend stops polling.
     assertThat(event.getValue().type()).isEqualTo(ExecutionEventTypes.EXEC_COMPLETE);
+  }
+
+  @Test
+  void staleChildCannotSettleOrPublishTheCurrentLaunch() {
+    ExecutionRun row =
+        ExecutionRun.builder()
+            .id("exec-1")
+            .status("EXECUTING")
+            .pipelineRunId("current-child")
+            .build();
+    when(runRepo.findById("exec-1")).thenReturn(Optional.of(row));
+    orchestrator.mirrorV2Terminal(
+        "exec-1", PipelineRun.builder().runId("old-child").status("COMPLETE").build());
+    assertThat(row.getStatus()).isEqualTo("EXECUTING");
+    verify(runRepo, never()).save(any());
+    org.mockito.Mockito.verifyNoInteractions(broadcaster, costAggregator);
+  }
+
+  @Test
+  void abortWinsOverDelayedChildCompletionWithoutFalseTerminalEvent() {
+    ExecutionRun row =
+        ExecutionRun.builder().id("exec-1").status("ABORTED").pipelineRunId("pr-1").build();
+    when(runRepo.findById("exec-1")).thenReturn(Optional.of(row));
+    orchestrator.mirrorV2Terminal(
+        "exec-1", PipelineRun.builder().runId("pr-1").status("COMPLETE").build());
+    assertThat(row.getStatus()).isEqualTo("ABORTED");
+    verify(runRepo, never()).save(any());
+    org.mockito.Mockito.verifyNoInteractions(broadcaster, costAggregator);
+  }
+
+  @Test
+  void losingParentLinkCancelsTheNewChildBeforePollingOrPublishingItsPlan() {
+    var row = ExecutionRun.builder().id("exec-1").status("PLANNING").build();
+    var claim =
+        new ExecutionLaunchPhaseStore.Claim(
+            "exec-1", java.util.UUID.randomUUID(), ExecutionLaunchPhaseStore.Phase.PLANNING, row);
+    when(phases.begin("exec-1", ExecutionLaunchPhaseStore.Phase.PLANNING))
+        .thenReturn(Optional.of(claim));
+    when(v2Orchestrator.submitUnified(row, List.of()))
+        .thenReturn(PipelineRun.builder().runId("new-child").build());
+    when(phases.update(org.mockito.ArgumentMatchers.eq(claim), any())).thenReturn(false);
+    orchestrator.dispatchUnified("exec-1");
+    verify(runLifecycleService).cancel("new-child");
+    org.mockito.Mockito.verifyNoInteractions(pipelineRunRepo);
   }
 
   @Test

@@ -6,12 +6,23 @@ import java.util.UUID;
 
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 /** Production-like V255 to V270 upgrade fixture for routing cleanup and local-hands fencing. */
-class SarvamRemovalUpgradeIntegrationTest extends PostgresIntegrationBase {
+@Tag("integration")
+@Testcontainers
+class SarvamRemovalUpgradeIntegrationTest {
+
+  // V283 and V293 look up constraint names database-wide. Use an empty database.
+  @Container
+  static final PostgreSQLContainer<?> POSTGRES =
+      new PostgreSQLContainer<>("pgvector/pgvector:pg16");
 
   @Test
   void v270ClearsExecutableSarvamStatePreservesHistoryAndDeduplicatesLocalHands() {

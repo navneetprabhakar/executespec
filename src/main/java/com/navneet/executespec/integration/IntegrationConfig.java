@@ -130,9 +130,10 @@ public class IntegrationConfig {
       OrgSlackIntegrationRepository integrationRepo,
       ProjectSlackChannelRepository channelRepo,
       IntegrationProperties props,
+      com.navneet.executespec.integration.slack.SlackInstallStore store,
       @Value("${app.jwt.secret:executespec-default-secret}") String jwtSecret) {
     return new SlackOAuthService(
-        slackClient, integrationRepo, channelRepo, props.getSlack(), jwtSecret);
+        slackClient, integrationRepo, channelRepo, props.getSlack(), jwtSecret, store);
   }
 
   @Bean(name = "slackNotificationExecutor")

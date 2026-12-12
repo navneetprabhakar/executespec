@@ -509,6 +509,29 @@ class ProjectChatToolsSecurityTest {
         .doesNotContain("tool_call", "readFile");
   }
 
+  @Test
+  void codeReviewToolWithholdsBillingFooterFromOrdinaryProjectReader() {
+    var row =
+        com.navneet.executespec.codereview.entity.CodeReviewScan.builder()
+            .id(UUID.randomUUID())
+            .projectId("project-1")
+            .repoFullName("synthetic/repo")
+            .reportMarkdown("# Review\n_Cost: $12.34 · 100 input · 20 output tokens_\n")
+            .build();
+    when(codeReviewService.latestForProjectRepo("project-1", "synthetic/repo"))
+        .thenReturn(java.util.Optional.of(row));
+    var read =
+        tools
+            .bind(new ProjectChatTools.ToolContext("project-1", principal(), null, "host"))
+            .stream()
+            .filter(tool -> "get_latest_code_review".equals(tool.getToolDefinition().name()))
+            .findFirst()
+            .orElseThrow();
+    assertThat(read.call("{\"repoFullName\":\"synthetic/repo\"}"))
+        .contains("Cost withheld", "100 input")
+        .doesNotContain("12.34");
+  }
+
   private static AppUserDetails principal() {
     var user =
         com.navneet.executespec.auth.entity.AppUser.builder()

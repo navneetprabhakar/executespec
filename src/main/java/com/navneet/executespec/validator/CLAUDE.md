@@ -23,3 +23,7 @@ Pluggable validation gate chain: `SYNTAX → TYPE → LINT → TEST`. Surfaces s
 - Gates run **sequentially**, fail-fast — `SYNTAX` before `TYPE`.
 - Validation is deferred to the **review phase** (`ReviewerAgent` + final build smoke), not run per-task. Per-task validation was removed long ago — the per-task `buildProject` smoke test on the final task of multi-task plans is the structural replacement.
 - Worker writes a planner-declared `project.json` to `.agent-context/` so the validator + Dockerfile generators know which language toolchain to drive.
+
+### Node validation
+
+AbstractNodeToolchain owns shared ESLint and sibling-test execution. Keep compiler, syntax, extension and availability decisions in the concrete language toolchains. NodeToolchainTest checks both families with a fake executor.

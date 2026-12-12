@@ -16,6 +16,7 @@ export interface PaymentRowLite {
 }
 
 export interface PlanCard {
+  planId?: string;
   tier: string;
   monthly: number | null;
   yearly: number | null;
@@ -168,7 +169,19 @@ export function billingUsageSummary(
  * audit row to the display shape ONCE: minor→major units, provider→gateway, and a captured/paid
  * lifecycle event to a `paidAt` so the invoice reads Paid.
  */
-const PAID_EVENT_MARKERS = ['captur', 'paid', 'success', 'charg', 'activat', 'complet', 'renew'];
+const PAID_EVENTS = new Set([
+  'paid',
+  'payment_paid',
+  'payment_captured',
+  'payment_succeeded',
+  'payment_success',
+  'invoice_paid',
+  'invoice_payment_succeeded',
+  'charge_succeeded',
+  'subscription_charged',
+  'payment_intent_succeeded',
+  'topup_purchased',
+]);
 
 export function paymentAuditToRow(e: {
   id?: string | number;
@@ -180,7 +193,7 @@ export function paymentAuditToRow(e: {
   createdAt?: string;
 }): PaymentRowLite {
   const event = (e.eventType || '').toLowerCase();
-  const isPaid = PAID_EVENT_MARKERS.some((m) => event.includes(m));
+  const isPaid = PAID_EVENTS.has(event.replace(/[.-]/g, '_'));
   return {
     id: e.id,
     invoiceNumber: e.gatewayPaymentId ?? undefined,
@@ -207,6 +220,8 @@ export function invoiceDisplay(row: PaymentRowLite): InvoiceDisplay {
 
 export function planCardsFrom(rows: BillingPlan[]): PlanCard[] {
   interface Bucket {
+    monthlyId?: string;
+    yearlyId?: string;
     monthly: number | null;
     yearly: number | null;
     savePct: number | null;
@@ -256,12 +271,14 @@ export function planCardsFrom(rows: BillingPlan[]): PlanCard[] {
     if (isYearly) {
       if (bucket.yearly == null) {
         bucket.yearly = amount;
+        bucket.yearlyId = row.id;
         bucket.yearlyPerSeat = perSeat;
         const pct = row.annualDiscountPct ?? 0;
         if (pct > 0) bucket.savePct = pct;
       }
     } else if (bucket.monthly == null) {
       bucket.monthly = amount;
+      bucket.monthlyId = row.id;
       bucket.monthlyPerSeat = perSeat;
     }
     if (!apiTierOrder.includes(tier)) apiTierOrder.push(tier);
@@ -285,6 +302,7 @@ export function planCardsFrom(rows: BillingPlan[]): PlanCard[] {
       }
       cards.push({
         tier,
+        planId: bucket.monthly != null ? bucket.monthlyId : bucket.yearlyId,
         monthly: bucket.monthly,
         yearly: bucket.yearly,
         yearlySavePct: savePct,

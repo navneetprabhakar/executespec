@@ -420,9 +420,10 @@ export function IdePlans() {
   // Subscribe → gateway hosted checkout. Flow unchanged by TIER-1 (same
   // endpoint + redirect handling): ENTERPRISE → sales mailto, FREE → no-op,
   // else POST /api/billing/subscribe and redirect to the returned checkout
-  // URL. The button always buys the headline (monthly) cadence now that the
+  // URL. The button always buys the headline cadence now that the
   // global cycle toggle is gone.
-  async function subscribe(t: string) {
+  async function subscribe(p: PlanCard) {
+    const t = p.tier;
     if (!canManageBilling) return;
     // RR-357: never start a checkout while the displayed price is unknown.
     if (pricingUnavailable) return;
@@ -430,7 +431,7 @@ export function IdePlans() {
       window.location.href = 'mailto:sales@executespec.ai?subject=Enterprise%20plan';
       return;
     }
-    if (t === 'FREE') return;
+    if (t === 'FREE' || !p.planId) return;
     setBusyTier(t);
     setErr('');
     try {
@@ -440,12 +441,17 @@ export function IdePlans() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${localStorage.getItem('access_token') ?? ''}`,
         },
-        body: JSON.stringify({tier: t, cycle: 'MONTHLY'}),
+        body: JSON.stringify({planId: p.planId}),
       });
       if (!resp.ok) throw new Error(`Subscribe failed (${resp.status}).`);
-      const data = (await resp.json()) as {redirectUrl?: string; checkoutUrl?: string};
-      const url = data.redirectUrl || data.checkoutUrl;
-      if (url) window.location.href = url;
+      const data = (await resp.json()) as {
+        redirectUrl?: string;
+        checkoutUrl?: string;
+        shortUrl?: string;
+      };
+      const url = data.redirectUrl || data.checkoutUrl || data.shortUrl;
+      if (!url) throw new Error('Checkout link unavailable.');
+      window.location.href = url;
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : 'Subscribe failed.');
     } finally {
@@ -567,8 +573,13 @@ export function IdePlans() {
                      screen. Every other tier's CTA is a ghost, so the page does
                      not present five equally-loud "buy" buttons. */
                   className={`ide-btn ob-plan-cta${p.tier === accentTier ? '' : ' ghost'}`}
-                  onClick={() => subscribe(p.tier)}
-                  disabled={!canManageBilling || isCurrent || busyTier === p.tier}
+                  onClick={() => subscribe(p)}
+                  disabled={
+                    !canManageBilling ||
+                    isCurrent ||
+                    busyTier === p.tier ||
+                    (p.tier !== 'ENTERPRISE' && !p.planId)
+                  }
                 >
                   {!canManageBilling
                     ? 'Admin only'

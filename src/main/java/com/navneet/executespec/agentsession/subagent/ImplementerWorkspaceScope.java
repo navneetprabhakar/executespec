@@ -61,7 +61,10 @@ public class ImplementerWorkspaceScope {
     }
     Path sandbox = sandboxRoot(session);
     try {
+      Files.createDirectories(workspaceRoot);
+      SafeWorkspacePath.requireWithin(workspaceRoot, sandbox);
       Files.createDirectories(sandbox);
+      SafeWorkspacePath.requireWithin(workspaceRoot, sandbox);
       Path root = sandbox.toRealPath();
       if (requestedScope == null || requestedScope.isBlank()) {
         return root;
@@ -75,6 +78,7 @@ public class ImplementerWorkspaceScope {
       }
       Path resolved = SafeWorkspacePath.resolveWithin(root, requestedScope);
       Files.createDirectories(resolved);
+      SafeWorkspacePath.requireWithin(root, resolved);
       return resolved.toRealPath();
     } catch (java.nio.file.InvalidPathException e) {
       throw new IllegalArgumentException("writer scope is not a valid path");
@@ -95,7 +99,10 @@ public class ImplementerWorkspaceScope {
   }
 
   private static String safeSegment(String value, String label) {
-    if (value == null || !SAFE_ID.matcher(value).matches()) {
+    if (value == null
+        || value.equals(".")
+        || value.equals("..")
+        || !SAFE_ID.matcher(value).matches()) {
       throw new IllegalArgumentException(label + " is not a usable workspace path segment");
     }
     return value;

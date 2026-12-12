@@ -62,6 +62,7 @@ public class CiFailureAutoFixService {
   private final FindingPatchSubmitter findingSubmitter;
   private final AppUserRepository userRepository;
   private final FeatureFlagService featureFlagService;
+  private final com.navneet.executespec.integration.ReservedPipelineRunStore reservations;
 
   /**
    * V183 — feature flag gating the auto-fire webhook path. Default OFF until the SWE-bench matrix
@@ -161,17 +162,7 @@ public class CiFailureAutoFixService {
       return AutoFixResult.skipped("PR is " + pr.getStatus() + " — no auto-fix");
     }
     int attempts = pr.getCiAutoFixAttempts() == null ? 0 : pr.getCiAutoFixAttempts();
-    if (attempts >= MAX_AUTO_FIX_ATTEMPTS) {
-      log.warn(
-          "CiFailureAutoFixService: {} #{} reached auto-fix cap ({}/{}) — surfacing to human",
-          pr.getRepoFullName(),
-          pr.getPrNumber(),
-          attempts,
-          MAX_AUTO_FIX_ATTEMPTS);
-      return AutoFixResult.skipped(
-          "auto-fix cap reached (" + attempts + "/" + MAX_AUTO_FIX_ATTEMPTS + ")");
-    }
-
+    // The claim store checks the cap under lock after reconciling a reserved last attempt.
     if (pr.getRunId() == null || pr.getRunId().isBlank()) {
       return AutoFixResult.skipped("PR has no originating run_id (system PR, not a Launch)");
     }
@@ -285,7 +276,12 @@ public class CiFailureAutoFixService {
 
     FindingPatchSubmitter.SubmitResult result;
     try {
-      result = findingSubmitter.submit(finding);
+      String runId = UUID.randomUUID().toString();
+      result =
+          reservations.withLinkedRun(
+              runId,
+              () -> deliveryClaimStore.bindAtInsert(deliveryClaim, runId, pr.getId(), headSha),
+              () -> findingSubmitter.submit(finding));
     } catch (Exception e) {
       if (!deliveryClaimStore.fail(deliveryClaim, e.getClass().getSimpleName())) {
         throw new IllegalStateException("CI delivery claim lost while recording submit failure", e);
@@ -295,7 +291,7 @@ public class CiFailureAutoFixService {
           repoFullName,
           pr.getPrNumber(),
           e.getMessage());
-      return AutoFixResult.skipped("submit failed: " + e.getMessage());
+      throw new IllegalStateException("CI submission failed after releasing the reservation", e);
     }
 
     if (result.outcome() == FindingPatchSubmitter.SubmitResult.Outcome.REUSED_ACTIVE) {

@@ -114,3 +114,20 @@ requirement; do not infer it from this transaction split.
 budget. The durable snapshot is selected before recent ledger entries; recent entries are included
 newest-first only when complete entries fit, then rendered chronologically. Provider-side context
 truncation is therefore not relied upon for project memory.
+
+## Review report cost visibility (2026-12-10, B27)
+
+`CodeReviewReportVisibility` masks the generated billing footer for non-billing readers in
+detail/latest JSON, Markdown downloads, Project Chat and public shares. The existing owning-org
+`CostVisibilityPolicy` governs authenticated output; public share links grant no billing role.
+Authorized billing output, unrelated report content and API field shapes are preserved. Stored
+legacy reports receive the same footer transformation at read time. Existing access and credential
+publication checks remain in place.
+
+## Project Chat history transactions (V406)
+
+[Migration V406](../../../../../resources/db/migration/V406__fence_project_chat_history.sql) adds a conversation generation/revision and an internal source-message compaction marker. `ProjectChatHistoryLifecycle` serializes short history mutations using the existing project row lock. Send/compaction suspend any caller transaction before provider work; the lifecycle service commits user admission, reply settlement, clear and summary publication independently. Current project-write access is repeated at each history mutation.
+
+Clear rotates the generation and deletes both visible and retained source messages. A reply from the prior generation cannot recreate history. Compaction requires its exact generation/revision and visible-message identity; concurrent send/clear/compaction invalidates stale publication. The summary is placed before the retained tail, including historical equal timestamps. Its source messages remain in `project_chat_message` with `compacted_by` hidden from public JSON and excluded from visible-history queries. No first/last-message fallback deletes source history on provider failure. The compactor prompt is assembled from `prompts/project-chat-compactor.md`.
+
+This requires coordinated application rollout: old application binaries do not apply the visible-history filter or participate in the project lock/generation protocol. Do not run compaction while old writers/readers remain active. This change does not introduce a durable provider-request retry queue or claim that model-generated summaries preserve every semantic detail; original source rows remain recoverable until explicit clear or project deletion.

@@ -56,6 +56,26 @@ jobs:
       - name: Run spotless:check + unit tests
         run: mvn -B spotless:check test
 
+      - name: Set up Node for frontend inventory
+        uses: actions/setup-node@v6
+        with:
+          node-version: 'lts/*'
+
+      - name: Generate and check dependency inventories
+        run: |
+          mkdir -p target/inventory
+          mvn -B -ntp org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -DoutputDirectory=target/inventory -DoutputFormat=json
+          npm --prefix frontend sbom --sbom-format cyclonedx --package-lock-only --ignore-scripts --offline > target/inventory/frontend.json
+          python3 scripts/check-dependency-inventory.py target/inventory/bom.json target/inventory/frontend.json
+
+      - name: Retain dependency inventories
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-inventory
+          path: target/inventory/*.json
+          if-no-files-found: error
+          retention-days: 7
+
       # Upload the Surefire reports on failure so reviewers can see the full
       # per-method stack trace without re-running the workflow locally.
       - name: Upload Surefire reports (on failure)

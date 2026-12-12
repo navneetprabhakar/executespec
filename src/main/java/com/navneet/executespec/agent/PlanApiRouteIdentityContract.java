@@ -4,6 +4,8 @@ import static com.navneet.executespec.agent.PlanApiContractEvidence.canonicalIde
 import static com.navneet.executespec.agent.PlanApiContractEvidence.displayPath;
 import static com.navneet.executespec.agent.PlanApiContractEvidence.extract;
 import static com.navneet.executespec.agent.PlanApiContractEvidence.normalizedPath;
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyPlan;
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyTask;
 import static com.navneet.executespec.agent.PlanSafetyEvidenceSupport.isFrontendOnlyTask;
 import static com.navneet.executespec.agent.PlanSafetyEvidenceSupport.isTestOnlyTask;
 import static com.navneet.executespec.agent.TaskExpanderAgent.safe;
@@ -230,36 +232,6 @@ final class PlanApiRouteIdentityContract {
   private static boolean containsAny(String value, Set<String> needles) {
     String normalized = safe(value).toLowerCase(Locale.ROOT);
     return needles.stream().anyMatch(normalized::contains);
-  }
-
-  private static PlannedTask copyTask(
-      PlannedTask source, String description, List<String> constraints) {
-    return PlannedTask.builder()
-        .id(source.id())
-        .title(source.title())
-        .description(description)
-        .complexity(source.complexity())
-        .touchesFiles(source.touchesFiles())
-        .requiredArtifacts(source.requiredArtifacts())
-        .hardConstraints(constraints)
-        .dependsOn(source.dependsOn())
-        .taskType(source.taskType())
-        .meetsRequirements(source.meetsRequirements())
-        .build();
-  }
-
-  private static Plan copyPlan(Plan source, List<PlannedTask> tasks) {
-    return Plan.builder()
-        .planTitle(source.planTitle())
-        .planSummary(source.planSummary())
-        .projectType(source.projectType())
-        .buildCommand(source.buildCommand())
-        .smokeTestStrategy(source.smokeTestStrategy())
-        .runtimeSurface(source.runtimeSurface())
-        .tasks(tasks)
-        .classification(source.classification())
-        .requirements(source.requirements())
-        .build();
   }
 
   private record Authorities(Map<String, String> exact, Map<String, String> actions) {}

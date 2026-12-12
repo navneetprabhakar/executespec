@@ -1468,54 +1468,11 @@ public class LlmRouter {
 
   /**
    * Transient = retryable on the same provider: any 5xx, connection reset / I/O timeout, or
-   * rate-limit (429). Permanent client errors (400/401/403/404) are NOT retried. Walks the cause
-   * chain + falls back to message sniffing since the three provider clients throw different types.
+   * rate-limit (429). Permanent client errors (400/401/403/404) are NOT retried. Uses typed
+   * failures and HTTP status through the cause chain; exception message text is not authority.
    */
   static boolean isTransientError(Throwable e) {
-    if (ProviderStartFenceException.causedBy(e)) return false;
-    // User cancellation is terminal for this dispatch. HTTP clients commonly wrap an interrupt in
-    // ResourceAccessException, which is otherwise retryable; classifying it as transient caused a
-    // cancelled provider call to enter the 2s/4s/8s retry loop and risk more spend.
-    if (Thread.currentThread().isInterrupted()) return false;
-    for (Throwable t = e; t != null; t = t.getCause()) {
-      if (t instanceof InterruptedException
-          || t instanceof java.io.InterruptedIOException
-          || t instanceof java.nio.channels.ClosedByInterruptException) return false;
-    }
-    for (Throwable t = e; t != null; t = t.getCause()) {
-      if (t instanceof org.springframework.web.client.HttpServerErrorException) return true;
-      // 429 by TYPE (robust) — a TooManyRequests is always retryable; the message-sniff below is
-      // only a fallback for clients that don't throw the typed Spring exception.
-      if (t instanceof org.springframework.web.client.HttpClientErrorException.TooManyRequests)
-        return true;
-      if (t instanceof org.springframework.web.client.ResourceAccessException) return true;
-      if (t instanceof java.net.SocketTimeoutException) return true;
-      String m = t.getMessage();
-      if (m != null) {
-        String lm = m.toLowerCase();
-        if (lm.contains("503")
-            || lm.contains("502")
-            || lm.contains("504")
-            || lm.contains("service unavailable")
-            || lm.contains("bad gateway")
-            || lm.contains("gateway timeout")
-            || lm.contains("overloaded")
-            || lm.contains("upstream connect")
-            || lm.contains("connection reset")
-            || lm.contains("connection termination")
-            || lm.equals("closed")
-            || lm.contains("stream closed")
-            || lm.contains("unexpected end")
-            || lm.contains("premature eof")
-            || lm.contains("timed out")
-            || lm.contains("temporarily unavailable")
-            || lm.contains("429")
-            || lm.contains("rate limit")) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return LlmFailurePolicy.isTransientProviderFailure(e);
   }
 
   private ChatResponse dispatch(
@@ -1560,11 +1517,8 @@ public class LlmRouter {
     boolean deprecatedTemperatureModel =
         ANTHROPIC_DEPRECATED_TEMP_MODELS.contains(r.model())
             || AnthropicModelOptions.shouldOmitTemperature(r.model());
-    // RL-2026-05-059 — FORCED tool-choice salvage. Spring AI's AnthropicChatOptions can't set
-    // tool_choice, so when the WorkerAgent Lever-B salvage requests it (toolChoice="required"),
-    // bypass to the low-level AnthropicApi with ToolChoiceAny (the model MUST emit a tool call).
-    // Fail-safe: null result → fall through to the normal AnthropicChatModel path, so this can
-    // never regress production Anthropic traffic and only runs on an already-failing salvage call.
+    // Keep the established single-turn ToolChoiceAny request for forced worker salvage.
+    // A missing result falls through to the normal model path unless dispatch was fenced.
     if ("required".equals(r.toolChoice())
         && !(r.model().startsWith("claude-sonnet-5-5")
             || r.model().startsWith("claude-haiku-5-5")

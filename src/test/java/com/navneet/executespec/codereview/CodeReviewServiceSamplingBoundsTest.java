@@ -160,8 +160,30 @@ class CodeReviewServiceSamplingBoundsTest {
             .findFirst()
             .orElseThrow();
     assertThat(sample.content()).contains("ZZZ_ANCHOR_MARKER");
+    assertThat(sample.visibleRanges())
+        .containsExactly(
+            new com.navneet.executespec.reviewjob.ReviewEvidenceScope.LineRange(460, 540));
     assertThat(sample.content()).doesNotContain("AAA_TOP_MARKER_FAR_FROM_ANCHOR");
     // The whole-file line count is still reported honestly even though only a window was sent.
     assertThat(result.totalLoc()).isEqualTo(1000);
+  }
+
+  @Test
+  void truncatedLineAndMarkerDoNotInflateDisclosedSourceRanges() throws Exception {
+    Files.writeString(workspace.resolve("Head.java"), "first\n" + "x".repeat(13000) + "\nlast\n");
+    var head = service.sampleFiles(workspace, List.of()).samples().getFirst();
+    assertThat(head.visibleRanges())
+        .containsExactly(new com.navneet.executespec.reviewjob.ReviewEvidenceScope.LineRange(1, 1));
+    var window =
+        service
+            .sampleFiles(
+                workspace,
+                List.of(
+                    new SemgrepRunner.Finding(
+                        "rule", "MAJOR", "BUG", "Head.java", 2, 2, "synthetic", "snippet")))
+            .samples()
+            .getFirst();
+    assertThat(window.visibleRanges())
+        .containsExactly(new com.navneet.executespec.reviewjob.ReviewEvidenceScope.LineRange(1, 1));
   }
 }

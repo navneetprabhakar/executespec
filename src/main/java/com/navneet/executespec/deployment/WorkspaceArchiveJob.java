@@ -47,6 +47,7 @@ public class WorkspaceArchiveJob {
   private final StateStore stateStore;
   private final WorkspaceExportService exportService;
   private final GcsWorkspaceStore gcsStore;
+  private final WorkspaceDeletionGuard deletionGuard;
 
   /**
    * Runs every hour at the top of the hour. ShedLock prevents duplicate execution across MIG
@@ -103,14 +104,14 @@ public class WorkspaceArchiveJob {
 
   private void archiveRun(String runId) throws IOException {
     PipelineRun run = stateStore.findRun(runId).orElse(null);
-    if (run == null) return;
+    if (run == null || run.isLocalExecutionRequested()) return;
 
     if (run.getGcsWorkspaceKey() != null) {
       // Already uploaded to GCS by WorkspaceGcsUploadListener — clean up local ONLY once the remote
       // object is proven to still be there.
       requireRemoteArchive(runId, run.getGcsWorkspaceKey());
       stateStore.markGcsArchived(runId, run.getGcsWorkspaceKey());
-      deleteLocalWorkspace(runId);
+      if (!deletionGuard.deleteIfSafe(runId, false, () -> deleteLocalWorkspace(runId))) return;
       log.info(
           "[WorkspaceArchiveJob] Cleaned up local workspace for already-uploaded run {}", runId);
       return;
@@ -127,7 +128,7 @@ public class WorkspaceArchiveJob {
       // key and deleting the only copy of customer code destroys it permanently.
       requireRemoteArchive(runId, gcsKey);
       stateStore.markGcsArchived(runId, gcsKey);
-      deleteLocalWorkspace(runId);
+      if (!deletionGuard.deleteIfSafe(runId, false, () -> deleteLocalWorkspace(runId))) return;
 
       log.info(
           "[WorkspaceArchiveJob] Archived run {} → gs://{}/{}",
@@ -177,11 +178,11 @@ public class WorkspaceArchiveJob {
    * Recursively deletes the local workspace directory for a run. Uses depth-first deletion (deepest
    * files first) so parent directories are empty by the time we try to remove them.
    */
-  private void deleteLocalWorkspace(String runId) {
+  private boolean deleteLocalWorkspace(String runId) {
     Path workspace = Path.of(agentProps.getWorkspace(), runId).toAbsolutePath().normalize();
     if (!Files.exists(workspace)) {
       log.debug("[WorkspaceArchiveJob] Local workspace already absent for {}", runId);
-      return;
+      return true;
     }
     try (var stream = Files.walk(workspace)) {
       stream
@@ -193,9 +194,10 @@ public class WorkspaceArchiveJob {
                   log.warn("[WorkspaceArchiveJob] Could not delete: {}", f);
                 }
               });
-      log.info("[WorkspaceArchiveJob] Deleted local workspace directory for run {}", runId);
+      return Files.notExists(workspace);
     } catch (IOException e) {
       log.warn("[WorkspaceArchiveJob] Partial deletion for run {}: {}", runId, e.getMessage());
+      return false;
     }
   }
 }

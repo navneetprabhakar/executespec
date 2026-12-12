@@ -128,8 +128,7 @@ public class ConfluenceAdapter implements InboundAdapter, OutboundAdapter {
               ac,
               config.isSkipApproval()));
     } catch (Exception e) {
-      log.error("[Confluence] Failed to parse event: {}", e.getMessage(), e);
-      return Optional.empty();
+      throw new IllegalStateException("Confluence delivery could not be resolved", e);
     }
   }
 

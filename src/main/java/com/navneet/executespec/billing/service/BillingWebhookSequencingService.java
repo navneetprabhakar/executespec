@@ -54,20 +54,24 @@ public class BillingWebhookSequencingService {
    * shares the activation's commit/rollback fate: a rolled-back activation releases the claim and a
    * genuine retry can proceed, while a committed activation permanently de-duplicates.
    *
-   * <p>A blank {@code claimKey} means the gateway gave us no stable identity to de-duplicate on;
-   * the caller is allowed to proceed (returns {@code true}) rather than being silently dropped —
-   * fail-open is correct here because the alternative is losing a real activation.
+   * <p>Missing identities and ambiguous historical ownership require reconciliation.
    */
   @Transactional
-  public boolean claimActivation(String gateway, String claimKey) {
-    if (claimKey == null || claimKey.isBlank()) {
-      log.debug("Activation claim skipped — no gateway payment id available for {}", gateway);
-      return true;
-    }
+  public boolean claimActivation(
+      String gateway, String claimKey, BillingSubscription subscription) {
+    if (claimKey == null
+        || claimKey.isBlank()
+        || subscription.getId() == null
+        || !gateway.equalsIgnoreCase(subscription.getPaymentGateway()))
+      throw new com.navneet.executespec.billing.exception.UnresolvedWebhookDependencyException(
+          "Incomplete payment binding");
     int inserted =
         claimRepository.insertIfAbsent(
-            UUID.randomUUID().toString(), gateway, claimKey, Instant.now());
+            UUID.randomUUID().toString(), gateway, claimKey, Instant.now(), subscription.getId());
     if (inserted == 0) {
+      if (!subscription.getId().equals(claimRepository.owner(gateway, claimKey)))
+        throw new com.navneet.executespec.billing.exception.UnresolvedWebhookDependencyException(
+            "Payment ownership requires reconciliation");
       log.info(
           "Activation already claimed for gateway={}, key={} — skipping duplicate effects",
           gateway,

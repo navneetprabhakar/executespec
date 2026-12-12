@@ -291,3 +291,85 @@ The sandbox image now installs its pinned Python runtime kit globally at image-b
 as retaining the offline wheelhouse. Frozen Python acceptance uses `python3 -m pytest`; cached wheels
 alone do not satisfy that command. `docker/sandbox-toolchain/validate.sh` exercises both the global
 pytest entrypoint and the offline HTTP kit under containment, using the non-root fixture owner uid/gid.
+
+## LOCAL-hands retention admission (2026-12-11)
+
+Archive candidates exclude `localExecutionRequested` runs. The archive job repeats that check on
+the reloaded row before exporting, uploading or deleting a workspace, including stale scheduler
+candidate lists. The existing generation/workspace authority checks remain mandatory.
+
+Workspace restore stages extraction and Git initialization in an owned sibling directory and only
+then atomically publishes the canonical directory. Stable bounded lock stripes cover existing-path
+checks and downloads; removing a monitor with waiting callers is forbidden. Failure cleans the
+staging directory, including runtime download failures. Archive Git control metadata and nonempty
+directory entries are refused. Generation/publication evidence remains a separate admission gate;
+an existing directory alone never proves accepted-frontier identity.
+
+## Deploy-engine credential identity (2026-12-11)
+
+`UserGcpCredentialProvider.ResolvedCredential` binds the credential row ID, cloud project and parsed
+credential from one project-scoped/default resolution. Initial deployment persists that exact ID.
+Rollback/destruction resolve the recorded ID, checking owner, provider and cloud-project identity;
+they never substitute the current default. Controllers retain run-write authorization for project
+collaborators and pass the deployment owner only after that guard. Missing historical bindings or
+changed/deleted credentials refuse cloud mutation; no guessed backfill is performed. Existing
+credential rotation within the same row/target remains possible. Async deployment captures tracing
+context. Offline tests mock all cloud calls; live GCP permission/rotation behavior is unqualified.
+
+Subprocess output capture uses `BoundedProcess`: concurrent fixed-size chunks, one exit/drain
+deadline, cancellation propagation and direct-child cleanup. Structured gcloud/status consumers
+reject truncated stdout; build/push/prune logs retain bounded tails. Startup Docker/gcloud probes
+have 20-second bounds and require exit zero. Descendant cleanup remains OS-dependent best effort;
+this helper is not process containment and cannot bound ProcessBuilder.start itself.
+
+Generated repository ZIP entries use the same publication scan and cumulative export quota as
+workspace files. Publication refusals escape optional Dockerfile generation handling. Existing
+.dockerignore content is preserved. User-cloud health probes require 2xx, with ten-second connect
+and request limits, bounded retries and interrupt preservation. Failed/unavailable health settles
+FAILED with the created URL/revision retained; it never emits LIVE or implicitly deletes resources.
+Cleanup reconciliation and publication parity are independent qualification requirements.
+
+## Preview and retention ownership
+[V410](../../../../../resources/db/migration/V410__fence_vm_preview_operations.sql)
+adds VM operation tokens and expiry. Drain old workers first. The registry arbitrates extension
+and teardown. A teardown can supersede extension. GC retries failed and abandoned claims.
+VM remote teardown must tolerate repeated requests. This has only local fixture coverage.
+A queued preview keeps its original requester reservation, build ID, staged input and TTL.
+Caddy and Spring use the per-allocation host label. A failed Caddy deletion reserves the port
+until a retry succeeds. Route tracking is process-local. Verify proxy state before restarting.
+Engine handoff requires an immutable registry digest from the push receipt. Symlinks in the
+staged context are refused. The former mutable-tag skip is disabled.
+Both local cleanup jobs use WorkspaceDeletionGuard. Existing runs need terminal status, a
+confirmed archive, no pending authority or unresolved generation, and expired tombstone windows.
+Historical unknown BUILD rows are retained until the database permits their removal.
+
+## Standard service cleanup
+
+[V412](../../../../../resources/db/migration/V412__track_service_cleanup.sql) records service
+settlement separately from image deletion. DeploymentResources serializes registration,
+rollback and individual cleanup stages by service name in PostgreSQL. Standard TTL cleanup
+excludes alternate deployment paths. A different run, uncertain traffic or an in-progress
+deployment blocks service removal. A retired revision may release its own image when the
+serving revision belongs to a known peer. CLEANING_UP is retried. Check older FAILED rows
+manually for cleanup obligations. Out-of-band traffic changes and provider responses after a
+process crash require live qualification. No deployment or deletion ran in verification.
+
+
+DeploymentGitHubService scans the staged deployment commit before push and sends the exact
+object to the checked-out branch. Persist pushed status only after a matching remote update.
+
+
+MCP preview images install the pinned inspector during build and invoke mcp-inspector directly
+with a JSON argument array. CLIENT_PORT and SERVER_PORT configure the listener pair. The interactive
+feature gate remains in effect.
+
+For standalone Maven previews the final user can read the build-time repository under /app/.m2.
+Keep Maven settings out of that directory. Rust dependency warmup fetches packages without
+building the temporary target. Actual compilation follows the source copy.
+Run bash scripts/test-preview-images.sh after Maven verification on Java 21 with local Docker.
+It builds synthetic projects and uses isolated non-root containers to probe eight listeners.
+The smoke check does not qualify build-time isolation or remote deployments.
+
+### Preview generation
+
+PreviewFileSignals owns the shared Vite install suffix for DevDockerfileGenerator and PreviewSinglePackageFullStackDockerfiles. Keep both generators covered when changing package detection.

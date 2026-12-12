@@ -5,8 +5,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 
 import org.junit.jupiter.api.Test;
 
@@ -20,21 +18,6 @@ class DevOAuthProfileContractTest {
     assertThat(yaml).contains("client-secret: ${GOOGLE_OAUTH_CLIENT_SECRET:none}");
     assertThat(yaml).contains("client-id: ${GITHUB_OAUTH_CLIENT_ID:none}");
     assertThat(yaml).contains("client-secret: ${GITHUB_OAUTH_CLIENT_SECRET:none}");
-  }
-
-  @Test
-  void deployWorkflowInjectsOAuthSecretsIntoDev() throws IOException {
-    String workflow = Files.readString(Path.of(".github/workflows/deploy.yml"));
-
-    assertThat(workflow)
-        .contains("if [ \"${{ env.DEPLOY_ENV }}\" = \"dev\" ]; then")
-        .contains("DEPLOY_GITHUB_OAUTH_CLIENT_ID: ${{ secrets.OAUTH_GITHUB_CLIENT_ID }}")
-        .contains("DEPLOY_GITHUB_OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_GITHUB_CLIENT_SECRET }}")
-        .contains("append_secret GOOGLE_OAUTH_CLIENT_ID \"$DEPLOY_GOOGLE_OAUTH_CLIENT_ID\"")
-        .contains("append_secret GOOGLE_OAUTH_CLIENT_SECRET \"$DEPLOY_GOOGLE_OAUTH_CLIENT_SECRET\"")
-        .contains("append_secret GITHUB_OAUTH_CLIENT_ID \"$DEPLOY_GITHUB_OAUTH_CLIENT_ID\"")
-        .contains(
-            "append_secret GITHUB_OAUTH_CLIENT_SECRET \"$DEPLOY_GITHUB_OAUTH_CLIENT_SECRET\"");
   }
 
   @Test
