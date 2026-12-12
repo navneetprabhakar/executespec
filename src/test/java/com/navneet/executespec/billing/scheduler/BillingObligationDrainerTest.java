@@ -152,13 +152,17 @@ class BillingObligationDrainerTest {
             .amountMinor(500L)
             .build();
     when(obligations.retryable()).thenReturn(List.of(o));
-    when(razorpayGateway.findExistingRefundId("pay_1", 500L)).thenReturn("rfnd_existing");
+    when(obligations.claimRefund(eq(o.getId()), any())).thenReturn(true);
+    when(razorpayGateway.findExistingRefundId("pay_1", 500L, o.getId().toString()))
+        .thenReturn("rfnd_existing");
 
     drainer.drain();
 
     verify(razorpayGateway, never())
         .refundPartial(anyString(), anyLong(), anyString(), anyString());
-    verify(obligations).markSucceeded(o.getId(), "rfnd_existing");
+    verify(obligations)
+        .finishRefund(
+            eq(o.getId()), any(), eq("rfnd_existing"), org.mockito.ArgumentMatchers.isNull());
   }
 
   @Test
@@ -171,7 +175,9 @@ class BillingObligationDrainerTest {
             .detail("Prorated refund")
             .build();
     when(obligations.retryable()).thenReturn(List.of(o));
-    when(razorpayGateway.findExistingRefundId("pay_2", 750L)).thenReturn(null);
+    when(obligations.claimRefund(eq(o.getId()), any())).thenReturn(true);
+    when(razorpayGateway.findExistingRefundId("pay_2", 750L, o.getId().toString()))
+        .thenReturn(null);
     when(razorpayGateway.refundPartial(
             eq("pay_2"), eq(750L), anyString(), eq(o.getId().toString())))
         .thenReturn("rfnd_new");
@@ -180,7 +186,8 @@ class BillingObligationDrainerTest {
 
     verify(razorpayGateway)
         .refundPartial(eq("pay_2"), eq(750L), anyString(), eq(o.getId().toString()));
-    verify(obligations).markSucceeded(o.getId(), "rfnd_new");
+    verify(obligations)
+        .finishRefund(eq(o.getId()), any(), eq("rfnd_new"), org.mockito.ArgumentMatchers.isNull());
   }
 
   @Test
@@ -209,14 +216,16 @@ class BillingObligationDrainerTest {
             .amountMinor(400L)
             .build();
     when(obligations.retryable()).thenReturn(List.of(o));
-    when(razorpayGateway.findExistingRefundId("pay_4", 400L))
+    when(obligations.claimRefund(eq(o.getId()), any())).thenReturn(true);
+    when(razorpayGateway.findExistingRefundId("pay_4", 400L, o.getId().toString()))
         .thenThrow(new RuntimeException("gateway 503"));
 
     drainer.drain();
 
     verify(razorpayGateway, never())
         .refundPartial(anyString(), anyLong(), anyString(), anyString());
-    verify(obligations).markFailed(eq(o.getId()), anyString());
+    verify(obligations)
+        .finishRefund(eq(o.getId()), any(), org.mockito.ArgumentMatchers.isNull(), anyString());
   }
 
   @Test

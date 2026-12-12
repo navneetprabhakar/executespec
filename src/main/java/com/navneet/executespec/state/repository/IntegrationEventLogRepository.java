@@ -11,10 +11,16 @@ import org.springframework.transaction.annotation.Transactional;
 
 public interface IntegrationEventLogRepository extends JpaRepository<IntegrationEventLog, Long> {
 
+  java.util.Optional<IntegrationEventLog> findBySourceTypeAndEventId(
+      String sourceType, String eventId);
+
   boolean existsBySourceTypeAndEventId(String sourceType, String eventId);
 
   @Transactional
   @Modifying
-  @Query("DELETE FROM IntegrationEventLog e WHERE e.createdAt < :cutoff")
+  @Query(
+      "DELETE FROM IntegrationEventLog e WHERE e.createdAt < :cutoff and not exists (select 1 from"
+          + " PipelineRun r where r.runId=e.runId and r.status='PLANNING' and"
+          + " r.executingInstance='inbound-pending')")
   int deleteByCreatedAtBefore(Instant cutoff);
 }

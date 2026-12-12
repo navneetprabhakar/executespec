@@ -8,14 +8,14 @@
 # is the BUILD analog of the official SWE-bench methodology: a BLIND, HELD-OUT-TEST eval.
 #
 #   1. Run the REAL production BUILD pipeline blind (spec only) via POST /api/runs.
-#   2. Take the generated workspace (workspace/<runId>/).
+#   2. Extract a fresh archive whose generation matches the accepted BUILD receipt.
 #   3. Run OUR hidden acceptance tests (authored by us, NOT the worker) against it.
 #   4. Score = % of held-out acceptance tests passing. Objective, deterministic, $0 at scoring.
 #
 # This is the credibility difference vs. the verified-score TESTS slot (which runs the WORKER's own
 # tests = self-consistency). Here we run OUR tests = correctness vs. the spec.
 #
-# Runs locally against a local backend (same machine → the workspace is on local disk). Each case
+# Requires a digest-pinned BUILD_EVAL_IMAGE with timeout, bash, Python, FastAPI, uvicorn, curl and jq. Each case
 # lives in scripts/build-eval-cases/<id>/ as { spec.md, band, acceptance/<runner-specific tests> }.
 #
 # Usage:
@@ -36,14 +36,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CASES_DIR="${SCRIPT_DIR}/build-eval-cases"
 OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/build-eval-results}"
-WORKSPACE_ROOT="${ROOT_DIR}/workspace"
+umask 077
 mkdir -p "$OUT_DIR"
 # Keep a self-contained archive for every completed BUILD run.  The held-out evaluator must not
 # depend on this VM's ephemeral workspace (or on a later GCS cleanup window).
 ARTIFACT_DIR="${OUT_DIR}/artifacts"
 mkdir -p "$ARTIFACT_DIR/workspaces"
 # One manifest per invocation; archives themselves remain content-addressable by run ID.
-: > "${ARTIFACT_DIR}/completed-runs.jsonl"
+[[ ! -s "$ARTIFACT_DIR/completed-runs.jsonl" ]] || { echo "Choose an unused OUT_DIR" >&2; exit 2; }
 
 BASE_URL="${BASE_URL:-http://localhost:8080}"
 EMAIL="${EMAIL:-revalidate-ent@test.local}"
@@ -99,10 +99,10 @@ safe_extract_zip() {
 # Download the server's canonical workspace export.  This follows either the local ZIP response
 # or the short-lived GCS signed redirect, and validates the archive before it is retained.
 download_workspace_archive() {
-  local run_id="$1" archive="${ARTIFACT_DIR}/workspace-${run_id}.zip"
+  local run_id="$1"
+  local archive="${ARTIFACT_DIR}/workspace-${run_id}.zip"
   local generation_file="${archive}.generation"
-  [[ -s "$archive" && -s "$generation_file" ]] \
-    && { unzip -tqq "$archive" >/dev/null 2>&1; return $?; }
+  [[ ! -e "$archive" && ! -e "$generation_file" ]] || return 1
   local partial="${archive}.part" headers="${archive}.headers"
   rm -f "$partial"
   if ! curl --fail --silent --show-error --location --max-time 300 \
@@ -118,7 +118,7 @@ download_workspace_archive() {
     return 1
   fi
   local archive_generation
-  archive_generation="$(awk 'BEGIN{IGNORECASE=1} /^X-ExecuteSpec-Workspace-Generation:/ {gsub("\\r", "", $2); print $2}' "$headers" | tail -1)"
+  archive_generation="$(awk 'tolower($1)=="x-executespec-workspace-generation:" {gsub("\\r", "", $2); print $2}' "$headers" | tail -1)"
   rm -f "$headers"
   [[ "$archive_generation" =~ ^[a-f0-9]{64}$ ]] || {
     log "  $run_id archive response lacked an accepted-generation binding"
@@ -132,7 +132,13 @@ download_workspace_archive() {
 
 api_provider() { case "$1" in gemini) echo GOOGLE ;; *) echo "$1" | tr '[:lower:]' '[:upper:]' ;; esac; }
 
+[[ -z "$ONLY_CASE" || "$ONLY_CASE" =~ ^[a-zA-Z0-9_-]+$ ]] || exit 2
+[[ "$TIMEOUT" =~ ^[1-9][0-9]*$ ]] || exit 2
 assert_candidate_attestation_env
+EVAL_IMAGE="${BUILD_EVAL_IMAGE:?Specify a local evaluator image by repo@sha256 digest}"
+[[ "$EVAL_IMAGE" =~ ^[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}$ ]] || exit 2
+docker image inspect "$EVAL_IMAGE" >/dev/null || exit 2
+(set -C; : > "$ARTIFACT_DIR/completed-runs.jsonl") || exit 2
 
 TOKEN=$(curl -s -X POST "$BASE_URL/api/auth/login" -H 'Content-Type: application/json' \
   -d "$(jq -n --arg e "$EMAIL" --arg p "$PASSWORD" '{email:$e,password:$p}')" \
@@ -143,7 +149,7 @@ TOKEN=$(curl -s -X POST "$BASE_URL/api/auth/login" -H 'Content-Type: application
 run_case() {
   local case_dir="$1" id; id="$(basename "$case_dir")"
   local spec_file="${case_dir}/spec.md"
-  [[ -f "$spec_file" ]] || { log "skip $id: no spec.md"; return 0; }
+  [[ -f "$spec_file" ]] || { echo "$id,unknown,MISSING_SPEC,0,0"; return 0; }
   local band; band="$(cat "${case_dir}/band" 2>/dev/null || echo unknown)"
   log "submit  $id (band=$band, provider=$PROVIDER, model=${MODEL:-tier-default})"
   local body run_id
@@ -153,10 +159,10 @@ run_case() {
       requireConfirmationBeforeExpensiveContinuation:true,
       requireBenchmarkPriorForAutomaticContinuation:false}
       + (if $model == "" then {} else {modelName:$model} end)
-      + (if $costCap == "" then {} else {userCostCap:($costCap | tonumber)} end)')
+      + (if $costCap == "" then {} else {userCostCap:($costCap | tonumber)} end)') || return 1
   run_id=$(curl -s -X POST "$BASE_URL/api/runs" -H "Authorization: Bearer $TOKEN" \
     -H 'Content-Type: application/json' -d "$body" | jq -r '.runId // empty')
-  [[ -z "$run_id" ]] && { log "submit $id FAILED"; echo "$id,$band,SUBMIT_FAILED,0,0"; return 0; }
+  [[ ! "$run_id" =~ ^[a-zA-Z0-9_-]+$ ]] && { log "submit $id FAILED"; echo "$id,$band,SUBMIT_FAILED,0,0"; return 0; }
   log "  $id runId=$run_id"
 
   # Poll to terminal.
@@ -172,64 +178,54 @@ run_case() {
   # A held-out acceptance pass is a correctness score only for a terminal, successful BUILD.
   # PARTIAL/FAILED/CANCELLED runs may leave a plausible workspace behind; scoring that workspace
   # would turn an incomplete agent run into a misleading product-quality number. Keep the original
-  # terminal status in the CSV, but contribute 0/0 so the headline excludes the unscoreable case.
+  # terminal status in the CSV and count the attempt in the case denominator.
   if [[ "$status" != "COMPLETE" ]]; then
     log "  $id held-out score unavailable: run status is $status"
     echo "$id,$band,$status,0,0"
     return 0
   fi
 
-  # Locate the generated workspace + retain a canonical archive for an independent evaluator.
-  local ws="${WORKSPACE_ROOT}/${run_id}"
-  local artifact_source="local"
-  local archive="${ARTIFACT_DIR}/workspace-${run_id}.zip"
-  if [[ -d "$ws" ]]; then
-    # Archive generation is best-effort for a still-local workspace: scoring can proceed even if
-    # GCS/HTTP is unavailable, while the manifest records that independent replay is unavailable.
-    if download_workspace_archive "$run_id"; then
-      log "  $id retained evaluator archive: $archive"
-    else
-      log "  $id archive retention unavailable; scoring local workspace"
-      archive=""
-    fi
-  else
-    # A cleaned VM workspace is recoverable when the server has a GCS archive.  Materialize it in
-    # the eval output directory so acceptance tests and a later evaluator use the same bytes.
-    artifact_source="archive"
-    ws="${ARTIFACT_DIR}/workspaces/${run_id}"
-    if ! download_workspace_archive "$run_id"; then
-      log "  $id workspace and server archive unavailable — score 0"
-      echo "$id,$band,NO_ARTIFACT,0,0"
-      return 0
-    fi
-    if ! safe_extract_zip "$archive" "$ws"; then
-      log "  $id retained archive failed safe extraction — score 0"
-      echo "$id,$band,INVALID_ARTIFACT,0,0"
-      return 0
-    fi
-    log "  $id materialized evaluator workspace from archive: $ws"
+  local ws archive artifact_source="archive" expected result passed total rc=0 before
+  archive="${ARTIFACT_DIR}/workspace-${run_id}.zip"
+  expected="$(jq -r --arg id "$run_id" 'select(.runId==$id) | .acceptedWorkspaceGeneration // empty' <<<"$run_json")"
+  if [[ ! "$expected" =~ ^[a-f0-9]{64}$ ]] || ! download_workspace_archive "$run_id" ||
+      [[ "$(cat "$archive.generation")" != "$expected" ]]; then
+    echo "$id,$band,GENERATION_UNAVAILABLE,0,0"; return 0
   fi
-
-  # acceptance/run.sh receives the generated workspace dir as $1 and must exit 0 only when every
-  # hidden acceptance test passes. It prints "PASS n/m" on stdout. Authored by us, never seen by the
-  # worker (it lives outside the run workspace).
+  ws="$(mktemp -d "$ARTIFACT_DIR/workspaces/$run_id.XXXXXXXX")" || return 1
+  before="$(shasum -a 256 "$archive" | awk '{print $1}')"
+  [[ "$before" =~ ^[a-f0-9]{64}$ ]] || return 1
+  if ! safe_extract_zip "$archive" "$ws"; then echo "$id,$band,EXTRACTION_FAILED,0,0"; return 0; fi
   local acc="${case_dir}/acceptance/run.sh"
-  if [[ ! -x "$acc" ]]; then log "  $id no acceptance/run.sh — score unscoreable"; echo "$id,$band,NO_ACCEPTANCE,0,0"; return 0; fi
-  local result passed total
-  result="$(bash "$acc" "$ws" 2>/dev/null || true)"
-  passed="$(echo "$result" | grep -oE 'PASS [0-9]+/[0-9]+' | grep -oE '[0-9]+' | head -1 || echo 0)"
-  total="$(echo "$result"  | grep -oE 'PASS [0-9]+/[0-9]+' | grep -oE '[0-9]+' | tail -1 || echo 0)"
+  if [[ ! -f "$acc" ]]; then echo "$id,$band,NO_ACCEPTANCE,0,0"; return 0; fi
+  local evaluator_sha
+  evaluator_sha="$(shasum -a 256 "$acc" | awk '{print $1}')"
+  [[ "$evaluator_sha" =~ ^[a-f0-9]{64}$ ]] || return 1
+  # The fresh extraction has a private root. Its read-only mount must be traversable by the evaluator.
+  chmod -R a+rX "$ws" || return 1
+  result="$(docker run --rm --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+    --memory=1g --cpus=1 --pids-limit=128 --user=65534:65534 --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+    -v "$ws:/workspace:ro" -v "$acc:/acceptance.sh:ro" --entrypoint timeout "$EVAL_IMAGE" 120 bash /acceptance.sh /workspace --receipt)" || rc=$?
+  if [[ "$(shasum -a 256 "$acc" | awk '{print $1}')" != "$evaluator_sha" ]] ||
+      [[ "$(shasum -a 256 "$archive" | awk '{print $1}')" != "$before" ]] ||
+      ! python3 "$SCRIPT_DIR/build-eval-receipt.py" "$rc" "$result"; then
+    echo "$id,$band,EVALUATOR_UNAVAILABLE,0,0"; return 0
+  fi
+  passed="$(jq -r .passed <<<"$result")"
+  total="$(jq -r .total <<<"$result")"
+  jq -cn --arg evaluator "$evaluator_sha" --argjson receipt "$result" --argjson exit "$rc" --arg image "$EVAL_IMAGE" --arg sha "$before" --arg generation "$expected" \
+    '{evaluatorSha256:$evaluator,receipt:$receipt,exitCode:$exit,image:$image,archiveSha256:$sha,generation:$generation}' > "$archive.evaluation.json" || return 1
   log "  $id acceptance: ${passed}/${total} held-out tests passed"
   # A small sidecar is intentionally plain JSONL: external adjudicators can consume one completed
   # run without parsing the CSV or depending on the source VM.  Never include credentials/tokens.
   local sha="" archive_generation=""
-  [[ -n "$archive" ]] && sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+  sha="$before"
   [[ -n "$archive" ]] && archive_generation="$(cat "${archive}.generation" 2>/dev/null || true)"
   local effective_provider effective_model cost accepted_generation prior_generation latest_attempt_state unresolved spec_sha
   local accepted_attempt initial_failure_outcome initial_failure_code acceptance_check_count
   effective_provider=$(jq -r '.effectiveProvider // .aiProvider // ""' <<<"$run_json")
   effective_model=$(jq -r '.effectiveModel // ""' <<<"$run_json")
-  cost=$(jq -r '.actualCostUsd // 0' <<<"$run_json")
+  cost=$(jq -r '.actualCostUsd // null' <<<"$run_json")
   accepted_generation=$(jq -r '.acceptedWorkspaceGeneration // ""' <<<"$run_json")
   accepted_attempt=$(jq -c '[.workspaceGenerationAttempts[]? | select(.state == "ACCEPTED")][0] // {}' <<<"$run_json")
   prior_generation=$(jq -r '.priorAcceptedGeneration // ""' <<<"$accepted_attempt")
@@ -277,20 +273,30 @@ run_case() {
       releaseIdentityReadAt:$releaseIdentityReadAt,
       unresolvedWorkspaceGenerationAttemptCount:$unresolvedWorkspaceGenerationAttemptCount,
       heldOutPassed:$heldOutPassed,heldOutTotal:$heldOutTotal,generatedCodeReview:null}' \
-    >> "${ARTIFACT_DIR}/completed-runs.jsonl"
+    >> "${ARTIFACT_DIR}/completed-runs.jsonl" || return 1
   echo "$id,$band,$status,$passed,$total"
 }
 
 RESULTS=()
+record_case() {
+  local row id
+  id="$(basename "$1")"
+  if ! row="$(run_case "$1")" || [[ "$row" == *$'\n'* ]] ||
+      [[ ! "$row" =~ ^[^,]+,[^,]+,[A-Z_]+,[0-9]+,[0-9]+$ ]]; then
+    row="$id,unknown,HARNESS_FAILED,0,0"
+  fi
+  RESULTS+=("$row")
+}
 if [[ -n "$ONLY_CASE" ]]; then
-  RESULTS+=("$(run_case "${CASES_DIR}/${ONLY_CASE}")")
+  record_case "${CASES_DIR}/${ONLY_CASE}"
 else
-  for d in "${CASES_DIR}"/*/; do [[ -d "$d" ]] && RESULTS+=("$(run_case "$d")"); done
+  for d in "${CASES_DIR}"/*/; do [[ -d "$d" ]] && record_case "$d"; done
 fi
+[[ ${#RESULTS[@]} -gt 0 ]] || { log "No cases selected"; exit 2; }
 
 TS="$(date +%Y%m%d-%H%M%S)"
 OUT="${OUT_DIR}/build-eval-${TS}.csv"
 { echo "case,band,status,held_out_passed,held_out_total"; printf '%s\n' "${RESULTS[@]}"; } > "$OUT"
 log "BUILD eval done → $OUT"
-# Headline: BUILD-resolved % = held-out tests passed / total across all cases.
-awk -F, 'NR>1{p+=$4; t+=$5} END{ if(t>0) printf "\nBUILD-resolved: %d/%d held-out acceptance tests = %.0f%%\n", p, t, 100*p/t; else print "\nBUILD-resolved: no scoreable cases" }' "$OUT" >&2
+awk -F, 'NR>1 && NF==5 {n++; if ($5==0) u++; else if ($4==$5) ok++; else failed++}
+  END {printf "Attempted %d, resolved %d, failed acceptance %d, unscoreable %d\n",n,ok,failed,u}' "$OUT" >&2

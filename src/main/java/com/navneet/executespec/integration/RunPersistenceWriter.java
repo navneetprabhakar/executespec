@@ -51,8 +51,10 @@ class RunPersistenceWriter {
   PersistedCompiledPlan persistCompiledPlan(String runId, Plan plan) {
     String exactPlanJson = serializePlan(plan);
     boolean planStored = persistPlan(runId, plan, exactPlanJson);
-    persistTasks(runId, plan);
-    persistRunTitle(runId, plan);
+    if (planStored) {
+      persistTasks(runId, plan);
+      persistRunTitle(runId, plan);
+    }
     return new PersistedCompiledPlan(planStored ? exactPlanJson : null);
   }
 
@@ -75,20 +77,22 @@ class RunPersistenceWriter {
     var run = runRepo.findById(runId);
     if (run.isEmpty()) return false;
     var r = run.get();
-    if (exactPlanJson != null) r.setPlanJson(exactPlanJson);
+    String requirementsJson = null;
     // v2.5.11 (Validation v3 / Pillar 1) — persist the enumerated
     // requirement graph alongside the plan JSON so the reviewer (Pillar
     // 2) and the UI (Pillar 5) can render per-requirement evidence.
     // Null when plan.requirements is empty (legacy / flag off).
     try {
       if (plan.requirements() != null && !plan.requirements().isEmpty()) {
-        r.setPlanRequirementsJson(objectMapper.writeValueAsString(plan.requirements()));
+        requirementsJson = objectMapper.writeValueAsString(plan.requirements());
       }
     } catch (Exception e) {
       log.warn("RunOrchestrator run={} failed to serialize plan_requirements_json", runId, e);
     }
-    runRepo.save(r);
-    return exactPlanJson != null;
+    return runRepo.updatePlanMetadata(
+                runId, r.getPlanVersion(), r.getStatus(), exactPlanJson, requirementsJson)
+            == 1
+        && exactPlanJson != null;
   }
 
   void persistTasks(String runId, Plan plan) {
@@ -183,70 +187,51 @@ class RunPersistenceWriter {
   }
 
   void persistReview(String runId, ReviewerResult review) {
-    runRepo
-        .findById(runId)
-        .ifPresent(
-            r -> {
-              try {
-                // Minimal serialization — full ReviewerResult has WorkerResult refs that
-                // aren't Jackson-friendly; extract the user-facing fields only.
-                Map<String, Object> summary =
-                    Map.of(
-                        "overall",
-                        review.overall().name(),
-                        "finalBuildPassed",
-                        review.finalBuildPassed() != null && review.finalBuildPassed(),
-                        "finalBuildExitCode",
-                        review.finalBuildExitCode() == null ? -1 : review.finalBuildExitCode(),
-                        "generalPassSummary",
-                        review.generalPassSummary() == null ? "" : review.generalPassSummary(),
-                        "wiringPassSummary",
-                        review.wiringPassSummary() == null ? "" : review.wiringPassSummary(),
-                        "totalLatencyMs",
-                        review.totalLatencyMs());
-                r.setReviewJson(objectMapper.writeValueAsString(summary));
-              } catch (Exception e) {
-                log.warn("RunOrchestrator run={} failed to serialize review JSON", runId, e);
-              }
-              runRepo.save(r);
-            });
+    persistReview(runId, review, null);
   }
 
-  void persistReviewFailure(String runId, Exception e) {
-    runRepo
-        .findById(runId)
-        .ifPresent(
-            r -> {
-              try {
-                Map<String, Object> summary =
-                    Map.of("overall", "REVIEW_FAILED", "error", shortMsg(e));
-                r.setReviewJson(objectMapper.writeValueAsString(summary));
-              } catch (Exception ignored) {
-              }
-              runRepo.save(r);
-            });
+  void persistReview(String runId, ReviewerResult review, java.util.UUID reviewAttempt) {
+    try {
+      Map<String, Object> summary =
+          Map.of(
+              "overall",
+              review.overall().name(),
+              "finalBuildPassed",
+              review.finalBuildPassed() != null && review.finalBuildPassed(),
+              "finalBuildExitCode",
+              review.finalBuildExitCode() == null ? -1 : review.finalBuildExitCode(),
+              "generalPassSummary",
+              review.generalPassSummary() == null ? "" : review.generalPassSummary(),
+              "wiringPassSummary",
+              review.wiringPassSummary() == null ? "" : review.wiringPassSummary(),
+              "totalLatencyMs",
+              review.totalLatencyMs());
+      runRepo.updateReviewMetadata(runId, reviewAttempt, objectMapper.writeValueAsString(summary));
+    } catch (Exception failure) {
+      log.warn("Run review metadata persistence failed run={}", runId, failure);
+    }
+  }
+
+  void persistReviewFailure(String runId, Exception failure) {
+    persistReviewFailure(runId, failure, null);
+  }
+
+  void persistReviewFailure(String runId, Exception failure, java.util.UUID reviewAttempt) {
+    try {
+      Map<String, Object> summary = Map.of("overall", "REVIEW_FAILED", "error", shortMsg(failure));
+      runRepo.updateReviewMetadata(runId, reviewAttempt, objectMapper.writeValueAsString(summary));
+    } catch (Exception persistenceFailure) {
+      log.warn("Run review failure metadata persistence failed run={}", runId, persistenceFailure);
+    }
   }
 
   void setWorkspacePath(String runId, String path) {
-    runRepo
-        .findById(runId)
-        .ifPresent(
-            r -> {
-              r.setWorkspacePath(path);
-              runRepo.save(r);
-            });
-    log.debug("RunOrchestrator run={} workspace={}", runId, path);
+    runRepo.updateWorkspaceMetadata(runId, path);
   }
 
   void persistRunTitle(String runId, Plan plan) {
     if (plan.planTitle() == null || plan.planTitle().isBlank()) return;
-    runRepo
-        .findById(runId)
-        .ifPresent(
-            r -> {
-              r.setRunTitle(plan.planTitle());
-              runRepo.save(r);
-            });
+    runRepo.updateTitleMetadata(runId, plan.planTitle());
   }
 
   /**
@@ -334,9 +319,7 @@ class RunPersistenceWriter {
                     current);
                 return;
               }
-              r.setStatus(newStatus);
-              runRepo.save(r);
-              changed[0] = true;
+              changed[0] = runRepo.transitionActiveStatus(runId, current, newStatus) == 1;
             });
     if (changed[0]) {
       broadcaster.emit(runId, RunEvent.runStatus(runId, newStatus));

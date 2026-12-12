@@ -45,18 +45,21 @@ final class TaskRoutePersistence {
       String model,
       AgentTier tier,
       String category,
-      String source) {
-    if (repository == null || runId == null || runId.length() < 8 || taskId == null) return;
-    repository
-        .findById(runId.substring(0, 8) + "_" + taskId)
-        .ifPresent(
-            task -> {
-              task.setProvider(provider == null ? null : provider.toUpperCase(Locale.ROOT));
-              task.setModel(model);
-              task.setRoutingTier(tier == null ? null : tier.name());
-              task.setRoutingTaskCategory(category);
-              task.setRoutingSource(source);
-              repository.save(task);
-            });
+      String source,
+      int expectedRecoveryAttempt) {
+    if (repository == null
+        || runId == null
+        || runId.length() < 8
+        || taskId == null
+        || expectedRecoveryAttempt < 0) return;
+    repository.updateInitialRoute(
+        runId.substring(0, 8) + "_" + taskId,
+        runId,
+        expectedRecoveryAttempt,
+        provider == null ? null : provider.toUpperCase(Locale.ROOT),
+        model,
+        tier == null ? null : tier.name(),
+        category,
+        source);
   }
 }

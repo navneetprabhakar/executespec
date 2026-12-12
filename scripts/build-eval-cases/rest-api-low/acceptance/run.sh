@@ -17,14 +17,25 @@ SRC=""
 [[ -n "$MAIN" ]] && SRC="$(cat "$MAIN" 2>/dev/null)"
 
 BOOTED=0
-PORT=8099
+RUNTIME="$(mktemp -d)" || exit 2
+trap 'if [[ -n "${APP_PID:-}" ]]; then kill "$APP_PID" 2>/dev/null || true; fi; rm -rf "$RUNTIME"' EXIT
 PY="$(command -v python3 || true)"
 APP_PID=""
 if [[ -n "$MAIN" && -n "$PY" ]] && "$PY" -c 'import fastapi, uvicorn' >/dev/null 2>&1; then
-  ( cd "$(dirname "$MAIN")" && "$PY" -m uvicorn main:app --host 127.0.0.1 --port "$PORT" >/tmp/be_app.log 2>&1 ) &
+  ( cd "$(dirname "$MAIN")" && exec "$PY" -c '
+import os, socket, sys
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+sock.set_inheritable(True)
+with open(sys.argv[1], "w") as f:
+    print(sock.getsockname()[1], file=f)
+os.execv(sys.executable, [sys.executable, "-m", "uvicorn", "main:app", "--fd", str(sock.fileno())])
+' "$RUNTIME/port" >"$RUNTIME/app.log" 2>&1 ) &
   APP_PID=$!
   for _ in $(seq 1 20); do
-    if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    kill -0 "$APP_PID" 2>/dev/null || break
+    PORT="$(cat "$RUNTIME/port" 2>/dev/null || true)"
+    if [[ "$PORT" =~ ^[0-9]+$ ]] && curl --max-time 2 -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1 && kill -0 "$APP_PID" 2>/dev/null; then
       BOOTED=1
       break
     fi
@@ -70,7 +81,11 @@ if [[ "$BOOTED" == "1" ]]; then
   grep -riqs 'fastapi' "$WS/requirements.txt" 2>/dev/null && PASS=$((PASS+1))
 
   [[ -n "$APP_PID" ]] && kill "$APP_PID" >/dev/null 2>&1 || true
-  echo "PASS ${PASS}/${TOTAL}"
+  if [[ "${2:-}" == --receipt ]]; then
+    printf '{"passed":%d,"total":%d}\n' "$PASS" "$TOTAL"
+  else
+    echo "PASS ${PASS}/${TOTAL}"
+  fi
   [[ "$PASS" -eq "$TOTAL" ]] && exit 0 || exit 1
 fi
 

@@ -139,3 +139,11 @@ so cancellation/authority denial cannot become a normal `done` response at this 
 Only the provider request is inside the fallback catch: output/sink failures propagate.
 Ordinary final provider failures retain the existing explanatory token and completion behavior.
 This does not qualify database settlement or repair independent stream-runner lifecycle gaps.
+
+## Turn-wide media admission (2026-12-11)
+
+Compatibility conversation translation shares one media count/byte/deduplication budget across all
+rows, admitting the newest request first. At most 256 history rows and 64 attachment candidates are
+examined. Empty text cannot create an unbounded history window. Existing four-image/per-item/total
+byte ceilings and user-message trust boundaries remain intact; old omitted rows receive the existing
+truncation marker. This changes neither provider routing nor confirmed-action authority.

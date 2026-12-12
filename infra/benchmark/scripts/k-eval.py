@@ -274,6 +274,18 @@ def atomic_jsonl_append(path, value):
     atomic_bytes_write(path, existing + encoded)
 
 
+def dispatch_cap(reservation):
+    """Serialize at most the amount held under the ledger lock."""
+    cap = float(reservation)
+    if not math.isfinite(cap) or cap <= 0:
+        raise ValueError("invalid dispatch reservation")
+    if Decimal(str(cap)) > reservation:
+        cap = math.nextafter(cap, 0.0)
+    if cap <= 0:
+        raise ValueError("reservation too small for dispatch")
+    return {"enforceHardCap": True, "hardCapUsd": cap}
+
+
 class CampaignBudget:
     """Persistent campaign ledger; per-task caps are optional legacy metadata."""
 
@@ -373,7 +385,7 @@ class CampaignBudget:
                 self.state["tasks"][instance_id] = {
                     "status": "RESERVED", "reservedUsd": str(reservation)}
                 self._save()
-                return True
+                return reservation
 
     def settle(self, instance_id, actual_cost, enforce_task_cap=True):
         cost = money(actual_cost, f"cost for {instance_id}")
@@ -1346,11 +1358,9 @@ def cmd_generate(a):
                     "instanceId": iid,
                     "aiProvider": a.provider,
                     "modelName": a.model,
-                    "enforceHardCap": a.per_task_cap_usd is not None,
+                    **dispatch_cap(reserved),
                     **deadline_fields,
                 }
-                if a.per_task_cap_usd is not None:
-                    request_body["hardCapUsd"] = float(a.per_task_cap_usd)
                 st, d = post_authenticated(
                     "/api/admin/benchmark/generate",
                     request_body,

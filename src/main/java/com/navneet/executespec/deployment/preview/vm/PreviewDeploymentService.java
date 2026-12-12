@@ -129,12 +129,15 @@ public class PreviewDeploymentService {
 
       // Update registry
       int duration = (int) ((System.currentTimeMillis() - startTime) / 1000);
-      entry.setStatus(result.isHealthy() ? "active" : "unhealthy");
-      entry.setHealthy(result.isHealthy());
-      entry.setPort(result.getPort());
-      entry.setUrl(result.getUrl());
-      entry.setDeployDurationS(duration);
-      registryRepo.save(entry);
+      if (registryRepo.finishDeploy(
+              previewId,
+              result.isHealthy() ? "active" : "unhealthy",
+              result.isHealthy(),
+              result.getPort(),
+              duration)
+          != 1) {
+        throw new PreviewDeploymentException("Preview stopped before deployment completed");
+      }
 
       recordMetric("deploy", previewId, targetVm.getId(), null);
 
@@ -142,9 +145,11 @@ public class PreviewDeploymentService {
       return result;
 
     } catch (Exception e) {
-      entry.setStatus("failed");
-      entry.setErrorMessage(e.getMessage());
-      registryRepo.save(entry);
+      try {
+        if (registryRepo.failDeployment(previewId) == 1) teardown(previewId);
+      } catch (RuntimeException cleanupFailure) {
+        e.addSuppressed(cleanupFailure);
+      }
       recordMetric("deploy_failure", previewId, targetVm.getId(), e.getMessage());
       throw new PreviewDeploymentException("Deploy failed: " + e.getMessage(), e);
     }
@@ -152,7 +157,8 @@ public class PreviewDeploymentService {
 
   /** Tear down a preview by its ID. */
   public void teardown(String previewId) {
-    int claimed = registryRepo.claimForTeardown(previewId);
+    var token = java.util.UUID.randomUUID();
+    int claimed = registryRepo.claimTeardown(previewId, token, true);
     if (claimed != 1) {
       PreviewRegistry current =
           registryRepo
@@ -168,11 +174,33 @@ public class PreviewDeploymentService {
       throw new PreviewDeploymentException(
           "Preview cannot be torn down from status " + current.getStatus() + ": " + previewId);
     }
-    teardownClaimed(previewId);
+    teardownClaimed(previewId, token);
   }
 
   /** Execute teardown after the caller atomically claimed the registry row. */
-  void teardownClaimed(String previewId) {
+  void teardownClaimed(String previewId, java.util.UUID token) {
+    try {
+      teardownResources(previewId, token);
+    } catch (RuntimeException failure) {
+      registryRepo.retryTeardown(previewId, token);
+      throw failure;
+    }
+  }
+
+  public boolean expireIfDue(String id) {
+    var token = java.util.UUID.randomUUID();
+    if (registryRepo.claimTeardown(id, token, false) == 1) {
+      teardownClaimed(id, token);
+      return true;
+    }
+    return registryRepo.findById(id).map(row -> "torn_down".equals(row.getStatus())).orElse(false);
+  }
+
+  public Instant expiry(String id) {
+    return registryRepo.findById(id).map(PreviewRegistry::getExpiresAt).orElse(null);
+  }
+
+  private void teardownResources(String previewId, java.util.UUID token) {
     PreviewRegistry entry =
         registryRepo
             .findById(previewId)
@@ -193,10 +221,8 @@ public class PreviewDeploymentService {
               previewId));
     }
 
-    entry.setStatus("torn_down");
-    entry.setTornDownAt(Instant.now());
-    registryRepo.save(entry);
-
+    if (registryRepo.completeTeardown(previewId, token) != 1)
+      throw new PreviewDeploymentException("Teardown ownership changed");
     recordMetric("teardown", previewId, entry.getVmId(), null);
     log.info("Preview torn down: {}", previewId);
   }
@@ -227,19 +253,21 @@ public class PreviewDeploymentService {
           "Preview cannot be extended from status " + entry.getStatus() + ": " + previewId);
     }
 
-    String vmExternalIp = resolveExternalIp(entry.getVmId());
-
-    sshExec(
-        vmExternalIp,
-        String.format("/opt/preview-engine/bin/extend-preview.sh %s %d", previewId, extraMinutes));
-
-    Instant now = Instant.now();
-    Instant base =
-        (entry.getExpiresAt() != null && entry.getExpiresAt().isAfter(now))
-            ? entry.getExpiresAt()
-            : now;
-    entry.setExpiresAt(base.plus(extraMinutes, ChronoUnit.MINUTES));
-    registryRepo.save(entry);
+    var token = java.util.UUID.randomUUID();
+    if (registryRepo.claimExtension(previewId, token) != 1)
+      throw new PreviewDeploymentException("Preview operation already in progress");
+    try {
+      String vmExternalIp = resolveExternalIp(entry.getVmId());
+      sshExec(
+          vmExternalIp,
+          String.format(
+              "/opt/preview-engine/bin/extend-preview.sh %s %d", previewId, extraMinutes));
+    } catch (RuntimeException failure) {
+      registryRepo.finishExtension(previewId, token, 0);
+      throw failure;
+    }
+    if (registryRepo.finishExtension(previewId, token, extraMinutes) != 1)
+      throw new PreviewDeploymentException("Preview stopped during extension");
 
     log.info("Preview {} extended by {}m", previewId, extraMinutes);
   }

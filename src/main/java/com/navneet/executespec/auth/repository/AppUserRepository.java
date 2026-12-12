@@ -28,6 +28,14 @@ public interface AppUserRepository extends JpaRepository<AppUser, String> {
   @Query("SELECT u FROM AppUser u WHERE u.id = :id")
   Optional<AppUser> findByIdForUpdate(@Param("id") String id);
 
+  // Identity-only discovery avoids caching mutable account state before the locked read.
+  @Query("SELECT u.id FROM AppUser u WHERE u.email = :email")
+  Optional<String> findIdForOAuthEmail(@Param("email") String email);
+
+  @Query("SELECT u.id FROM AppUser u WHERE u.oauthProvider = :provider AND u.oauthId = :oauthId")
+  Optional<String> findIdForOAuthIdentity(
+      @Param("provider") String provider, @Param("oauthId") String oauthId);
+
   Optional<AppUser> findByEmail(String email);
 
   Optional<AppUser> findByOauthProviderAndOauthId(String oauthProvider, String oauthId);

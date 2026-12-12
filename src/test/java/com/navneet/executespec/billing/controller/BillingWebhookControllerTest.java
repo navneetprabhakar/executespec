@@ -52,8 +52,7 @@ class BillingWebhookControllerTest {
         .when(billingService)
         .processStripeWebhook(anyString(), anyString(), anyString());
 
-    // Controller still returns 200 (prevents Stripe retries) but the audit row must say FAILED.
-    controller.handleStripeWebhook("{}", "sig");
+    assertThat(controller.handleStripeWebhook("{}", "sig").getStatusCode().value()).isEqualTo(200);
 
     assertThat(statuses).containsExactly("PROCESSING", "FAILED");
     assertThat(statuses).doesNotContain("PROCESSED");

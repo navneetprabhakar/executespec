@@ -37,10 +37,8 @@ import lombok.RequiredArgsConstructor;
  *       submission. One credit is the smallest debit a successful managed call can produce, so it
  *       is the largest reservation that cannot itself deny a legitimate submission. Mid-run spend
  *       stays bounded by {@code authorizeCall} and the raw-COGS hard stop.
- *   <li><b>The counter self-heals.</b> Every admission reconciles it to {@code max(reserved,
- *       aiCreditsUsed)}, so recorded usage subsumes earlier reservations and a run that never
- *       spends does not permanently consume grant. No release path — and therefore no leak on crash
- *       — is required.
+ *   <li>Recorded usage can overtake the counter. A run without usage can leave a reservation
+ *       outstanding for the remainder of the period.
  *   <li><b>The raw-COGS ceiling is serialized, not reserved.</b> Dollars consumed by a future run
  *       are not knowable, so that dimension is still evaluated against recorded usage — but now
  *       under the lock, as one consistent read.
@@ -91,7 +89,7 @@ class ManagedAiAdmissionGate {
               + " (BYOK) or upgrade your plan to keep running.");
     }
 
-    period.setReservedAiCredits(reserved + MIN_ADMISSION_CREDITS);
+    period.setReservedAiCredits(Math.addExact(reserved, MIN_ADMISSION_CREDITS));
     period.setUpdatedAt(now);
     periodRepository.save(period);
   }

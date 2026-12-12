@@ -11,7 +11,6 @@ import com.navneet.executespec.auth.entity.AppUser;
 import com.navneet.executespec.auth.entity.Project;
 import com.navneet.executespec.auth.repository.AppUserRepository;
 import com.navneet.executespec.codeintel.ProjectArchitectureService;
-import com.navneet.executespec.codeintel.entity.ProjectArchitectureDoc;
 import com.navneet.executespec.execution.dto.CreateExecutionRequest;
 import com.navneet.executespec.execution.dto.NewRepoSpec;
 import com.navneet.executespec.execution.entity.ExecutionRun;
@@ -30,7 +29,6 @@ import com.navneet.executespec.sse.SseBroadcaster;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.http.HttpStatus;
-import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -99,6 +97,8 @@ public class ExecutionOrchestrator {
 
   /** RR-348 — bounded, context-propagating executor for per-layer solution dispatch. */
   private final com.navneet.executespec.integration.PipelineExecutorPool executorPool;
+
+  private final ExecutionLaunchPhaseStore phases;
 
   /**
    * V188 (2026-05-13) — toggle for the unified V2-dispatch path. When true (default), V3 launches
@@ -532,83 +532,43 @@ public class ExecutionOrchestrator {
   }
 
   @Async
+  @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
   public void triggerAnalysis(String executionRunId) {
-    // 2026-04-26 hotfix — extends the prior @Version retry pattern
-    // (applyTerminalStatus / executeApprovedPlan, see hotfix branch
-    // feature/fix-execution-orchestrator-stale-state-2026-04-25) to the
-    // analysis path. Reproducible with 3 parallel /api/executions/{id}/
-    // analyse calls in the project eval (2026-04-26 session): the
-    // long-running archService.generate(...) call straddles concurrent
-    // writes to the same execution_run row (SSE update, project-level
-    // analyse callback). The original code held a stale `run` reference
-    // for the entire generate call and saved it twice — both saves
-    // OptimisticLockExceptions, leaving the run wedged at ANALYSING.
-    // Fix: every save goes through ExecutionRunCasUpdater (shared bean,
-    // promoted from this class on 2026-04-26), which refetches the row
-    // + applies a mutator + retries up to 3 times on stale.
-    ExecutionRun snapshot = runRepo.findById(executionRunId).orElse(null);
-    if (snapshot == null) return;
-    String projectId = snapshot.getProjectId();
-    String createdBy = snapshot.getCreatedBy();
-
-    boolean markedAnalysing = runCas.casUpdate(executionRunId, r -> r.setStatus("ANALYSING"));
-    if (!markedAnalysing) {
-      log.warn(
-          "triggerAnalysis: failed to mark exec {} as ANALYSING (stale row); aborting",
-          executionRunId);
-      return;
-    }
-    emit(executionRunId, ExecutionEventTypes.EXEC_UNIFIED_ARCH_STARTED, null);
-
+    var admitted = phases.begin(executionRunId, ExecutionLaunchPhaseStore.Phase.ANALYSING);
+    if (admitted.isEmpty()) return;
+    var claim = admitted.get();
+    ExecutionRun snapshot = claim.snapshot();
     try {
-      // Delegate to the pilot v3.0 architecture service which already
-      // handles per-repo codemap generation + unified doc synthesis.
-      // Pass the creator's PAT so private repo trees resolve (system
-      // GITHUB_PAT env isn't always scoped on user repos).
-      java.util.UUID architectureId =
-          architectureJobs.requestAndAwaitArchitectureId(projectId, createdBy);
-      ProjectArchitectureDoc doc =
+      emit(executionRunId, ExecutionEventTypes.EXEC_UNIFIED_ARCH_STARTED, null);
+      var architectureId =
+          architectureJobs.requestAndAwaitArchitectureId(
+              snapshot.getProjectId(), snapshot.getCreatedBy());
+      var doc =
           archService
               .findById(architectureId)
               .orElseThrow(
                   () ->
                       new IllegalStateException(
                           "Promoted architecture result is unavailable: " + architectureId));
-      String docContent = doc == null ? null : doc.getContent();
-      boolean markedArchReview =
-          runCas.casUpdate(
-              executionRunId,
-              r -> {
-                r.setUnifiedArchDoc(docContent);
-                r.setStatus("ARCH_REVIEW");
-              });
-      if (markedArchReview) {
+      if (phases.complete(
+          claim,
+          current -> {
+            current.setUnifiedArchDoc(doc.getContent());
+            current.setStatus("ARCH_REVIEW");
+          }))
         emit(
             executionRunId,
             ExecutionEventTypes.EXEC_ANALYSIS_COMPLETE,
             "Durable architecture refresh completed");
-      } else {
-        log.warn(
-            "triggerAnalysis: failed to mark exec {} as ARCH_REVIEW (stale row); arch doc not"
-                + " persisted on exec row but project_architecture_doc was written by"
-                + " archService.generate",
-            executionRunId);
-      }
-    } catch (Exception e) {
-      log.error("analysis failed for exec {}: {}", executionRunId, e.getMessage(), e);
-      runCas.casUpdate(executionRunId, r -> r.setStatus("ABORTED"));
-      emit(executionRunId, ExecutionEventTypes.EXEC_ABORTED, e.getMessage());
+    } catch (Exception failure) {
+      log.error("analysis failed for exec {}", executionRunId, failure);
+      if (phases.complete(claim, current -> current.setStatus("ABORTED")))
+        emit(executionRunId, ExecutionEventTypes.EXEC_ABORTED, failure.getMessage());
     }
   }
 
   public void approveArchDoc(ExecutionRun run, boolean approved, String annotations) {
-    if (!approved) return;
-    run.setArchApprovedAt(Instant.now());
-    if (annotations != null && !annotations.isBlank()) {
-      String existing = run.getUnifiedArchDoc() == null ? "" : run.getUnifiedArchDoc();
-      run.setUnifiedArchDoc(existing + "\n\n---\n## User annotations\n" + annotations);
-    }
-    runRepo.save(run);
+    if (approved) phases.approveArchitecture(run.getId(), annotations);
   }
 
   // Phase 4b: kickoffPlanning router (V188 unified vs legacy)
@@ -656,20 +616,19 @@ public class ExecutionOrchestrator {
    * </ul>
    */
   @Async
+  @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
   public void dispatchUnified(String executionRunId) {
-    ExecutionRun run = runRepo.findById(executionRunId).orElse(null);
-    if (run == null) return;
-    boolean markedPlanning = runCas.casUpdate(executionRunId, r -> r.setStatus("PLANNING"));
-    if (!markedPlanning) {
-      log.warn("dispatchUnified: failed to mark exec {} PLANNING (stale row)", executionRunId);
-      return;
-    }
-    emit(executionRunId, ExecutionEventTypes.EXEC_PLANNING_STARTED, null);
+    var admitted = phases.begin(executionRunId, ExecutionLaunchPhaseStore.Phase.PLANNING);
+    if (admitted.isEmpty()) return;
+    var claim = admitted.get();
+    ExecutionRun run = claim.snapshot();
 
-    java.util.List<java.util.UUID> selectedRepoIds = parseSelectedRepoIds(run.getSelectedRepoIds());
+    java.util.List<java.util.UUID> selectedRepoIds;
 
     com.navneet.executespec.state.entity.PipelineRun v2Run;
     try {
+      emit(executionRunId, ExecutionEventTypes.EXEC_PLANNING_STARTED, null);
+      selectedRepoIds = parseSelectedRepoIds(run.getSelectedRepoIds());
       v2Run = pipelineSubmissionService.submitUnified(run, selectedRepoIds);
     } catch (Exception e) {
       log.error(
@@ -682,18 +641,37 @@ public class ExecutionOrchestrator {
       // stack-trace-wrapped error can't blow the TEXT column out unexpectedly. (V184 set the
       // analogous cap on agent_task.last_llm_failure for the same reason.)
       String reason = "V2 submitRun failed: " + truncate(safeMessage(e), 3900);
-      runCas.casUpdate(
-          executionRunId,
-          r -> {
-            r.setStatus("FAILED");
-            r.setFailureReason(reason);
-          });
-      emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
+      if (phases.complete(
+          claim,
+          current -> {
+            current.setStatus("FAILED");
+            current.setFailureReason(reason);
+          })) emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
       return;
     }
 
     String pipelineRunId = v2Run.getRunId();
-    runCas.casUpdate(executionRunId, r -> r.setPipelineRunId(pipelineRunId));
+    boolean linked;
+    try {
+      linked = phases.update(claim, current -> current.setPipelineRunId(pipelineRunId));
+    } catch (RuntimeException failure) {
+      try {
+        runLifecycleService.cancel(pipelineRunId);
+      } catch (RuntimeException cancellationFailure) {
+        failure.addSuppressed(cancellationFailure);
+      }
+      if (phases.complete(
+          claim,
+          current -> {
+            current.setStatus("FAILED");
+            current.setFailureReason("Launch child linkage failed");
+          })) emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
+      throw failure;
+    }
+    if (!linked) {
+      runLifecycleService.cancel(pipelineRunId);
+      return;
+    }
     log.info(
         "dispatchUnified: exec {} → V2 pipeline_run {} ({} linked repo(s))",
         executionRunId,
@@ -705,6 +683,7 @@ public class ExecutionOrchestrator {
     // frontend can render the plan-approval UI.
     long deadline = System.currentTimeMillis() + UNIFIED_MAX_WAIT_MS;
     while (System.currentTimeMillis() < deadline) {
+      if (!phases.isCurrent(claim)) return;
       try {
         Thread.sleep(UNIFIED_POLL_INTERVAL_MS);
       } catch (InterruptedException ie) {
@@ -713,27 +692,31 @@ public class ExecutionOrchestrator {
       }
       var freshV2 = pipelineRunRepo.findById(pipelineRunId).orElse(null);
       if (freshV2 == null) continue;
-      // Mirror plan JSON the moment it lands — frontend polls on this.
-      if (freshV2.getPlanJson() != null) {
-        runCas.casUpdate(
-            executionRunId,
-            r -> {
-              if (r.getExecutionPlan() == null) r.setExecutionPlan(freshV2.getPlanJson());
-              if (r.getTotalEstimatedTokens() == null
-                  && freshV2.getCostEstimateHigh() != null
-                  && freshV2.getCostEstimateHigh() > 0) {
-                // Rough token estimate proxy — frontend already renders cost separately.
-                r.setTotalEstimatedTokens(0L);
-              }
-            });
-      }
       String v2Status = freshV2.getStatus();
       if ("AWAITING_APPROVAL".equals(v2Status)) {
-        // Planner done; V3 stays in PLANNING (frontend shows approve button). Return from this
-        // async task; the next phase fires when the user clicks /plan/approve, which routes to
-        // the shared approval service claims the V2 plan gate before projectApprovedPlan runs.
-        emit(executionRunId, ExecutionEventTypes.EXEC_PLAN_READY, pipelineRunId);
+        if (phases.complete(
+            claim,
+            current -> {
+              if (!pipelineRunId.equals(current.getPipelineRunId()))
+                throw new IllegalStateException("Launch child changed");
+              current.setExecutionPlan(freshV2.getPlanJson());
+              if (current.getTotalEstimatedTokens() == null
+                  && freshV2.getCostEstimateHigh() != null
+                  && freshV2.getCostEstimateHigh() > 0) current.setTotalEstimatedTokens(0L);
+            })) emit(executionRunId, ExecutionEventTypes.EXEC_PLAN_READY, pipelineRunId);
         return;
+      }
+      if (freshV2.getPlanJson() != null) {
+        boolean owned =
+            phases.update(
+                claim,
+                current -> {
+                  if (!pipelineRunId.equals(current.getPipelineRunId()))
+                    throw new IllegalStateException("Launch child changed");
+                  if (current.getExecutionPlan() == null)
+                    current.setExecutionPlan(freshV2.getPlanJson());
+                });
+        if (!owned) return;
       }
       if (V2_TERMINAL.contains(v2Status)) {
         // V2 terminated without an approval gate (PROTOTYPE / early failure). Mirror status
@@ -751,21 +734,18 @@ public class ExecutionOrchestrator {
     // approval spinner never gave up, and operators couldn't tell a stuck planner from a
     // healthy slow one. Now we fail loudly so the dashboard chip flips and the support flow
     // has something to query.
-    runCas.casUpdate(
-        executionRunId,
-        r -> {
-          // Only flip to FAILED if we're still in PLANNING — a concurrent terminal transition
-          // (e.g. V2 finishing right at the deadline boundary) wins.
-          if ("PLANNING".equals(r.getStatus())) {
-            r.setStatus("FAILED");
-            r.setFailureReason(
-                "Planner timed out after "
-                    + (UNIFIED_MAX_WAIT_MS / 60_000)
-                    + " minutes waiting for AWAITING_APPROVAL on V2 run "
-                    + pipelineRunId);
-          }
-        });
-    emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
+    if (phases.complete(
+        claim,
+        current -> {
+          if (!pipelineRunId.equals(current.getPipelineRunId()))
+            throw new IllegalStateException("Launch child changed");
+          current.setStatus("FAILED");
+          current.setFailureReason(
+              "Planner timed out after "
+                  + (UNIFIED_MAX_WAIT_MS / 60_000)
+                  + " minutes waiting for AWAITING_APPROVAL on V2 run "
+                  + pipelineRunId);
+        })) emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
   }
 
   /** PR-I (2026-05-13) — null-safe Throwable.getMessage() with a sensible fallback. */
@@ -820,6 +800,7 @@ public class ExecutionOrchestrator {
    */
   void mirrorV2Terminal(
       String executionRunId, com.navneet.executespec.state.entity.PipelineRun v2Run) {
+    if (v2Run == null || !V2_TERMINAL.contains(v2Run.getStatus())) return;
     String v3Status =
         switch (v2Run.getStatus()) {
           case "COMPLETE" -> "COMPLETE";
@@ -851,12 +832,19 @@ public class ExecutionOrchestrator {
       reason = truncate(reason, 3900);
     }
     final String reasonFinal = reason;
-    runCas.casUpdate(
-        executionRunId,
-        r -> {
-          r.setStatus(v3Status);
-          if (reasonFinal != null) r.setFailureReason(reasonFinal);
-        });
+    boolean won =
+        runCas.casUpdateIf(
+            executionRunId,
+            r ->
+                r.getDeletedAt() == null
+                    && java.util.Objects.equals(v2Run.getRunId(), r.getPipelineRunId())
+                    && java.util.Set.of("PLANNING", "AWAITING_PLAN_APPROVAL", "EXECUTING")
+                        .contains(r.getStatus()),
+            r -> {
+              r.setStatus(v3Status);
+              if (reasonFinal != null) r.setFailureReason(reasonFinal);
+            });
+    if (!won) return;
     // PR-A (2026-05-13) — recompute totals from the source-of-truth pipeline_run rows rather
     // than reading the in-memory v2Run snapshot (which may lag if V2's cost flush + status flip
     // raced our poll). The aggregator handles both unified (single linked pipeline_run) and any
@@ -982,21 +970,19 @@ public class ExecutionOrchestrator {
               + " execute",
           executionRunId);
       runLifecycleService.cancel(approvedPipelineRunId);
-      java.util.concurrent.atomic.AtomicBoolean markedFailed =
-          new java.util.concurrent.atomic.AtomicBoolean(false);
-      runCas.casUpdate(
-          executionRunId,
-          r -> {
-            markedFailed.set(false);
-            if ("PLANNING".equals(r.getStatus())
-                || "AWAITING_PLAN_APPROVAL".equals(r.getStatus())) {
-              r.setStatus("FAILED");
-              r.setFailureReason(
-                  "Plan approval could not be durably projected; execution was fenced.");
-              markedFailed.set(true);
-            }
-          });
-      if (markedFailed.get()) emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
+      boolean markedFailed =
+          runCas.casUpdateIf(
+              executionRunId,
+              r ->
+                  approvedPipelineRunId.equals(r.getPipelineRunId())
+                      && ("PLANNING".equals(r.getStatus())
+                          || "AWAITING_PLAN_APPROVAL".equals(r.getStatus())),
+              r -> {
+                r.setStatus("FAILED");
+                r.setFailureReason(
+                    "Plan approval could not be durably projected; execution was fenced.");
+              });
+      if (markedFailed) emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
       return;
     }
     if (alreadyProjected.get()) return;
@@ -1011,18 +997,6 @@ public class ExecutionOrchestrator {
     }
     emit(executionRunId, ExecutionEventTypes.EXEC_STARTED, approvedPipelineRunId);
     self.getObject().pollAndMirrorV2(executionRunId, approvedPipelineRunId);
-  }
-
-  /** RR-346 — terminal failure for a launch that must not proceed without proven authority. */
-  private void failLaunch(String executionRunId, String reason) {
-    String bounded = truncate(reason, 3900);
-    runCas.casUpdate(
-        executionRunId,
-        r -> {
-          r.setStatus("FAILED");
-          r.setFailureReason(bounded);
-        });
-    emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
   }
 
   /**
@@ -1062,7 +1036,14 @@ public class ExecutionOrchestrator {
     // races with the SSE update path + with abort/cancel callers; the
     // long solution-dispatch loop downstream then operates on a stale `run`
     // that already failed save here.
-    boolean markedExecuting = runCas.casUpdate(executionRunId, r -> r.setStatus("EXECUTING"));
+    boolean markedExecuting =
+        runCas.casUpdateIf(
+            executionRunId,
+            r ->
+                r.getDeletedAt() == null
+                    && r.getPlanApprovedAt() != null
+                    && "EXECUTING".equals(r.getStatus()),
+            r -> r.setStatus("EXECUTING"));
     if (!markedExecuting) {
       log.warn(
           "executeApprovedPlan: failed to mark exec {} as EXECUTING (stale row); aborting dispatch",
@@ -1084,8 +1065,8 @@ public class ExecutionOrchestrator {
       // 2026-04-26 hotfix — covered by ExecutionRunCasUpdater. The cyclic-
       // deps path is reachable AFTER the EXECUTING save, so the in-memory
       // `run` reference is stale by this point.
-      runCas.casUpdate(executionRunId, r -> r.setStatus("ABORTED"));
-      emit(run.getId(), ExecutionEventTypes.EXEC_ABORTED, e.getMessage());
+      if (applyTerminalStatus(executionRunId, "ABORTED"))
+        emit(run.getId(), ExecutionEventTypes.EXEC_ABORTED, e.getMessage());
       return;
     }
 
@@ -1114,7 +1095,7 @@ public class ExecutionOrchestrator {
         // If something paused the run during this layer, bail out —
         // resumption happens via SolutionExecutionService.processDecision.
         ExecutionRun latest = runRepo.findById(executionRunId).orElse(run);
-        if ("PAUSED".equals(latest.getStatus()) || "ABORTED".equals(latest.getStatus())) {
+        if (!"EXECUTING".equals(latest.getStatus())) {
           return;
         }
       }
@@ -1123,16 +1104,14 @@ public class ExecutionOrchestrator {
           "executeApprovedPlan: layer dispatch for exec {} failed unexpectedly; settling FAILED",
           executionRunId,
           layerError);
-      runCas.casUpdate(
+      if (runCas.casUpdateIf(
           executionRunId,
+          r -> "EXECUTING".equals(r.getStatus()),
           r -> {
-            if (!LAUNCH_TERMINAL.contains(r.getStatus())) {
-              r.setStatus("FAILED");
-              r.setFailureReason(
-                  "Execution dispatch failed: " + truncate(safeMessage(layerError), 3900));
-            }
-          });
-      emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
+            r.setStatus("FAILED");
+            r.setFailureReason(
+                "Execution dispatch failed: " + truncate(safeMessage(layerError), 3900));
+          })) emit(executionRunId, ExecutionEventTypes.EXEC_FAILED, null);
       return;
     }
 
@@ -1291,52 +1270,12 @@ public class ExecutionOrchestrator {
    * ABORTED).
    */
   /* package */ boolean applyTerminalStatus(String runId, String newStatus) {
-    int attempts = 0;
-    while (attempts < 3) {
-      attempts++;
-      try {
-        ExecutionRun fresh = runRepo.findById(runId).orElse(null);
-        if (fresh == null) return false;
-        // RR-349 — the protected terminal set now includes FAILED and CANCELLED. Previously only
-        // ABORTED and COMPLETE were protected, so an existing FAILED terminal state (written by a
-        // concurrent writer that had real failure evidence) was silently overwritten by whatever
-        // status the caller requested — including COMPLETE.
-        if (LAUNCH_TERMINAL.contains(fresh.getStatus())) {
-          log.info(
-              "applyTerminalStatus: exec {} already terminal at {}; skipping {}",
-              runId,
-              fresh.getStatus(),
-              newStatus);
-          return true;
-        }
-        fresh.setStatus(newStatus);
-        runRepo.save(fresh);
-        return true;
-      } catch (ObjectOptimisticLockingFailureException ole) {
-        if (attempts >= 3) {
-          log.error(
-              "applyTerminalStatus: optimistic-lock retry exhausted for exec {} → {} after {}"
-                  + " attempts",
-              runId,
-              newStatus,
-              attempts);
-          return false;
-        }
-        log.info(
-            "applyTerminalStatus: optimistic-lock conflict on exec {} → {} attempt {}/3;"
-                + " refetching",
-            runId,
-            newStatus,
-            attempts);
-        try {
-          Thread.sleep(50L * attempts);
-        } catch (InterruptedException ie) {
-          Thread.currentThread().interrupt();
-          return false;
-        }
-      }
-    }
-    return false;
+    if (!LAUNCH_TERMINAL.contains(newStatus))
+      throw new IllegalArgumentException("Expected a terminal launch status");
+    return runCas.casUpdateIf(
+        runId,
+        r -> r.getDeletedAt() == null && "EXECUTING".equals(r.getStatus()),
+        r -> r.setStatus(newStatus));
   }
 
   /**
@@ -1625,7 +1564,10 @@ public class ExecutionOrchestrator {
   }
 
   private void emit(String executionRunId, String type, String payload) {
-    broadcaster.emit(
-        "exec:" + executionRunId, new RunEvent(type, executionRunId, payload, null, Instant.now()));
+    ExecutionRunCasUpdater.afterCommit(
+        () ->
+            broadcaster.emit(
+                "exec:" + executionRunId,
+                new RunEvent(type, executionRunId, payload, null, Instant.now())));
   }
 }

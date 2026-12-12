@@ -132,7 +132,9 @@ public class SandboxCommandRoutingService {
    * host path unchanged.
    */
   public boolean routingEnabled() {
-    return readiness().enabled();
+    // Intent selects the route; failed readiness must never select a legacy host path.
+    return featureFlags.isEnabled(RunSandboxLifecycleService.FLAG_LIFECYCLE)
+        && dispatcher.dispatchEnabled();
   }
 
   /**
@@ -221,7 +223,7 @@ public class SandboxCommandRoutingService {
    */
   public SandboxExecResult execute(
       String runId, Path workspaceRoot, List<String> argv, Duration timeout) {
-    if (!routingEnabled()) {
+    if (!readiness().enabled()) {
       // Defensive: a caller that reached here without asking must still not touch the host.
       return SandboxExecResult.unavailable("sandbox routing is off; nothing was executed");
     }
@@ -309,7 +311,7 @@ public class SandboxCommandRoutingService {
       UUID attemptId,
       String generation,
       WorkspaceGenerationDispatchAuthority.Phase phase) {
-    if (!routingEnabled()) {
+    if (!readiness().enabled()) {
       throw new VerificationSandboxException("VERIFICATION_SANDBOX_NOT_READY");
     }
     return verificationRouter.open(runId, attemptId, generation, phase);

@@ -58,6 +58,8 @@ public final class ChatToolPolicy {
   public static final long MAX_TURN_TOKENS = 40_000;
   public static final double MAX_TURN_COST_USD = 0.50;
   public static final int MAX_CONVERSATION_CHARS = 60_000;
+  public static final int MAX_CONVERSATION_ROWS = 256;
+  public static final int MAX_MEDIA_CANDIDATES = 64;
 
   /**
    * RR-514 — bounds on inline Base64 media carried by the legacy JSON compatibility chat path,

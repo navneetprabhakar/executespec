@@ -315,13 +315,7 @@ public class OutlinePlannerAgent {
           Plan retry = planOnce(req, feedback, mode);
           List<String> retryViolations = PlannerOutputUtils.validatePlan(retry);
           if (!retryViolations.isEmpty()) {
-            // Audit 2026-05-12 review item K #63: graceful degradation. Hard-failing here
-            // meant the customer paid for two planner calls and got a hard-failed run with
-            // no recoverable artefact. Accept the retried plan with a status_reason flag so
-            // the reviewer pass can flag coverage gaps post-execution, and downgrade the
-            // strict-coverage check to a structured warning instead of a fatal error.
-            // (`validation.v3-strict` flag is OFF by default, so this graceful path is the
-            // configured behaviour — fail-strict mode can opt back in.)
+            // Coverage remains advisory here. Final admission still checks scope and size.
             log.warn(
                 "OutlinePlanner plan invalid on retry ({} violations) — DEGRADING to accept the"
                     + " retried plan and surface a coverage-warning at the reviewer pass."
@@ -334,7 +328,8 @@ public class OutlinePlannerAgent {
           }
         }
       }
-      return SingleShotArtifactContract.bindRequiredPaths(plan, req.spec());
+      return AdmittedPlanFactory.create(
+          plan, req.plannerMaxTasks(), mode == Mode.SKELETON_ONLY, req.spec());
     } finally {
       metrics.recordPlannerLatency(
           req.classification().name(),

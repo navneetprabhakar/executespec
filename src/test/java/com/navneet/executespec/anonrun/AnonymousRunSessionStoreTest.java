@@ -4,12 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
-import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -26,42 +21,58 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 
-/**
- * RR-665 — anonymous-session binding must be an atomic claim, and the bearer must never be logged
- * or echoed.
- *
- * <p>The Redis double is backed by a real {@link ConcurrentHashMap}, so {@code setIfAbsent} has
- * genuine compare-and-set semantics. A mock that always answered {@code true} would make the
- * concurrency test vacuous.
- */
+/** Real Redis qualification of atomic anonymous ownership, status and expiry. */
+@org.junit.jupiter.api.Tag("integration")
 class AnonymousRunSessionStoreTest {
 
   private static final String TOKEN = "anon-bearer-token-abcdefghijklmnop";
 
-  private ConcurrentHashMap<String, String> redisData;
+  private static org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory
+      connection;
+  private static org.testcontainers.containers.GenericContainer<?> container;
+  private static StringRedisTemplate redis;
+
+  @org.junit.jupiter.api.BeforeAll
+  static void startRedis() {
+    String host = System.getProperty("repair.redis.host");
+    int port;
+    if (host == null) {
+      container =
+          new org.testcontainers.containers.GenericContainer<>("redis:7-alpine")
+              .withExposedPorts(6379);
+      container.start();
+      host = container.getHost();
+      port = container.getMappedPort(6379);
+    } else port = Integer.parseInt(System.getProperty("repair.redis.port"));
+    connection =
+        new org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory(host, port);
+    connection.afterPropertiesSet();
+    connection.start();
+    redis = new StringRedisTemplate(connection);
+  }
+
+  @org.junit.jupiter.api.AfterAll
+  static void stopRedis() {
+    clearFixture();
+    if (connection != null) connection.destroy();
+    if (container != null) container.stop();
+  }
+
+  private static void clearFixture() {
+    if (redis != null)
+      redis.delete(
+          List.of(
+              "v3:anon-run:sess:" + TOKEN,
+              "v3:anon-run:sess:" + AnonymousRunSessionStore.keyHash(TOKEN),
+              "v3:anon-run:claim:" + AnonymousRunSessionStore.keyHash(TOKEN)));
+  }
+
   private AnonymousRunSessionStore store;
 
   @BeforeEach
-  @SuppressWarnings("unchecked")
   void setUp() {
-    redisData = new ConcurrentHashMap<>();
-    StringRedisTemplate redis = mock(StringRedisTemplate.class);
-    ValueOperations<String, String> ops = mock(ValueOperations.class);
-    when(redis.opsForValue()).thenReturn(ops);
-
-    when(ops.get(anyString())).thenAnswer(inv -> redisData.get(inv.<String>getArgument(0)));
-    when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class)))
-        .thenAnswer(inv -> redisData.putIfAbsent(inv.getArgument(0), inv.getArgument(1)) == null);
-    org.mockito.Mockito.doAnswer(
-            inv -> {
-              redisData.put(inv.getArgument(0), inv.getArgument(1));
-              return null;
-            })
-        .when(ops)
-        .set(anyString(), anyString(), any(Duration.class));
-
+    clearFixture();
     ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
     store = new AnonymousRunSessionStore(redis, mapper);
     store.save(session(null));
@@ -106,7 +117,7 @@ class AnonymousRunSessionStoreTest {
   @Test
   void legacy_bound_session_without_a_claim_key_is_still_protected() {
     store.save(session("u-alice"));
-    redisData.remove("v3:anon-run:claim:" + AnonymousRunSessionStore.keyHash(TOKEN));
+    redis.delete("v3:anon-run:claim:" + AnonymousRunSessionStore.keyHash(TOKEN));
 
     Optional<AnonymousRunSession> bob = store.bindToUser(TOKEN, "u-bob");
     assertEquals("u-alice", bob.orElseThrow().boundUserId());
@@ -182,11 +193,14 @@ class AnonymousRunSessionStoreTest {
   void redis_contains_the_bearer_neither_as_a_key_nor_in_a_stored_value() {
     store.bindToUser(TOKEN, "u-alice");
 
-    assertFalse(redisData.isEmpty(), "the session and its claim must actually be stored");
-    for (Map.Entry<String, String> entry : redisData.entrySet()) {
-      assertFalse(entry.getKey().contains(TOKEN), "Redis key leaks the bearer: " + entry.getKey());
-      assertFalse(
-          entry.getValue().contains(TOKEN), "Redis value leaks the bearer: " + entry.getKey());
+    for (String key :
+        List.of(
+            "v3:anon-run:sess:" + AnonymousRunSessionStore.keyHash(TOKEN),
+            "v3:anon-run:claim:" + AnonymousRunSessionStore.keyHash(TOKEN))) {
+      assertFalse(key.contains(TOKEN));
+      String value = redis.opsForValue().get(key);
+      org.junit.jupiter.api.Assertions.assertNotNull(value);
+      assertFalse(value.contains(TOKEN));
     }
     // ...and the store is still fully usable through the caller's own token.
     AnonymousRunSession found = store.find(TOKEN).orElseThrow();
@@ -198,10 +212,13 @@ class AnonymousRunSessionStoreTest {
   /** A session written under the pre-RR-665 raw-token key must stay readable across the deploy. */
   @Test
   void legacy_raw_token_key_is_still_readable_and_is_rewritten_hashed() throws Exception {
-    redisData.clear();
+    clearFixture();
     ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
-    redisData.put(
-        "v3:anon-run:sess:" + TOKEN, mapper.writeValueAsString(session("u-legacy"))); // legacy blob
+    redis
+        .opsForValue()
+        .set(
+            "v3:anon-run:sess:" + TOKEN,
+            mapper.writeValueAsString(session("u-legacy"))); // legacy blob
 
     AnonymousRunSession found = store.find(TOKEN).orElseThrow();
     assertEquals(TOKEN, found.token());
@@ -209,8 +226,72 @@ class AnonymousRunSessionStoreTest {
 
     store.save(found);
     assertTrue(
-        redisData.containsKey("v3:anon-run:sess:" + AnonymousRunSessionStore.keyHash(TOKEN)),
+        Boolean.TRUE.equals(
+            redis.hasKey("v3:anon-run:sess:" + AnonymousRunSessionStore.keyHash(TOKEN))),
         "the next write must land under the hashed key");
+  }
+
+  @Test
+  void staleStatusUpdateCannotEraseOwnerAndRefreshesBothExpiries() {
+    var stale = store.find(TOKEN).orElseThrow();
+    store.bindToUser(TOKEN, "u-alice");
+    store.updateExisting(stale.withStatus("COMPLETE", "completed"));
+    var found = store.find(TOKEN).orElseThrow();
+    assertEquals("u-alice", found.boundUserId());
+    assertEquals("COMPLETE", found.status());
+    String digest = AnonymousRunSessionStore.keyHash(TOKEN);
+    Long sessionExpiry =
+        redis.execute(
+            new org.springframework.data.redis.core.script.DefaultRedisScript<>(
+                "return redis.call('PEXPIRETIME', KEYS[1])", Long.class),
+            List.of("v3:anon-run:sess:" + digest));
+    Long claimExpiry =
+        redis.execute(
+            new org.springframework.data.redis.core.script.DefaultRedisScript<>(
+                "return redis.call('PEXPIRETIME', KEYS[1])", Long.class),
+            List.of("v3:anon-run:claim:" + digest));
+    assertEquals(sessionExpiry, claimExpiry);
+  }
+
+  @Test
+  void claimAndStatusUpdateBothSurviveConcurrentCompletion() throws Exception {
+    var stale = store.find(TOKEN).orElseThrow();
+    try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      CyclicBarrier gate = new CyclicBarrier(2);
+      var bind =
+          executor.submit(
+              () -> {
+                gate.await();
+                return store.bindToUser(TOKEN, "u-alice");
+              });
+      var update =
+          executor.submit(
+              () -> {
+                gate.await();
+                store.updateExisting(stale.withStatus("COMPLETE", "done"));
+                return true;
+              });
+      assertEquals("u-alice", bind.get(10, TimeUnit.SECONDS).orElseThrow().boundUserId());
+      assertTrue(update.get(10, TimeUnit.SECONDS));
+    }
+    var found = store.find(TOKEN).orElseThrow();
+    assertEquals("u-alice", found.boundUserId());
+    assertEquals("COMPLETE", found.status());
+  }
+
+  @Test
+  void delayedCompletionCannotRecreateAnExpiredSession() {
+    var stale = store.find(TOKEN).orElseThrow();
+    clearFixture();
+    store.updateExisting(stale.withStatus("COMPLETE", "late"));
+    assertTrue(store.find(TOKEN).isEmpty());
+  }
+
+  @Test
+  void dispatcherStatusCannotGrantOwnership() {
+    store.updateExisting(store.find(TOKEN).orElseThrow().boundTo("synthetic-dispatcher"));
+    org.junit.jupiter.api.Assertions.assertNull(store.find(TOKEN).orElseThrow().boundUserId());
+    assertEquals("u-alice", store.bindToUser(TOKEN, "u-alice").orElseThrow().boundUserId());
   }
 
   /** A tokenless record has no addressable key; persisting it would create an unreachable row. */

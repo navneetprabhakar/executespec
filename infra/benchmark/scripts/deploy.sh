@@ -61,13 +61,14 @@ curl -sf -m3 http://localhost:8080/actuator/health >/dev/null 2>&1 \
 echo "[deploy] setting eval feature flags"
 ADMIN_ENV="$BENCH_DIR/.espec-admin.env"
 [ -f "$ADMIN_ENV" ] && . "$ADMIN_ENV"
-TOKEN=$(curl -s -X POST http://localhost:8080/api/auth/login -H 'Content-Type: application/json' \
+TOKEN=$(curl -fsS -X POST http://localhost:8080/api/auth/login -H 'Content-Type: application/json' \
   -d "$(jq -n --arg e "${ESPEC_ADMIN_EMAIL:-}" --arg p "${ESPEC_ADMIN_PW:-}" '{email:$e,password:$p}')" \
   | jq -r '.accessToken // .token // empty')
 setflag() {
-  curl -s -X PUT "http://localhost:8080/api/admin/feature-flags/$1" \
+  curl -fsS -X PUT "http://localhost:8080/api/admin/feature-flags/$1" \
     -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    -d "{\"value\":\"$2\"}" >/dev/null && echo "  $1 = $2"
+    -d "{\"value\":\"$2\"}" >/dev/null || { echo "Could not set $1" >&2; exit 1; }
+  echo "  $1 = $2"
 }
 if [ -n "$TOKEN" ]; then
   setflag worker.provider-prompt-tuning.enabled true   # GPT/DeepSeek fragments ON (matches validated run)
@@ -76,6 +77,7 @@ if [ -n "$TOKEN" ]; then
   setflag worker.salvage-force-tool-choice.enabled true # Lever-B forced-tool salvage (matches validated)
   setflag worker.cross-provider-fallback.enabled false # eval MUST never provider-shift
 else
-  echo "[deploy] WARN: admin login failed — flags NOT set. Check $ADMIN_ENV and set them manually."
+  echo "[deploy] admin login failed" >&2
+  exit 1
 fi
 echo "[deploy] done — backend healthy, eval flags applied"

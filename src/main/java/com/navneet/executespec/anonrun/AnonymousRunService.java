@@ -106,7 +106,7 @@ public class AnonymousRunService {
       // when the LLM finishes.
       try {
         AnonymousRunSession result = dispatcher.dispatch(session);
-        sessionStore.save(result);
+        sessionStore.updateExisting(result);
         return Outcome.accepted(result);
       } catch (RuntimeException dispatchErr) {
         log.warn(
@@ -117,7 +117,7 @@ public class AnonymousRunService {
             session.withStatus(
                 "FAILED",
                 "Something went wrong building this. Sign up to retry with full support.");
-        sessionStore.save(failed);
+        sessionStore.updateExisting(failed);
         return Outcome.accepted(failed);
       }
     }

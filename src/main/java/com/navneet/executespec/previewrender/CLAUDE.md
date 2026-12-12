@@ -34,3 +34,8 @@ after a run reaches a terminal state. It does not execute or certify the generat
 
 Key files: `PreviewRenderService`, `PreviewSurfaceDiscovery`, `PreviewRenderRouteResolver`,
 `PreviewRenderAgent`, and `PreviewRenderController`.
+
+## Recovery and ownership
+
+Bundle persistence and completion require a live render lease both before and after
+the write. The controller exposes ready bundles only. Expired jobs rely on reclamation.

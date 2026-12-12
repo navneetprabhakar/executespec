@@ -15,6 +15,12 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import {
+  CampaignRepository,
+  deploymentRunPath,
+  verifyDeploymentRun,
+  requireAvailableRoute,
+  reconcileUsagePages,
+  reconcileCampaignUsage,
   assertFrozenTuple,
   assertNoUnexpectedDelta,
   auditManifestCompleteness,
@@ -478,7 +484,7 @@ function throughNegatives() {
   return transition(manifest, 'NEGATIVES_VERIFIED', { cases: negativeCases() });
 }
 
-function throughCiFix() {
+function throughCiFix(parent = "hero-run-1", failurePr = 104, fixRun = "ci-fix-run-1") {
   let manifest = throughHeroes();
   manifest = transition(manifest, 'HERO_PR_MERGED', {
     heroOrdinal: 1,
@@ -498,7 +504,7 @@ function throughCiFix() {
   });
   manifest = transition(manifest, 'CONTINUATION_VERIFIED', {
     runId: 'continuation-1',
-    parentRunId: 'hero-run-1',
+    parentRunId: parent,
     sourceSha: gitSha('7'),
     status: 'COMPLETE',
     testsPassed: 5,
@@ -507,7 +513,7 @@ function throughCiFix() {
     continuationEvidenceId: 'continue-1',
   });
   manifest = transition(manifest, 'CI_FAILURE_CREATED', {
-    prNumber: 104,
+    prNumber: failurePr,
     headSha: gitSha('8'),
     checkName: 'fixture-ci',
     conclusion: 'FAILURE',
@@ -515,7 +521,7 @@ function throughCiFix() {
     failureEvidenceId: 'ci-failure-1',
   });
   return transition(manifest, 'CI_FIX_VERIFIED', {
-    fixRunId: 'ci-fix-run-1',
+    fixRunId: fixRun,
     prNumber: 104,
     headSha: gitSha('9'),
     checkName: 'fixture-ci',
@@ -1458,4 +1464,215 @@ test('CLI advance prefers a mode-0600 evidence file and rejects loose permission
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
+});
+
+test('campaign init is exclusive and stale writers cannot replace newer receipts', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'litmus-version-'));
+  try {
+    const file = path.join(dir, 'manifest.json');
+    const first = newManifest();
+    assert.notEqual(first.campaignId, newManifest().campaignId);
+    const results = await Promise.allSettled([saveManifest(file, first), saveManifest(file, newManifest())]);
+    assert.equal(results.filter(x => x.status === 'fulfilled').length, 1);
+    await assert.rejects(saveManifest(file, newManifest()));
+    const current = await loadManifest(file);
+    const stale = await loadManifest(file);
+    await saveManifest(file, transition(current, 'PREFLIGHTED', preflightEvidence()), current);
+    await assert.rejects(saveManifest(file, stale, stale), /version changed/);
+    assert.equal((await loadManifest(file)).state, 'PREFLIGHTED');
+  } finally { await rm(dir, {recursive:true, force:true}); }
+});
+
+test('failed fixture effect leaves a durable intent and prevents blind replay', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'litmus-effect-'));
+  try {
+    const file = path.join(dir, 'manifest.json');
+    await saveManifest(file, transition(newManifest(), 'PREFLIGHTED', preflightEvidence()));
+    const current = await loadManifest(file);
+    const next = transition(current, 'FIXTURE_CREATED', {
+      repoFullName:'owner/litmus', baseBranch:'main', visibility:'PRIVATE', baseSha:gitSha('b'),
+    });
+    let calls = 0;
+    const effect = {operation:'create', apply:async () => {
+      calls++;
+      const intent = JSON.parse(await readFile(file + '.pending', 'utf8'));
+      assert.equal(intent.proposed.campaignId, current.campaignId);
+      throw new Error('fake SCM timeout');
+    }};
+    await assert.rejects(saveManifest(file, next, current, effect), /SCM timeout/);
+    await assert.rejects(saveManifest(file, next, current, effect), /pending fixture/);
+    assert.equal(calls, 1);
+    assert.equal((await loadManifest(file)).state, 'PREFLIGHTED');
+    const store = new CampaignRepository(file);
+    await assert.rejects(store.reconcile(), /ENOENT/);
+    const remote = {id:'synthetic-id', nameWithOwner:'owner/litmus', isPrivate:true,
+      description:current.campaignId, defaultBranchRef:{name:'main', target:{oid:gitSha('b')}}};
+    for (const override of [{description:'other'}, {isPrivate:false}, {id:''}, {defaultBranchRef:null},
+                            {defaultBranchRef:{name:'main',target:{oid:gitSha('c')}}}]) {
+      await assert.rejects(store.reconcile(async () => ({...remote,...override})), /baseline/);
+    }
+    await store.reconcile(async () => remote);
+    assert.equal(await store.remoteIdentity(await store.load()), 'synthetic-id');
+    assert.equal((await store.load()).state,'FIXTURE_CREATED');
+    assert.equal(calls, 1);
+  } finally { await rm(dir, {recursive:true, force:true}); }
+});
+
+test('missing or non-finite snapshot counts never qualify as unchanged', () => {
+  const before = {projectCostUsd:0, runCostUsd:0, physicalAttempts:0};
+  for (const invalid of [undefined, null, '0', NaN, Infinity, -1, 1.5]) {
+    assert.throws(() => assertNoUnexpectedDelta(before, {...before, physicalAttempts:invalid}));
+  }
+});
+
+test('fixture reconciliation completes only a receipted local transition', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'litmus-receipt-'));
+  try {
+    const file = path.join(dir, 'manifest.json');
+    const store = new CampaignRepository(file);
+    const origin = transition(newManifest(), 'PREFLIGHTED', preflightEvidence());
+    await store.save(origin);
+    const raw = await readFile(file,'utf8');
+    const current = await store.load();
+    const next = transition(current, 'FIXTURE_CREATED', {
+      repoFullName:'owner/litmus', baseBranch:'main', visibility:'PRIVATE', baseSha:gitSha('b'),
+    });
+    let pending;
+    await store.save(next,current,{operation:'create',apply:async () => {
+      pending = await readFile(file+'.pending','utf8');
+      return 'fixture-id';
+    }});
+    assert.equal(await store.remoteIdentity(await store.load()),'fixture-id');
+    await writeFile(file,raw);
+    await writeFile(file+'.pending',pending+' ');
+    await assert.rejects(store.reconcile(),/mismatch/);
+    assert.equal((await store.load()).state,'PREFLIGHTED');
+    await writeFile(file+'.pending',pending);
+    await store.reconcile();
+    assert.equal((await store.load()).state,'FIXTURE_CREATED');
+    await assert.rejects(store.remoteIdentity({...next,campaignId:'other'}),/identity/);
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+
+test('continuation and CI evidence stay bound to the merged run and continuation PR', () => {
+  assert.throws(() => throughCiFix('hero-run-2'), /parent/);
+  assert.throws(() => throughCiFix(undefined, 999), /continuation PR/);
+  assert.throws(() => throughCiFix(undefined, 104, 'continuation-1'), /distinct run/);
+  assert.throws(() => throughCiFix(undefined, 104, 'hero-run-3'), /distinct run/);
+});
+
+test('deployment receipt requires matching URL, exact ID, commit and completed success', () => {
+  const url = 'https://github.com/acme/sample/actions/runs/15';
+  const run = {id:15, html_url:url, status:'completed', conclusion:'success', head_sha:gitSha('a')};
+  assert.equal(deploymentRunPath(url, '15'), 'repos/acme/sample/actions/runs/15');
+  assert.throws(() => deploymentRunPath(url, '16'));
+  assert.equal(verifyDeploymentRun(run, url, '15', gitSha('a')), 'SUCCESS');
+  for (const change of [{id:16}, {status:'queued'}, {conclusion:'failure'}, {head_sha:gitSha('b')}, {html_url:'other'}]) {
+    assert.throws(() => verifyDeploymentRun({...run,...change}, url, '15', gitSha('a')));
+  }
+});
+
+test('campaign eligibility requires the exact model for the same account', () => {
+  const route = {provider:'DEEPSEEK',model:'deepseek-v4-pro-native'};
+  const readiness = {providers:[{provider:route.provider,dispatchable:true}]};
+  const model = {provider:route.provider,id:route.model,available:true};
+  assert.equal(requireAvailableRoute(route, readiness, [model]), readiness.providers[0]);
+  for (const catalog of [[],[model,model],[{...model,available:false}],[{...model,id:'other'}]]) {
+    assert.throws(() => requireAvailableRoute(route, readiness, catalog));
+  }
+});
+
+test('reconstruct usage from every page, isolating exact run, project, attempts and cost', () => {
+  const hero = heroProof(1);
+  const pages = hero.physicalCallLedger.calls.map((call, index) => ({
+    schemaVersion:4, source:'canonical_llm_usage_event', orgId:'organization',
+    window:{fromInclusive:'2026-01-01T00:00:00Z',toExclusive:'2026-01-02T00:00:00Z'},
+    page:{number:index, size:1, totalRows:2,totalPages:2,returnedRows:1}, totals:{attempts:2},
+    attempts:[{...call,projectId:'project',runId:hero.runId,costStatus:'KNOWN',knownCostUsd:0.25}],
+  }));
+  hero.physicalCallLedger.evidenceSha256 = sha256(canonicalJson(pages));
+  const check = input => reconcileUsagePages(input,'organization','project',hero);
+  assert.equal(check(pages).costUsd, 0.5);
+  assert.throws(() => check(pages.slice(1)));
+  for (const change of [{projectId:'other'},{runId:'other'},{knownCostUsd:null},{knownCostUsd:0.3},
+    {model:'other'},{costStatus:'UNKNOWN'},{physicalAttemptId:'worker-1'}]) {
+    const copy = structuredClone(pages);
+    Object.assign(copy[1].attempts[0],change);
+    hero.physicalCallLedger.evidenceSha256 = sha256(canonicalJson(copy));
+    assert.throws(() => check(copy));
+  }
+  assert.throws(() => check(pages), /digest/);
+});
+
+test('lost deletion response requires matching provider proof and cannot replay after restart', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'litmus-delete-'));
+  try {
+    const file = path.join(dir,'manifest.json');
+    const store = new CampaignRepository(file);
+    await store.save(transition(newManifest(), 'PREFLIGHTED', preflightEvidence()));
+    const current = await store.load();
+    const next = transition(current, 'FIXTURE_CREATED', {
+      repoFullName:'owner/litmus', baseBranch:'main', visibility:'PRIVATE', baseSha:gitSha('b'),
+    });
+    await store.save(next,current,{operation:'create',apply:async () => 'original'});
+    const previous = await store.load();
+    const ready = transition(previous,'CLEANUP_REQUIRED',{
+      reason:'fixture cleanup',cleanupPlanId:'cleanup-1',
+    });
+    let proof, calls=0;
+    const effect={operation:'delete',apply:async (_,intent)=>{
+      calls++;
+      proof={operation:'delete',intent,remoteId:'original',result:'SUCCEEDED',eventId:'event-1'};
+      throw new Error('lost response');
+    }};
+    await assert.rejects(store.save(ready,previous,effect),/lost response/);
+    const restarted=new CampaignRepository(file);
+    for (const fake of [null,{...proof,remoteId:'replacement'},{...proof,intent:'other'},
+        {...proof,result:'UNKNOWN'},{...proof,eventId:''}]) {
+      await assert.rejects(restarted.reconcile(undefined,async()=>fake),/audit receipt/);
+      assert.equal((await restarted.load()).state,'FIXTURE_CREATED');
+    }
+    await restarted.reconcile(undefined,async()=>proof);
+    const recovered=await restarted.load();
+    assert.equal(recovered.state,'CLEANUP_REQUIRED');
+    await restarted.save(structuredClone(recovered),recovered,effect);
+    assert.equal(calls,1);
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+test('completion CLI proof covers three separate heroes and their event windows', () => {
+  const heroes = [1,2,3].map(heroProof);
+  const events = heroes.flatMap((_, i) => ['RUNNING','VERIFIED'].map(phase => ({
+    to: `HERO_${i+1}_${phase}`, at: '2026-01-01T01:00:00Z',
+  })));
+  const manifest = {heroes,events,project:{projectId:'project'}};
+  const reports = heroes.map(hero => {
+    const pages = [{schemaVersion:4,source:'canonical_llm_usage_event',orgId:'org',
+      window:{fromInclusive:'2026-01-01T00:00:00Z',toExclusive:'2026-01-02T00:00:00Z'},
+      page:{number:0,size:2,totalRows:2,totalPages:1,returnedRows:2},totals:{attempts:2},
+      reconciliation:{runTotals:{status:'MATCH',comparableRecords:1,missingComparisonRecords:0,
+        comparisonOnlyRecords:0,unknownCostAttempts:0,canonicalKnownCostUsd:hero.cost.actualUsd,
+        comparisonCostUsd:hero.cost.actualUsd}},
+      attempts:hero.physicalCallLedger.calls.map(call => ({...call,projectId:'project',
+        runId:hero.runId,costStatus:'KNOWN',knownCostUsd:hero.cost.actualUsd/2}))}];
+    hero.physicalCallLedger.evidenceSha256 = sha256(canonicalJson(pages));
+    return pages;
+  });
+  const check = input => reconcileCampaignUsage(manifest,'org',input);
+  assert.equal(check(reports).length,3);
+  for (const change of [{status:'INDETERMINATE_INCOMPLETE_OR_UNKNOWN_COST'},
+      {missingComparisonRecords:1},{comparisonCostUsd:null},{unknownCostAttempts:1}]) {
+    const invalid = structuredClone(reports);
+    Object.assign(invalid[0][0].reconciliation.runTotals,change);
+    heroes[0].physicalCallLedger.evidenceSha256 = sha256(canonicalJson(invalid[0]));
+    assert.throws(() => check(invalid), /server run reconciliation/);
+  }
+  heroes[0].physicalCallLedger.evidenceSha256 = sha256(canonicalJson(reports[0]));
+  assert.throws(() => check(reports.slice(1)));
+  assert.throws(() => check([...reports].reverse()));
+  events[5].at = '2026-01-02T00:00:00Z';
+  assert.throws(() => check(reports), /window/);
+  events.pop();
+  assert.throws(() => check(reports), /ambiguous/);
 });

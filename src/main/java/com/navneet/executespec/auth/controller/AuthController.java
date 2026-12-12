@@ -83,12 +83,9 @@ public class AuthController {
     if (refreshToken == null) {
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "No refresh token");
     }
-    LoginResponse loginResp = authService.refresh(refreshToken);
-    // Rotate refresh token
-    String newRefreshToken = authService.generateRefreshToken(loginResp.user().id());
-    authService.revokeRefreshToken(refreshToken);
-    setRefreshCookie(response, newRefreshToken);
-    return ResponseEntity.ok(loginResp);
+    var session = authService.rotateRefreshToken(refreshToken);
+    setRefreshCookie(response, session.refreshToken());
+    return ResponseEntity.ok(session.loginResponse());
   }
 
   @DeleteMapping("/logout")
@@ -734,9 +731,8 @@ public class AuthController {
   }
 
   /**
-   * Soft-deletes all completed/failed runs belonging to the authenticated user. Active runs
-   * (currently executing) are skipped and must be cancelled first. The actual workspace GCS
-   * deletion happens asynchronously via the retention scheduler.
+   * Requests cancellation, then schedules terminal runs for deletion. The complete field confirms
+   * run settlement and tombstones only. Physical workspace removal is asynchronous.
    */
   @DeleteMapping("/me/data")
   public ResponseEntity<Map<String, Object>> eraseMyData(
@@ -744,8 +740,6 @@ public class AuthController {
     if (userDetails == null)
       throw new org.springframework.web.server.ResponseStatusException(HttpStatus.UNAUTHORIZED);
     var result = dataRetentionService.eraseUserData(userDetails.getUser().getId());
-    // RR-090: live runs are REFUSED, not tombstoned. Report that honestly so the caller knows the
-    // erasure is incomplete and which runs still need to terminalise or be cancelled.
     return ResponseEntity.ok(
         Map.of(
             "runsScheduledForDeletion", result.runsSoftDeleted(),

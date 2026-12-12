@@ -54,16 +54,22 @@ Output: **`website/media/hero.webm`** (1280×800, VP9, ~55–65 s, loop-friendly
 
 ```bash
 # from the repo root (paths are resolved relative to the script)
-node tooling/recording/record-hero.mjs
+ES_RECORDING_MAX_USD=1 node tooling/recording/record-hero.mjs
 # or
-cd tooling/recording && npm run record
+cd tooling/recording && ES_RECORDING_MAX_USD=1 npm run record
 ```
 
 The rig prints per-beat timing marks, the submitted runId + its status transitions
 while it polls, then the output path, size, and duration. It overwrites
 `website/media/hero.webm` in place. It does **not** git-commit anything.
 
-### Environment overrides (all optional)
+Fresh captures require an explicit ES_RECORDING_MAX_USD in the run API range
+of $0.10 to $1000. The examples use $1. The recorder preserves any lower UI cap,
+checks the stored cap and upper estimate before approval and requires a recorded
+cost within budget before publishing. A cap cannot undo charges already incurred.
+Reused runs skip submission. BUILD clips require the accepted generation digest. PATCH clips require the validation evidence generation digest.
+
+### Environment overrides
 
 | Var                          | Default                                  | Meaning                                                          |
 | ---------------------------- | ---------------------------------------- | ---------------------------------------------------------------- |
@@ -149,3 +155,16 @@ ls -lh website/media/hero.webm    # < 6 MB
   `settle` / `hold`.
 - **`playwright` not found** → run from `tooling/recording/` (or the repo-root path
   above) so Node resolves this dir's `node_modules`.
+
+Use ES_RUN_ID and ES_SKIP_PHASE_A=1 together for reuse. Partial runs cannot supply a
+verdict. Each capture has a private working directory and a new digest manifest under
+.video-out. Debug mode retains the phase A clip there. A failed fresh capture attempts
+cancellation only after confirming the run and project. Set provider budgets independently.
+
+### Local recording qualification
+
+After installing the pinned Playwright dependencies, Chromium and ffmpeg, run
+`node tooling/recording/browser-smoke.mjs`. The fixture creates temporary directories
+and a loopback server. It checks fresh BUILD and reused PATCH outputs, a generation
+change, rejected approval, an excessive estimate and a timeout. No real project or
+provider is contacted. This tests the recorder against a simulated UI.

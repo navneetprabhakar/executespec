@@ -1080,9 +1080,9 @@ class PlanGateDecisionServicePostgresIntegrationTest extends PostgresIntegration
         """
         INSERT INTO pipeline_run
           (run_id,status,started_at,user_request,plan_json,credits_charged,cost_estimate_high,
-           created_by_user_id,org_id,billing_org_id,project_id,ai_provider)
+           created_by_user_id,org_id,billing_org_id,project_id,ai_provider,build_protocol_version)
         VALUES (?, 'PLANNING', ?, 'Return 404 when an order is absent.', ?, 3, 4.5, ?, ?, ?, ?,
-                'anthropic')
+                'anthropic','SHARED_KERNEL_V2')
         """,
         runId,
         Timestamp.from(Instant.now()),
@@ -1231,20 +1231,26 @@ class PlanGateDecisionServicePostgresIntegrationTest extends PostgresIntegration
 
   private void assertUpdateBlocked(String sql, String id) throws SQLException {
     try (Connection connection = dataSource.getConnection()) {
-      connection.createStatement().execute("SET lock_timeout='250ms'");
-      assertThatThrownBy(
-              () -> {
-                try (var update = connection.prepareStatement(sql)) {
-                  update.setString(1, id);
-                  update.executeUpdate();
-                }
-              })
-          .isInstanceOfSatisfying(
-              SQLException.class,
-              failure -> {
-                assertThat(failure.getSQLState()).isEqualTo("55P03");
-                assertThat(failure.getMessage()).contains("lock timeout");
-              });
+      // The application pool reuses this connection for later decision transactions.
+      connection.setAutoCommit(false);
+      try (var configure = connection.createStatement()) {
+        configure.execute("SET LOCAL lock_timeout='250ms'");
+        assertThatThrownBy(
+                () -> {
+                  try (var update = connection.prepareStatement(sql)) {
+                    update.setString(1, id);
+                    update.executeUpdate();
+                  }
+                })
+            .isInstanceOfSatisfying(
+                SQLException.class,
+                failure -> {
+                  assertThat(failure.getSQLState()).isEqualTo("55P03");
+                  assertThat(failure.getMessage()).contains("lock timeout");
+                });
+      } finally {
+        connection.rollback();
+      }
     }
   }
 

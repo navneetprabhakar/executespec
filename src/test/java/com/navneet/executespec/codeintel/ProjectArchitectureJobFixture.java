@@ -18,6 +18,7 @@ final class ProjectArchitectureJobFixture {
     boolean prepared = !"PREPARING".equals(phase);
     return new ProjectArchitectureJobStore.Job(
         UUID.randomUUID(),
+        ArchitectureBudget.STANDARD_V1,
         "project-1",
         "org-1",
         "actor-1",

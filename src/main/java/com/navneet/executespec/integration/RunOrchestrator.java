@@ -388,6 +388,8 @@ public class RunOrchestrator implements RunControlPort {
   /** Assigned-id INSERT boundary used only by durable Execution View attempt reservations. */
   private final ReservedPipelineRunStore reservedPipelineRunStore;
 
+  private final InboundRunDispatch inboundRunDispatch;
+
   /** Resolves the durable provider/model route a submitted run advertises. */
   private final RunRouteContractResolver routeContractResolver;
 
@@ -1165,6 +1167,11 @@ public class RunOrchestrator implements RunControlPort {
         requireBenchmarkPriorForAutomaticContinuation,
         runContinuationConfirmationFlag,
         runContinuationBenchmarkPriorFlag);
+
+    if (InboundRunDispatch.PENDING.equals(run.getExecutingInstance())) {
+      inboundRunDispatch.enqueue(runId);
+      return run;
+    }
 
     // Kick off the pipeline on a background thread. The returned PipelineRun is the
     // initial state; the frontend polls GET /api/runs/{id} to observe progression.
@@ -3437,6 +3444,17 @@ public class RunOrchestrator implements RunControlPort {
                 .maxModelStepDowns(Math.max(0, postReviewMaxModelStepDowns))
                 .build());
     decision = PostReviewContinuationDecisionMapper.withSource(decision, "POST_REVIEW");
+    if (!persistPostReviewContinuationDecision(
+        runId,
+        task.taskId(),
+        decision,
+        confirmationRequired,
+        benchmarkPriorRequired,
+        routePinned,
+        "POST_REVIEW",
+        task.recoveryAttempt())) {
+      return Optional.empty();
+    }
 
     String summary =
         "Post-review continuation decision: "
@@ -3463,14 +3481,6 @@ public class RunOrchestrator implements RunControlPort {
                 routePinned,
                 "POST_REVIEW")));
     broadcaster.emit(runId, RunEvent.log(runId, task.taskId(), summary));
-    persistPostReviewContinuationDecision(
-        runId,
-        task.taskId(),
-        decision,
-        confirmationRequired,
-        benchmarkPriorRequired,
-        routePinned,
-        "POST_REVIEW");
     return Optional.of(new PostReviewContinuation(task, decision));
   }
 
@@ -3558,6 +3568,17 @@ public class RunOrchestrator implements RunControlPort {
                 .maxModelStepDowns(Math.max(0, postReviewMaxModelStepDowns))
                 .build());
     decision = PostReviewContinuationDecisionMapper.withSource(decision, "POST_VALIDATION_REPORT");
+    if (!persistPostReviewContinuationDecision(
+        runId,
+        task.taskId(),
+        decision,
+        confirmationRequired,
+        benchmarkPriorRequired,
+        routePinned,
+        "POST_VALIDATION_REPORT",
+        task.recoveryAttempt())) {
+      return Optional.empty();
+    }
 
     String summary =
         "Post-validation continuation decision: "
@@ -3584,14 +3605,6 @@ public class RunOrchestrator implements RunControlPort {
                 routePinned,
                 "POST_VALIDATION_REPORT")));
     broadcaster.emit(runId, RunEvent.log(runId, task.taskId(), summary));
-    persistPostReviewContinuationDecision(
-        runId,
-        task.taskId(),
-        decision,
-        confirmationRequired,
-        benchmarkPriorRequired,
-        routePinned,
-        "POST_VALIDATION_REPORT");
     return Optional.of(new PostReviewContinuation(task, decision));
   }
 
@@ -4066,42 +4079,32 @@ public class RunOrchestrator implements RunControlPort {
         .data(decision, confirmationRequired, benchmarkPriorRequired, routePinned, source);
   }
 
-  private void persistPostReviewContinuationDecision(
+  private boolean persistPostReviewContinuationDecision(
       String runId,
       String taskId,
       GoalContinuationPolicyDecision decision,
       boolean confirmationRequired,
       boolean benchmarkPriorRequired,
       boolean routePinned,
-      String source) {
-    if (runId == null || taskId == null || decision == null) {
-      return;
-    }
-    String taskKey = fullTaskKey(runId, taskId);
+      String source,
+      Integer recoveryAttempt) {
+    if (runId == null
+        || taskId == null
+        || decision == null
+        || recoveryAttempt == null
+        || recoveryAttempt < 0
+        || taskStatusPersistence == null) return false;
     try {
-      taskRepo
-          .findById(taskKey)
-          .ifPresent(
-              task -> {
-                try {
-                  task.setContinuationDecisionJson(
-                      objectMapper.writeValueAsString(
-                          postReviewContinuationDecisionData(
-                              decision,
-                              confirmationRequired,
-                              benchmarkPriorRequired,
-                              routePinned,
-                              source)));
-                  taskRepo.saveAndFlush(task);
-                } catch (Exception ex) {
-                  throw new IllegalStateException(ex);
-                }
-              });
-    } catch (RuntimeException ex) {
-      log.warn(
-          "post-review continuation: failed to persist decision for task {}: {}",
-          taskKey,
-          ex.getMessage());
+      String json =
+          objectMapper.writeValueAsString(
+              postReviewContinuationDecisionData(
+                  decision, confirmationRequired, benchmarkPriorRequired, routePinned, source));
+      return taskStatusPersistence.persistContinuationDecisionJson(
+              runId, taskId, json, recoveryAttempt)
+          == com.navneet.executespec.harness.TaskStatusPersistenceService.Result.UPDATED;
+    } catch (Exception failure) {
+      log.warn("Post-review continuation evidence refused run={} task={}", runId, taskId, failure);
+      return false;
     }
   }
 

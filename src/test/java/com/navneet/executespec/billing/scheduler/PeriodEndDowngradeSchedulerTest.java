@@ -36,10 +36,31 @@ class PeriodEndDowngradeSchedulerTest {
   private final AppUserRepository userRepo = mock(AppUserRepository.class);
   private final OrgRepository orgRepo = mock(OrgRepository.class);
   private final PeriodEndDowngradeScheduler scheduler =
-      new PeriodEndDowngradeScheduler(subRepo, planRepo, userRepo, orgRepo);
+      new PeriodEndDowngradeScheduler(
+          subRepo,
+          planRepo,
+          userRepo,
+          orgRepo,
+          mock(org.springframework.transaction.PlatformTransactionManager.class));
 
   private final UUID paidPlanId = UUID.randomUUID();
   private final UUID freePlanId = UUID.randomUUID();
+
+  @Test
+  void defersBusyOwnerAndRechecksRenewalUnderBothLocks() {
+    var expired = expiredCancelled("u", "o");
+    when(subRepo.tryEntitlementLock("user:u")).thenReturn(true);
+    when(subRepo.tryEntitlementLock("org:o")).thenReturn(false, true);
+    scheduler.recheckAndDowngrade(expired);
+    verify(subRepo, never()).findById(any());
+    var renewed = expiredCancelled("u", "o");
+    renewed.setStatus("ACTIVE");
+    when(subRepo.findById(expired.getId())).thenReturn(Optional.of(renewed));
+    scheduler.recheckAndDowngrade(expired);
+    verify(subRepo).findById(expired.getId());
+    verify(subRepo, never()).save(any());
+    org.mockito.Mockito.verifyNoInteractions(userRepo, orgRepo);
+  }
 
   @Test
   void doesNotDowngradeWhenANewerPaidSubscriptionExists() {

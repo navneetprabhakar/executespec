@@ -580,3 +580,62 @@ def test_no_suite_currently_claims_a_measured_ceiling():
         if record.proven:
             assert record.machine_shape != "unknown", name
             assert record.recorded_on, name
+
+
+def test_submission_boundary_requires_exact_profile_and_complete_seal(tmp_path, monkeypatch):
+    job = make_job(tmp_path)
+    config = tmp_path / "es-tb-official-job.yaml"
+    config.write_text("job_name: job\n")
+    monkeypatch.setenv("TB_FROZEN_CONFIG", str(config))
+    versions = dict(make_profile().frozen_versions, config_sha256=official.sha256_file(config),
+                    container_image_digest="sha256:" + "a" * 64)
+    profile = make_profile(expected_task_count=2, frozen_versions=versions)
+    monkeypatch.setattr(official, "profile_from_env", lambda: profile)
+    args = ["publish-check", "--job-dir", str(job)]
+    assert official.main(args) == 2
+    official.write_manifest(job, official.build_manifest(job, profile))
+    assert official.main(args) == 2
+    roster = tmp_path / "roster.json"
+    monkeypatch.setenv("TB_ROSTER_FILE", str(roster))
+    monkeypatch.setenv("TB_INSTALLED_HARBOR", "frozen")
+    def pin(tasks, image=versions["container_image_digest"], agent="frozen"):
+        roster.write_text(json.dumps(dict(suite=profile.suite, dataset_version="frozen", tasks=tasks,
+                                          agent_version=agent, container_image_digest=image)))
+        monkeypatch.setenv("TB_ROSTER_SHA256", official.sha256_file(roster))
+    pin(["task-0", "substitute"])
+    assert official.main(args) == 2
+    pin(["task-0", "task-1"], image="sha256:" + "b" * 64)
+    assert official.main(args) == 2
+    pin(["task-0", "task-1"], agent="unrelated")
+    assert official.main(args) == 2
+    pin(["task-0", "task-1"])
+    assert official.main(args) == 0
+    config.write_text("job_name: changed\n")
+    assert official.main(args) == 2
+    config.write_text("job_name: job\n")
+    monkeypatch.setenv("TB_INSTALLED_HARBOR", "different")
+    assert official.main(args) == 2
+    monkeypatch.setenv("TB_INSTALLED_HARBOR", "frozen")
+    profile = make_profile(expected_task_count=2, suite="other")
+    assert official.main(args) == 2
+    profile = make_profile(expected_task_count=2, frozen_versions=versions)
+    (job / "extra").write_text("unsealed")
+    assert official.main(args) == 2
+
+
+def test_missing_seal_refuses_before_dashboard_or_upload(tmp_path):
+    import os
+    import subprocess
+
+    job = make_job(tmp_path)
+    marker = tmp_path / "contacted"
+    fake = tmp_path / "curl"
+    fake.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    fake.chmod(0o755)
+    env = dict(PATH=f"{tmp_path}:{os.environ['PATH']}", HOME=str(tmp_path),
+               JOBS_DIR=str(job.parent), JOB_NAME=job.name, HARBOR=str(fake),
+               K="5", EXPECTED_TASK_COUNT="2", HARBOR_UPLOAD="1", DRY_RUN="1",
+               **{key.upper(): "frozen" for key in official.REQUIRED_FROZEN_VERSIONS})
+    result = subprocess.run(["bash", str(Path(__file__).with_name("submit-tb.sh"))], env=env)
+    assert result.returncode == 2
+    assert not marker.exists()

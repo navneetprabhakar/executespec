@@ -8,7 +8,7 @@
 #   • K >= 5                       (internal K=1 is structurally unsubmittable)
 #   • official Harbor agent timeout (silent drift is refused; an override needs
 #                                    an explicit published-rule reference)
-#   • harbor run --upload           (a local-only run is not a submission)
+#   • local Harbor run followed by gated upload           (a local-only run is not a submission)
 #   • frozen Harbor/dataset/agent/config/container versions, all recorded
 #   • trajectory presence for every passing trial + Harbor's own ATIF validator
 #   • an immutable, checksummed submission manifest sealed after the run
@@ -96,6 +96,7 @@ print(hashlib.sha256(open('$CFG','rb').read()).hexdigest())")
 export CONFIG_SHA256
 LOG "frozen config: $CFG (sha256=$CONFIG_SHA256)"
 
+[[ "$EXPECTED_TASK_COUNT" =~ ^[1-9][0-9]*$ ]] || REFUSE "positive EXPECTED_TASK_COUNT required"
 python3 "$SCRIPTS/official_profile.py" validate-profile || exit 2
 
 if [ "${OFFICIAL_DRY_RUN:-0}" = "1" ]; then
@@ -103,11 +104,11 @@ if [ "${OFFICIAL_DRY_RUN:-0}" = "1" ]; then
   exit 0
 fi
 
-# ── gate 2: the run itself, with --upload ───────────────────────────────────
+# ── gate 2: local run without publication ───────────────────────────────────
 cd "$TB_DIR" || REFUSE "TB_DIR not found: $TB_DIR"
 export ES_PROVIDER="$PROVIDER" ES_MODEL="$MODEL"
-LOG "harbor run --upload starting (k=$K, conc=$CONCURRENCY, timeout=${HARBOR_AGENT_TIMEOUT_SEC}s)"
-./.venv/bin/harbor run -c "$CFG" --upload -y 2>&1 | tee "$JOBS_DIR/${JOB_NAME}-run.log"
+LOG "local Harbor run followed by gated upload starting (k=$K, conc=$CONCURRENCY, timeout=${HARBOR_AGENT_TIMEOUT_SEC}s)"
+./.venv/bin/harbor run -c "$CFG" -y 2>&1 | tee "$JOBS_DIR/${JOB_NAME}-run.log"
 HARBOR_RC=${PIPESTATUS[0]}
 [ "$HARBOR_RC" -eq 0 ] || REFUSE "harbor run exited $HARBOR_RC — refusing to seal or submit"
 

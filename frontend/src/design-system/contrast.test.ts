@@ -1,26 +1,10 @@
-/**
- * F-A11Y (round-3 audit) — token-level contrast regression test.
- *
- * Pins the WCAG ratios for every (token, surface) pair the round-3
- * audit landed a fix for. Vitest-shape — dormant until vitest lands in
- * the frontend (an existing dormant test sits at tierDisplay.test.ts).
- *
- * Manual run: `cd frontend && node --experimental-vm-modules` is not
- * needed; once vitest is installed, `npx vitest run contrast` will
- * pick this up.
- *
- * The fixed values below mirror primitives.css + tokens.css. If a
- * future token tweak shifts a hex, update BOTH the CSS and the
- * fixed value here so the test stays a true regression guard.
- */
-// RL-2026-05-041 (audit #17) — vitest is now wired (vitest.config.ts + `npm test`); no longer dormant.
+/** Keep the fixture colors aligned with primitives.css and tokens.css. */
 import {describe, expect, it} from 'vitest';
-import {contrastRatio, WCAG} from './contrast';
+import {contrastRatio, WCAG} from './test-support/contrast';
 
 // Surface tokens from primitives.css (dark default).
 const GRAPHITE_2 = '#14171C'; // gray-100, primary card surface
 const GRAPHITE_3 = '#1B1F26'; // gray-200, elevated card
-const PAPER_1 = '#F3F4F6'; // light card
 const WHITE = '#FFFFFF';
 
 // Fixed token values (must mirror primitives.css + tokens.css).

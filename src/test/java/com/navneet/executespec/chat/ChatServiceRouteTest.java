@@ -37,6 +37,35 @@ import org.springframework.ai.chat.model.Generation;
 class ChatServiceRouteTest {
 
   @Test
+  void refusesFullHistoryAndBusyTurnBeforeDispatch() {
+    var runs = mock(PipelineRunRepository.class);
+    var router = mock(LlmRouter.class);
+    var run = PipelineRun.builder().runId("limited").status("COMPLETE").build();
+    when(runs.findById("limited")).thenReturn(Optional.of(run));
+    var chat =
+        new ChatService(
+            runs,
+            router,
+            mock(ModelResolver.class),
+            new AgentProperties(),
+            mock(ValidationReportRepository.class),
+            mock(RunChatTools.class));
+    run.setChatHistoryJson(
+        "["
+            + String.join(
+                ",",
+                java.util.Collections.nCopies(50, "{\"role\":\"user\",\"content\":\"message\"}"))
+            + "]");
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> chat.send("limited", "next"))
+        .hasMessageContaining("Max 50");
+    verify(runs, never()).reserveChat(any(), any(), any(), any());
+    run.setChatHistoryJson(null);
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> chat.send("limited", "next"))
+        .hasMessageContaining("in progress");
+    org.mockito.Mockito.verifyNoInteractions(router);
+  }
+
+  @Test
   void answersDeterministicPlannerRejectionWithoutProviderDispatchOrFalseOutage() {
     PipelineRunRepository runs = mock(PipelineRunRepository.class);
     LlmRouter router = mock(LlmRouter.class);
@@ -60,6 +89,14 @@ class ChatServiceRouteTest {
             .failureReason(
                 "Plan validation rejected: T4: POST /api/leases/{id}/release has no producer")
             .build();
+    when(runs.reserveChat(any(), any(), any(), any())).thenReturn(1);
+    when(runs.finishChat(any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt()))
+        .thenAnswer(
+            call -> {
+              run.setChatHistoryJson(call.getArgument(4));
+              run.setChatMessageCount(call.getArgument(5));
+              return 1;
+            });
     when(runs.findById("run-plan-rejected")).thenReturn(Optional.of(run));
 
     ChatService.SendResult result =
@@ -77,7 +114,7 @@ class ChatServiceRouteTest {
     assertThat(run.getChatHistoryJson()).contains("POST /api/leases/{id}/release has no producer");
     verify(resolver, never()).resolve(anyString(), any(), any());
     verify(router, never()).call(any());
-    verify(runs).save(run);
+    verify(runs, never()).save(any());
   }
 
   @Test
@@ -97,6 +134,14 @@ class ChatServiceRouteTest {
                 "Plan validation rejected: T4: POST /api/orders/{id}/reserve has no producer")
             .planOutlineJson("{\"tasks\":[{\"id\":\"T4\"}]}")
             .build();
+    when(runs.reserveChat(any(), any(), any(), any())).thenReturn(1);
+    when(runs.finishChat(any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt()))
+        .thenAnswer(
+            call -> {
+              run.setChatHistoryJson(call.getArgument(4));
+              run.setChatMessageCount(call.getArgument(5));
+              return 1;
+            });
     when(runs.findById(run.getRunId())).thenReturn(Optional.of(run));
 
     ChatService.SendResult result =
@@ -146,6 +191,14 @@ class ChatServiceRouteTest {
     RunChatTools tools = mock(RunChatTools.class);
     PipelineRun run =
         PipelineRun.builder().runId("run-1").status("COMPLETE").aiProvider("ANTHROPIC").build();
+    when(runs.reserveChat(any(), any(), any(), any())).thenReturn(1);
+    when(runs.finishChat(any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt()))
+        .thenAnswer(
+            call -> {
+              run.setChatHistoryJson(call.getArgument(4));
+              run.setChatMessageCount(call.getArgument(5));
+              return 1;
+            });
     when(runs.findById("run-1")).thenReturn(Optional.of(run));
     when(reports.findByRunId("run-1")).thenReturn(Optional.empty());
     when(tools.bind(any())).thenReturn(List.of());
@@ -195,6 +248,14 @@ class ChatServiceRouteTest {
             .createdByUserId("user-1")
             .orgId("org-1")
             .build();
+    when(runs.reserveChat(any(), any(), any(), any())).thenReturn(1);
+    when(runs.finishChat(any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt()))
+        .thenAnswer(
+            call -> {
+              run.setChatHistoryJson(call.getArgument(4));
+              run.setChatMessageCount(call.getArgument(5));
+              return 1;
+            });
     when(runs.findById("run-1")).thenReturn(Optional.of(run));
     when(reports.findByRunId("run-1")).thenReturn(Optional.empty());
     when(tools.bind(any())).thenReturn(List.of());
@@ -247,6 +308,14 @@ class ChatServiceRouteTest {
     RunChatTools tools = mock(RunChatTools.class);
     PipelineRun run =
         PipelineRun.builder().runId("run-1").status("COMPLETE").aiProvider("DEEPSEEK").build();
+    when(runs.reserveChat(any(), any(), any(), any())).thenReturn(1);
+    when(runs.finishChat(any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt()))
+        .thenAnswer(
+            call -> {
+              run.setChatHistoryJson(call.getArgument(4));
+              run.setChatMessageCount(call.getArgument(5));
+              return 1;
+            });
     when(runs.findById("run-1")).thenReturn(Optional.of(run));
     when(reports.findByRunId("run-1")).thenReturn(Optional.empty());
     when(tools.bind(any())).thenReturn(List.of());

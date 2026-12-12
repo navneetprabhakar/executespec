@@ -362,3 +362,9 @@ source, publication, or response-policy responsibilities back into that service.
   exact evidence/repository set, and the final grounded document is safety-scanned before save.
 - Re-appending combined deterministic repository evidence replaces the prior marker-owned appendix
   instead of leaving duplicate H2/H3 wrappers.
+
+## Architecture job ceilings
+[V409](../../../../../resources/db/migration/V409__bind_architecture_budget.sql)
+pins a versioned budget at admission. Confirmed and unclassified jobs are limited to one million
+total tokens, standard jobs to 1.12 million. Both share the $10 and 64-call limits. Incompatible
+admissions conflict. Drain old workers before rollout, including preexisting bound contexts.

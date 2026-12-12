@@ -69,10 +69,7 @@ public final class PlannerOutputUtils {
 
     List<PlannedTask> tasks = new ArrayList<>();
     JsonNode tasksNode = root.path("tasks");
-    int maxTasks = planStrategy == null ? classification.maxTasks() : planStrategy.maxTasks();
-    String capLabel =
-        planStrategy == null ? "classification=" + classification : "planStrategy=" + planStrategy;
-
+    // Preserve the complete candidate. The admission policy owns coarsening and rejection.
     // Salvage path: Anthropic occasionally emits its internal
     // <parameter name="..."> XML inline instead of a clean tool-call payload,
     // shoving the tasks array INSIDE the smokeTestStrategy string value.
@@ -92,13 +89,6 @@ public final class PlannerOutputUtils {
     if (tasksNode.isArray()) {
       int idx = 0;
       for (JsonNode t : tasksNode) {
-        if (idx >= maxTasks) {
-          log.warn(
-              "PlannerOutputUtils: planner exceeded maxTasks={} for {}, truncating",
-              maxTasks,
-              capLabel);
-          break;
-        }
         tasks.add(buildTask(t, idx + 1));
         idx++;
       }

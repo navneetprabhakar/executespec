@@ -170,37 +170,7 @@ public class AuthService {
 
   @Transactional
   public void verifyEmail(String token) {
-    if (token == null || token.isBlank()) {
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid or expired token");
-    }
-    // RR-132 — the stored token is a SHA-256 digest; match on the hash of the presented value.
-    EmailToken emailToken =
-        emailTokenRepo
-            .findByTokenAndType(hashCapabilityToken(token), "EMAIL_VERIFICATION")
-            .orElseThrow(
-                () ->
-                    new ResponseStatusException(
-                        HttpStatus.BAD_REQUEST, "Invalid or expired token"));
-
-    if (emailToken.getUsedAt() != null) {
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Token already used");
-    }
-    if (emailToken.getExpiresAt().isBefore(Instant.now())) {
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Token expired");
-    }
-
-    AppUser user =
-        userRepo
-            .findById(emailToken.getUserId())
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "User not found"));
-
-    user.setEmailVerified(true);
-    user.setStatus("ACTIVE");
-    user.setUpdatedAt(Instant.now());
-    userRepo.save(user);
-
-    emailToken.setUsedAt(Instant.now());
-    emailTokenRepo.save(emailToken);
+    AppUser user = activateVerifiedEmail(token, false);
 
     auditService.record(
         ActivityAudit.builder()
@@ -228,36 +198,7 @@ public class AuthService {
    */
   @Transactional
   public LoginResponse verifyEmailAndAuthenticate(String token) {
-    if (token == null || token.isBlank()) {
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid or expired token");
-    }
-    // RR-132 — the stored token is a SHA-256 digest; match on the hash of the presented value.
-    EmailToken emailToken =
-        emailTokenRepo
-            .findByTokenAndType(hashCapabilityToken(token), "EMAIL_VERIFICATION")
-            .orElseThrow(
-                () ->
-                    new ResponseStatusException(
-                        HttpStatus.BAD_REQUEST, "Invalid or expired token"));
-    if (emailToken.getUsedAt() != null) {
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Token already used");
-    }
-    if (emailToken.getExpiresAt().isBefore(Instant.now())) {
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Token expired");
-    }
-    AppUser user =
-        userRepo
-            .findById(emailToken.getUserId())
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "User not found"));
-
-    user.setEmailVerified(true);
-    user.setStatus("ACTIVE");
-    user.setLastLoginAt(Instant.now());
-    user.setUpdatedAt(Instant.now());
-    userRepo.save(user);
-
-    emailToken.setUsedAt(Instant.now());
-    emailTokenRepo.save(emailToken);
+    AppUser user = activateVerifiedEmail(token, true);
 
     auditService.record(
         ActivityAudit.builder()
@@ -359,6 +300,34 @@ public class AuthService {
     return new LoginResponse(accessToken, userDto(user, orgMember));
   }
 
+  private AppUser activateVerifiedEmail(String token, boolean authenticate) {
+    if (token == null || token.isBlank()) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid or expired token");
+    }
+    EmailToken capability =
+        emailTokenRepo
+            .findByTokenAndType(hashCapabilityToken(token), "EMAIL_VERIFICATION")
+            .orElseThrow(
+                () ->
+                    new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST, "Invalid or expired token"));
+    AppUser user =
+        userRepo
+            .findByIdForUpdate(capability.getUserId())
+            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "User not found"));
+    assertOAuthLoginAllowed(user);
+    Instant now = Instant.now();
+    if (emailTokenRepo.claimIfUnused(capability.getId(), now) != 1) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, "Invalid, expired or already used token");
+    }
+    user.setEmailVerified(true);
+    user.setStatus("ACTIVE");
+    user.setUpdatedAt(now);
+    if (authenticate) user.setLastLoginAt(now);
+    return userRepo.save(user);
+  }
+
   /** Generate a refresh token string (for cookie). */
   public String generateRefreshToken(String userId) {
     AppUser user =
@@ -368,34 +337,41 @@ public class AuthService {
     return jwtUtil.generateRefreshToken(user);
   }
 
-  /** Validate refresh token and return new access token. */
+  /** Internal result keeps both minted credentials inside the grant-consumption transaction. */
+  public record RefreshSession(LoginResponse loginResponse, String refreshToken) {}
+
   @Transactional
   public LoginResponse refresh(String refreshToken) {
-    // RR-128: rotation accepts refresh tokens only — an access or SSE token is not a refresh grant.
+    return rotateRefreshToken(refreshToken).loginResponse();
+  }
+
+  @Transactional
+  public RefreshSession rotateRefreshToken(String refreshToken) {
     if (!jwtUtil.isRefreshTokenValid(refreshToken)) {
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid refresh token");
     }
-    String jti = jwtUtil.extractJti(refreshToken);
-    if (blocklistRepo.existsByJti(jti)) {
-      throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Refresh token revoked");
-    }
-
     String userId = jwtUtil.extractUserId(refreshToken);
     AppUser user =
         userRepo
-            .findById(userId)
+            .findByIdForUpdate(userId)
             .orElseThrow(
                 () -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "User not found"));
     if (!jwtUtil.isRefreshTokenValid(refreshToken, user.getTokenInvalidatedAt())) {
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Refresh token revoked");
     }
     assertActiveForSession(user);
-    OrgMember orgMember = null;
-    if (user.getOrgId() != null) {
-      orgMember = orgMemberRepo.findByOrgIdAndUserId(user.getOrgId(), user.getId()).orElse(null);
+    if (blocklistRepo.insertIfAbsent(
+            jwtUtil.extractJti(refreshToken), userId, jwtUtil.extractExpiry(refreshToken))
+        != 1) {
+      throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Refresh token revoked");
     }
-    String accessToken = jwtUtil.generateAccessToken(user, orgMember);
-    return new LoginResponse(accessToken, userDto(user, orgMember));
+    OrgMember member =
+        user.getOrgId() == null
+            ? null
+            : orgMemberRepo.findByOrgIdAndUserId(user.getOrgId(), userId).orElse(null);
+    return new RefreshSession(
+        new LoginResponse(jwtUtil.generateAccessToken(user, member), userDto(user, member)),
+        jwtUtil.generateRefreshToken(user));
   }
 
   private static void assertActiveForSession(AppUser user) {
@@ -420,11 +396,11 @@ public class AuthService {
   public void logout(String refreshToken) {
     if (refreshToken == null || !jwtUtil.isRefreshTokenValid(refreshToken)) return;
     String userId = jwtUtil.extractUserId(refreshToken);
-    revokeRefreshToken(refreshToken);
     userRepo
-        .findById(userId)
+        .findByIdForUpdate(userId)
         .ifPresent(
             user -> {
+              revokeRefreshToken(refreshToken);
               Instant now = Instant.now();
               user.setTokenInvalidatedAt(now);
               user.setUpdatedAt(now);
@@ -650,10 +626,19 @@ public class AuthService {
       String avatarUrl,
       boolean emailVerified) {
     // 1. Exact OAuth match
-    var existing = userRepo.findByOauthProviderAndOauthId(provider, oauthId);
+    var existing = userRepo.findIdForOAuthIdentity(provider, oauthId);
     if (existing.isPresent()) {
-      AppUser user = existing.get();
+      AppUser user = lockedOAuthUser(existing.get());
+      if (!java.util.Objects.equals(provider, user.getOauthProvider())
+          || !java.util.Objects.equals(oauthId, user.getOauthId())) {
+        throw new OAuthEmailConflictException("OAuth identity changed; sign in again.");
+      }
       assertOAuthLoginAllowed(user);
+      if ("PENDING_VERIFICATION".equals(user.getStatus())) {
+        requireVerifiedOAuthEmail(email, emailVerified, user);
+        user.setEmailVerified(true);
+        user.setStatus("ACTIVE");
+      }
       user.setLastLoginAt(Instant.now());
       user.setUpdatedAt(Instant.now());
       if (avatarUrl != null) user.setAvatarUrl(avatarUrl);
@@ -661,9 +646,9 @@ public class AuthService {
     }
 
     // 2. Check by email — link/update OAuth identity regardless of current provider
-    var byEmail = userRepo.findByEmail(email.toLowerCase());
+    var byEmail = userRepo.findIdForOAuthEmail(email.toLowerCase(java.util.Locale.ROOT));
     if (byEmail.isPresent()) {
-      AppUser user = byEmail.get();
+      AppUser user = lockedOAuthUser(byEmail.get());
       // RR-131 — refuse to link a provider identity to an already-registered account (which may be
       // a password account, or a different OAuth provider) unless the provider VERIFIED the email.
       // Without this, a provider that returns an unverified/attacker-controlled email would
@@ -677,6 +662,8 @@ public class AuthService {
                 + " account before linking.");
       }
       assertOAuthLoginAllowed(user);
+      requireVerifiedOAuthEmail(email, emailVerified, user);
+      user.setStatus("ACTIVE");
       user.setOauthProvider(provider);
       user.setOauthId(oauthId);
       if (avatarUrl != null) user.setAvatarUrl(avatarUrl);
@@ -689,7 +676,8 @@ public class AuthService {
       return user;
     }
 
-    // 3. New user
+    // 3. New user: provider email assurance is required before any side effect.
+    requireVerifiedOAuthEmail(email, emailVerified, null);
     String firstName = name != null ? name.split(" ")[0] : email.split("@")[0];
     String lastName =
         (name != null && name.contains(" ")) ? name.substring(name.indexOf(' ') + 1) : null;
@@ -765,6 +753,22 @@ public class AuthService {
     mailService.sendWelcomeEmail(user.getEmail(), user.getFirstName(), user.getTier());
 
     return user;
+  }
+
+  private AppUser lockedOAuthUser(String id) {
+    return userRepo
+        .findByIdForUpdate(id)
+        .orElseThrow(() -> new OAuthEmailConflictException("Account changed; sign in again."));
+  }
+
+  private static void requireVerifiedOAuthEmail(String email, boolean verified, AppUser user) {
+    if (!verified
+        || email == null
+        || email.isBlank()
+        || (user != null && !email.equalsIgnoreCase(user.getEmail()))) {
+      throw new OAuthEmailConflictException(
+          "Verify your account email with the provider before signing in.");
+    }
   }
 
   static void assertOAuthLoginAllowed(AppUser user) {

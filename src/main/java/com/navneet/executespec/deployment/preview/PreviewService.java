@@ -116,18 +116,13 @@ public class PreviewService {
   private final ConcurrentHashMap<String, Map<String, String>> lastEnvVars =
       new ConcurrentHashMap<>();
 
-  /**
-   * RR-474: runs whose preview slot + active gauge have already been released. Guards {@code stop}
-   * / {@code fail} / docker-timeout against double-releasing the same acquired slot. Cleared in
-   * {@link #start} when a run (re)acquires a slot.
-   */
-  private final java.util.Set<String> releasedSlots = ConcurrentHashMap.newKeySet();
+  private final Set<String> stopping = ConcurrentHashMap.newKeySet();
 
-  /**
-   * Queue of preview start requests that couldn't start immediately because all VM slots were at
-   * capacity. Drained (FIFO) whenever a preview stops and a slot opens up.
-   */
-  private record QueuedPreview(String runId, AppUser user, Map<String, String> envVars) {}
+  private record Reservation(java.util.UUID id, String userId) {}
+
+  private final Map<String, Reservation> reservations = new ConcurrentHashMap<>();
+
+  private record QueuedPreview(String runId, java.util.UUID id, Runnable dispatch) {}
 
   private final ConcurrentLinkedQueue<QueuedPreview> previewQueue = new ConcurrentLinkedQueue<>();
 
@@ -332,6 +327,7 @@ public class PreviewService {
     // SECURITY: synchronized block ensures atomic check-count-insert to prevent
     // race condition where two concurrent requests both pass the limit check.
     final java.util.UUID buildId = java.util.UUID.randomUUID();
+    Map<String, String> safeEnvVars = envVars == null ? Map.of() : Map.copyOf(envVars);
     PreviewSession session;
     PreviewProjectType type;
     PreviewMode mode;
@@ -343,6 +339,8 @@ public class PreviewService {
       // Guard: idempotent — return existing session if still active.
       // If FAILED or TIMED_OUT, remove it so the user can retry.
       // If ANALYZING/BUILDING/STARTING/RUNNING, return as-is (no restart).
+      if (isCaddyRemovalPending(runId)) throw new PreviewException("Preview route cleanup pending");
+      if (stopping.contains(runId)) throw new PreviewException("Preview is stopping");
       PreviewSession existing = active.get(runId);
       if (inFlightBuilds.containsKey(runId)
           && (existing == null
@@ -383,14 +381,7 @@ public class PreviewService {
 
       // Guard: concurrent preview limit (in-memory check for single-instance correctness)
       long userPreviewCount =
-          active.values().stream()
-              .filter(
-                  s ->
-                      stateStore
-                          .findRun(s.runId())
-                          .map(r -> user.getId().equals(r.getCreatedByUserId()))
-                          .orElse(false))
-              .count();
+          reservations.values().stream().filter(r -> r.userId().equals(user.getId())).count();
       int maxConcurrent = getMaxConcurrent(user.getTier());
       if (userPreviewCount >= maxConcurrent) {
         throw new PreviewException(
@@ -476,6 +467,9 @@ public class PreviewService {
                 crServiceName,
                 null);
         session = session.withWorkspaceGeneration(sourceGeneration);
+        reservations.put(runId, new Reservation(buildId, user.getId()));
+        Metrics.ACTIVE_PREVIEWS.incrementAndGet();
+        if (!safeEnvVars.isEmpty()) lastEnvVars.put(runId, safeEnvVars);
         active.put(runId, session);
         inFlightBuilds.put(runId, buildId);
         acquired = false; // active.put now owns the slot — release will happen via stop()
@@ -493,61 +487,59 @@ public class PreviewService {
       }
     } // end synchronized
 
-    // Launch async build + start on a virtual thread
-    Metrics.ACTIVE_PREVIEWS.incrementAndGet();
-    releasedSlots.remove(runId); // RR-474: this run holds a fresh slot again — re-arm release
     Counter.builder(PREVIEW_STARTS).register(meterRegistry).increment();
-    Map<String, String> safeEnvVars = envVars != null ? Map.copyOf(envVars) : Map.of();
-    if (!safeEnvVars.isEmpty()) lastEnvVars.put(runId, safeEnvVars);
 
     // Capture observation context so virtual threads propagate traceId/spanId
     var snapshot = ContextSnapshotFactory.builder().build().captureAll();
     String shortId = runId.length() > 8 ? runId.substring(0, 8) : runId;
     if (isVmMode()) {
-      // Check VM capacity before spawning the thread — if at capacity, queue this
-      // request and return a QUEUED session immediately rather than failing later.
-      if (vmPreviewService() != null && !vmPreviewService().hasCapacity()) {
-        log.info("VM preview at capacity for run {} — queuing (user={})", runId, user.getId());
-        previewQueue.add(new QueuedPreview(runId, user, safeEnvVars));
-        Metrics.ACTIVE_PREVIEWS.decrementAndGet(); // undo the increment above; not active yet
-        PreviewSession queued =
-            new PreviewSession(
-                runId,
-                null,
-                type,
-                mode,
-                null,
-                PreviewStatus.QUEUED,
-                null,
-                0,
-                "Waiting for a preview slot...",
-                Instant.now(),
-                null,
-                null,
-                null);
-        active.put(runId, queued);
-        inFlightBuilds.remove(runId, buildId);
+      Runnable dispatch =
+          snapshot.wrap(
+              () ->
+                  runPreviewBuild(
+                      runId,
+                      buildId,
+                      () ->
+                          buildAndStartVm(runId, workspace, type, mode, projectName, safeEnvVars)));
+      boolean available;
+      try {
+        available = vmPreviewService() == null || vmPreviewService().hasCapacity();
+      } catch (RuntimeException failure) {
+        stop(runId);
         discardStagedContext(runId);
-        broadcaster.emit(
-            runId,
-            RunEvent.log(
-                runId,
-                null,
-                "⏳ All preview VMs at capacity — queued. Will start automatically when a slot"
-                    + " opens."));
-        return queued;
+        inFlightBuilds.remove(runId, buildId);
+        throw failure;
       }
-      Thread.ofVirtual()
-          .name("preview-vm-" + shortId)
-          .start(
-              snapshot.wrap(
-                  () ->
-                      runPreviewBuild(
-                          runId,
-                          buildId,
-                          () ->
-                              buildAndStartVm(
-                                  runId, workspace, type, mode, projectName, safeEnvVars))));
+      if (!available) {
+        synchronized (active) {
+          if (active.get(runId) != session) {
+            discardStagedContext(runId);
+            inFlightBuilds.remove(runId, buildId);
+            throw new PreviewException("Preview stopped before queue admission");
+          }
+          var queued =
+              new PreviewSession(
+                      runId,
+                      projectName,
+                      type,
+                      mode,
+                      null,
+                      PreviewStatus.QUEUED,
+                      null,
+                      0,
+                      "Waiting for a preview slot...",
+                      session.startedAt(),
+                      session.expiresAt(),
+                      null,
+                      null)
+                  .withWorkspaceGeneration(session.workspaceGeneration());
+          active.put(runId, queued);
+          previewQueue.add(new QueuedPreview(runId, buildId, dispatch));
+          broadcaster.emit(runId, RunEvent.log(runId, null, "Waiting for a preview slot..."));
+          return queued;
+        }
+      }
+      Thread.ofVirtual().name("preview-vm-" + shortId).start(dispatch);
     } else if (isCloudRunMode()) {
       Thread.ofVirtual()
           .name("preview-cr-" + shortId)
@@ -615,48 +607,67 @@ public class PreviewService {
 
   /** Stop a running preview. Tears down Docker Compose or Cloud Run service. Idempotent. */
   public void stop(String runId) {
-    PreviewSession session = active.remove(runId);
-    if (session == null) return;
-    // RR-475: wipe the retained plaintext environment values on stop. Previously they were kept
-    // "for
-    // rebuild", but a manually stopped preview never reaches cleanupExpired (its active entry is
-    // gone), so the user's API keys / DB passwords lived in heap for the JVM lifetime after the
-    // customer stopped the resource. rebuild() snapshots them BEFORE calling stop(), so removing
-    // them here does not break rebuild; an independent stop now correctly requires re-entry.
-    lastEnvVars.remove(runId);
-    releaseSlotOnce(
-        runId); // RR-474: single-shot — the in-flight build's fail() will not re-release
+    stopIfCurrent(runId, null);
+  }
 
-    String mode;
-    String enginePreviewId = enginePreviewIds.remove(runId);
-    if (enginePreviewId != null && engineHandoff() != null) {
-      // Preview-engine owns the container — ask it to stop.
-      try {
-        engineHandoff().stop(enginePreviewId);
-      } catch (Exception e) {
-        log.warn("preview-engine stop for {} failed: {}", runId, e.getMessage());
-      }
-      mode = "preview-engine";
-    } else if (isVmMode() && vmPreviewService() != null && session.composeProjectName() != null) {
-      // VM mode: teardown via SSH on the preview VM
-      try {
-        vmPreviewService().teardown(session.composeProjectName());
-      } catch (Exception e) {
-        log.warn("VM preview teardown failed for run {}: {}", runId, e.getMessage());
-      }
-      mode = "vm";
-    } else if (session.cloudRunServiceName() != null) {
-      cleanupCloudRun(session.cloudRunServiceName(), session.imageUri());
-      mode = "cloud-run";
-    } else {
-      cleanupCompose(session);
-      mode = "docker";
+  private void stopIfCurrent(String runId, PreviewSession expected) {
+    PreviewSession session;
+    synchronized (active) {
+      if (expected != null && active.get(runId) != expected) return;
+      session = active.remove(runId);
+      if (session == null) return;
+      lastEnvVars.remove(runId);
+      previewQueue.removeIf(
+          q -> {
+            if (!q.runId().equals(runId)) return false;
+            inFlightBuilds.remove(runId, q.id());
+            return true;
+          });
+      stopping.add(runId);
     }
+    try {
+      releaseSlotOnce(runId);
+      String mode;
+      String enginePreviewId = enginePreviewIds.remove(runId);
+      if (session.status() == PreviewStatus.QUEUED
+          || (isVmMode() && session.status() != PreviewStatus.RUNNING)) {
+        mode = "queued";
+      } else if (session.status() != PreviewStatus.RUNNING
+          && session.cloudRunServiceName() == null
+          && enginePreviewId == null
+          && (isCloudRunMode() || (props.getEngine().isRouteVia() && engineHandoff() != null))) {
+        mode = "remote-starting";
+      } else if (enginePreviewId != null && engineHandoff() != null) {
+        // Preview-engine owns the container — ask it to stop.
+        try {
+          engineHandoff().stop(enginePreviewId);
+        } catch (Exception e) {
+          log.warn("preview-engine stop for {} failed: {}", runId, e.getMessage());
+        }
+        mode = "preview-engine";
+      } else if (isVmMode() && vmPreviewService() != null && session.composeProjectName() != null) {
+        // VM mode: teardown via SSH on the preview VM
+        try {
+          vmPreviewService().teardown(session.composeProjectName());
+        } catch (Exception e) {
+          log.warn("VM preview teardown failed for run {}: {}", runId, e.getMessage());
+        }
+        mode = "vm";
+      } else if (session.cloudRunServiceName() != null) {
+        cleanupCloudRun(session.cloudRunServiceName(), session.imageUri());
+        mode = "cloud-run";
+      } else {
+        cleanupCompose(session);
+        mode = "docker";
+      }
 
-    if (!inFlightBuilds.containsKey(runId)) discardStagedContext(runId);
-    broadcaster.emit(runId, new RunEvent("PREVIEW_STOPPED", runId, null, null, Instant.now()));
-    log.info("Preview stopped for run {} (mode={})", runId, mode);
+      if (!inFlightBuilds.containsKey(runId)) discardStagedContext(runId);
+      broadcaster.emit(runId, new RunEvent("PREVIEW_STOPPED", runId, null, null, Instant.now()));
+      log.info("Preview stopped for run {} (mode={})", runId, mode);
 
+    } finally {
+      stopping.remove(runId);
+    }
     // A slot just opened — start the next queued preview if any
     if (isVmMode()) {
       drainPreviewQueue();
@@ -913,27 +924,36 @@ public class PreviewService {
       String previewUrl = result.getUrl();
       log.info("VM preview deployed for run {}: {}", runId, previewUrl);
 
-      updateSession(
-          runId,
-          s ->
-              new PreviewSession(
-                  s.runId(),
-                  result.getPreviewId(),
-                  type,
-                  mode,
-                  null,
-                  PreviewStatus.RUNNING,
-                  previewUrl,
-                  result.getPort(),
-                  null,
-                  s.startedAt(),
-                  s.expiresAt(),
-                  null,
-                  null));
+      boolean cancelled;
+      synchronized (active) {
+        cancelled = !active.containsKey(runId);
+        if (!cancelled) {
+          updateSession(
+              runId,
+              s ->
+                  new PreviewSession(
+                      s.runId(),
+                      result.getPreviewId(),
+                      type,
+                      mode,
+                      null,
+                      PreviewStatus.RUNNING,
+                      previewUrl,
+                      result.getPort(),
+                      null,
+                      s.startedAt(),
+                      s.expiresAt(),
+                      null,
+                      null));
 
-      broadcaster.emit(
-          runId, new RunEvent("PREVIEW_READY", runId, null, previewUrl, Instant.now()));
-
+          broadcaster.emit(
+              runId, new RunEvent("PREVIEW_READY", runId, null, previewUrl, Instant.now()));
+        }
+      }
+      if (cancelled) {
+        vmPreviewService().teardown(result.getPreviewId());
+        return;
+      }
       // Notify test execution pipeline
       if (testPreviewCoordinator() != null) {
         try {
@@ -953,22 +973,13 @@ public class PreviewService {
    * dequeued preview start in a virtual thread to avoid blocking the stop caller.
    */
   private void drainPreviewQueue() {
-    QueuedPreview next = previewQueue.poll();
-    if (next == null) return;
-    log.info("Preview slot opened — starting queued preview for run {}", next.runId());
-    // Remove the QUEUED placeholder so start() treats it as a fresh start
-    active.remove(next.runId());
-    Thread.ofVirtual()
-        .name("preview-queue-drain-" + next.runId())
-        .start(
-            () -> {
-              try {
-                start(next.runId(), next.user(), next.envVars().isEmpty() ? null : next.envVars());
-              } catch (Exception e) {
-                log.warn(
-                    "Queued preview start failed for run {}: {}", next.runId(), e.getMessage());
-              }
-            });
+    if (previewQueue.isEmpty() || vmPreviewService() == null || !vmPreviewService().hasCapacity())
+      return;
+    synchronized (active) {
+      QueuedPreview next = previewQueue.poll();
+      if (next == null || !next.id().equals(inFlightBuilds.get(next.runId()))) return;
+      Thread.ofVirtual().name("preview-queue-drain-" + next.runId()).start(next.dispatch());
+    }
   }
 
   // Private: build and start with Cloud Run
@@ -1077,7 +1088,12 @@ public class PreviewService {
           runId,
           new RunEvent(
               "PREVIEW_BUILDING", runId, null, "Pushing image to registry...", Instant.now()));
+      if (!active.containsKey(runId)) return;
       artifactRegistryClient().pushImage(imageUri);
+      if (!active.containsKey(runId)) {
+        cleanupCloudRun(null, imageUri);
+        return;
+      }
 
       // Phase 4: Deploy to Cloud Run (preserve buildOutput/dockerfile in session)
       updateSession(
@@ -1148,29 +1164,38 @@ public class PreviewService {
         return;
       }
 
-      final String finalUrl = previewUrl;
-      final String finalServiceName = serviceName;
-      final String finalImageUri = imageUri;
-      updateSession(
-          runId,
-          s ->
-              new PreviewSession(
-                  s.runId(),
-                  s.composeProjectName(),
-                  s.projectType(),
-                  s.previewMode(),
-                  s.databaseType(),
-                  PreviewStatus.RUNNING,
-                  finalUrl,
-                  0,
-                  null,
-                  s.startedAt(),
-                  s.expiresAt(),
-                  finalServiceName,
-                  finalImageUri));
-      broadcaster.emit(
-          runId, new RunEvent("PREVIEW_READY", runId, null, previewUrl, Instant.now()));
-
+      boolean cancelled;
+      synchronized (active) {
+        cancelled = !active.containsKey(runId);
+        if (!cancelled) {
+          final String finalUrl = previewUrl;
+          final String finalServiceName = serviceName;
+          final String finalImageUri = imageUri;
+          updateSession(
+              runId,
+              s ->
+                  new PreviewSession(
+                      s.runId(),
+                      s.composeProjectName(),
+                      s.projectType(),
+                      s.previewMode(),
+                      s.databaseType(),
+                      PreviewStatus.RUNNING,
+                      finalUrl,
+                      0,
+                      null,
+                      s.startedAt(),
+                      s.expiresAt(),
+                      finalServiceName,
+                      finalImageUri));
+          broadcaster.emit(
+              runId, new RunEvent("PREVIEW_READY", runId, null, previewUrl, Instant.now()));
+        }
+      }
+      if (cancelled) {
+        cleanupCloudRun(serviceName, imageUri);
+        return;
+      }
       // Notify test execution pipeline
       if (testPreviewCoordinator() != null) {
         try {
@@ -1189,6 +1214,10 @@ public class PreviewService {
       if (e instanceof InterruptedException) Thread.currentThread().interrupt();
       // Store Cloud Run metadata in session so fail() can clean up (preserve
       // buildOutput/dockerfile)
+      if (!active.containsKey(runId)) {
+        cleanupCloudRun(serviceName, imageUri);
+        return;
+      }
       final String failServiceName = serviceName;
       final String failImageUri = imageUri;
       updateSession(
@@ -1212,6 +1241,10 @@ public class PreviewService {
                   s.dockerfile()));
       fail(runId, "Cloud Run preview failed: " + e.getMessage(), 0);
     } catch (Exception e) {
+      if (!active.containsKey(runId)) {
+        cleanupCloudRun(serviceName, imageUri);
+        return;
+      }
       final String failServiceName = serviceName;
       final String failImageUri = imageUri;
       updateSession(
@@ -1316,30 +1349,40 @@ public class PreviewService {
                   ttlSeconds,
                   envVars);
 
-      enginePreviewIds.put(runId, result.previewId());
-      updateSession(
-          runId,
-          s ->
-              new PreviewSession(
-                  s.runId(),
-                  s.composeProjectName(),
-                  s.projectType(),
-                  s.previewMode(),
-                  s.databaseType(),
-                  PreviewStatus.RUNNING,
-                  result.previewUrl(),
-                  s.hostPort(),
-                  null,
-                  s.startedAt(),
-                  s.expiresAt()));
-      broadcaster.emit(
-          runId,
-          new RunEvent(
-              "PREVIEW_READY",
+      boolean cancelled;
+      synchronized (active) {
+        cancelled = !active.containsKey(runId);
+        if (!cancelled) {
+          enginePreviewIds.put(runId, result.previewId());
+          updateSession(
               runId,
-              null,
-              "Preview ready: " + result.previewUrl(),
-              Instant.now()));
+              s ->
+                  new PreviewSession(
+                      s.runId(),
+                      s.composeProjectName(),
+                      s.projectType(),
+                      s.previewMode(),
+                      s.databaseType(),
+                      PreviewStatus.RUNNING,
+                      result.previewUrl(),
+                      s.hostPort(),
+                      null,
+                      s.startedAt(),
+                      s.expiresAt()));
+          broadcaster.emit(
+              runId,
+              new RunEvent(
+                  "PREVIEW_READY",
+                  runId,
+                  null,
+                  "Preview ready: " + result.previewUrl(),
+                  Instant.now()));
+        }
+      }
+      if (cancelled) {
+        engineHandoff().stop(result.previewId());
+        return;
+      }
       log.info(
           "[{}] preview-engine READY — previewId={} url={} (imageRef={}, cacheHit={})",
           runId,
@@ -1467,6 +1510,10 @@ public class PreviewService {
           composeExecutor.up(
               composeFile, projectName, Duration.ofSeconds(Math.max(30, remainingSeconds)));
       log.info("Preview compose up output for run {}: {}", runId, upOutput);
+      if (!active.containsKey(runId)) {
+        cleanupOnFailure(runId, projectName, hostPort);
+        return;
+      }
 
       Timer.builder(PREVIEW_BUILD_DURATION)
           .register(meterRegistry)
@@ -1620,27 +1667,35 @@ public class PreviewService {
       }
 
       // Success!
-      if (!active.containsKey(runId)) return; // was stopped while starting
 
-      final int finalPort = hostPort;
-      updateSession(
-          runId,
-          s ->
-              new PreviewSession(
-                  s.runId(),
-                  s.composeProjectName(),
-                  s.projectType(),
-                  s.previewMode(),
-                  s.databaseType(),
-                  PreviewStatus.RUNNING,
-                  previewUrl,
-                  finalPort,
-                  null,
-                  s.startedAt(),
-                  s.expiresAt()));
-      broadcaster.emit(
-          runId, new RunEvent("PREVIEW_READY", runId, null, previewUrl, Instant.now()));
-
+      boolean cancelled;
+      synchronized (active) {
+        cancelled = !active.containsKey(runId);
+        if (!cancelled) {
+          final int finalPort = hostPort;
+          updateSession(
+              runId,
+              s ->
+                  new PreviewSession(
+                      s.runId(),
+                      s.composeProjectName(),
+                      s.projectType(),
+                      s.previewMode(),
+                      s.databaseType(),
+                      PreviewStatus.RUNNING,
+                      previewUrl,
+                      finalPort,
+                      null,
+                      s.startedAt(),
+                      s.expiresAt()));
+          broadcaster.emit(
+              runId, new RunEvent("PREVIEW_READY", runId, null, previewUrl, Instant.now()));
+        }
+      }
+      if (cancelled) {
+        cleanupOnFailure(runId, projectName, hostPort);
+        return;
+      }
       // Notify test execution pipeline that preview is ready
       if (testPreviewCoordinator() != null) {
         try {
@@ -1820,31 +1875,12 @@ public class PreviewService {
     }
   }
 
-  /**
-   * RR-474: releases the preview concurrency slot AND the active gauge exactly once per acquired
-   * slot. {@code stop} (customer cancel), {@code fail} (async build failure) and the docker-timeout
-   * path can all fire for the same run; without single-shot release, a stop during an in-flight
-   * build releases the Redis slot and decrements the gauge, then the still-running build's later
-   * failure releases them a second time — driving the limiter below the real active count (letting
-   * the user exceed preview concurrency) and the gauge negative. The flag is cleared when a run
-   * (re)acquires a slot in {@link #start}.
-   */
   private void releaseSlotOnce(String runId) {
-    if (releasedSlots.add(runId)) {
+    var reservation = reservations.remove(runId);
+    if (reservation != null) {
       Metrics.ACTIVE_PREVIEWS.decrementAndGet();
-      releaseGlobalPreviewSlot(runId);
+      globalPreviewLimiter.release(reservation.userId());
     }
-  }
-
-  private void releaseGlobalPreviewSlot(String runId) {
-    stateStore
-        .findRun(runId)
-        .ifPresent(
-            run -> {
-              if (run.getCreatedByUserId() != null) {
-                globalPreviewLimiter.release(run.getCreatedByUserId().toString());
-              }
-            });
   }
 
   private void checkDeadline(Instant deadline, String phase) {
@@ -1896,6 +1932,10 @@ public class PreviewService {
     log.warn("Preview failed for run {}: {}", runId, message);
   }
 
+  private boolean isCaddyRemovalPending(String runId) {
+    return caddyProxy() != null && caddyProxy().pending(runId);
+  }
+
   private void cleanupCompose(PreviewSession session) {
     // Tear down Docker Compose project
     if (session.composeProjectName() != null) {
@@ -1916,7 +1956,7 @@ public class PreviewService {
     }
 
     // Release port
-    portPool.release(session.runId());
+    if (!isCaddyRemovalPending(session.runId())) portPool.release(session.runId());
   }
 
   private void cleanupOnFailure(String runId, String projectName, int hostPort) {
@@ -1930,7 +1970,7 @@ public class PreviewService {
     if (caddyProxy() != null) {
       caddyProxy().removeRoute(runId);
     }
-    if (hostPort > 0) {
+    if (hostPort > 0 && !isCaddyRemovalPending(runId)) {
       portPool.release(runId);
     }
   }
@@ -1946,10 +1986,34 @@ public class PreviewService {
 
   private void runPreviewBuild(String runId, java.util.UUID buildId, Runnable build) {
     try {
-      build.run();
+      PreviewSession current = active.get(runId);
+      if (current == null || !buildId.equals(inFlightBuilds.get(runId))) return;
+      if (current.isExpired()) {
+        stop(runId);
+        return;
+      }
+      if (current.status() == PreviewStatus.QUEUED) {
+        var run = stateStore.findRun(runId);
+        if (!props.isEnabled()
+            || run.isEmpty()
+            || !PREVIEW_ALLOWED_STATUSES.contains(run.get().getStatus())
+            || (workspaceResolver != null
+                && !workspaceResolver.matchesGeneration(
+                    restoreService.ensureWorkspaceAvailable(runId),
+                    current.workspaceGeneration()))) {
+          stop(runId);
+          return;
+        }
+      }
+      if (active.containsKey(runId)) build.run();
+    } catch (RuntimeException failure) {
+      log.warn("Preview build failed for {}", runId, failure);
+      if (active.containsKey(runId)) fail(runId, "Preview build failed", 0);
     } finally {
-      inFlightBuilds.remove(runId, buildId);
-      if (!active.containsKey(runId)) discardStagedContext(runId);
+      synchronized (active) {
+        if (!active.containsKey(runId)) discardStagedContext(runId);
+        inFlightBuilds.remove(runId, buildId);
+      }
     }
   }
 
@@ -1985,16 +2049,24 @@ public class PreviewService {
 
   @Scheduled(fixedRate = 60000)
   void cleanupExpired() {
-    active.values().stream()
-        .filter(PreviewSession::isExpired)
-        .map(PreviewSession::runId)
-        .toList()
-        .forEach(
-            runId -> {
-              log.info("Preview expired for run {}, stopping", runId);
-              stop(runId);
-              lastEnvVars.remove(runId);
-            });
+    for (var session : List.copyOf(active.values())) {
+      if (!session.isExpired()) continue;
+      String runId = session.runId();
+      try {
+        if (isVmMode() && session.status() == PreviewStatus.RUNNING && vmPreviewService() != null) {
+          String vmId = session.composeProjectName();
+          if (!vmPreviewService().expireIfDue(vmId)) {
+            Instant expiry = vmPreviewService().expiry(vmId);
+            if (expiry != null) active.replace(runId, session, session.withExpiry(expiry));
+            continue;
+          }
+        }
+        stopIfCurrent(runId, session);
+      } catch (RuntimeException failure) {
+        log.warn("Preview expiry deferred for {}", runId, failure);
+      }
+    }
+    if (isVmMode()) drainPreviewQueue();
   }
 
   /**

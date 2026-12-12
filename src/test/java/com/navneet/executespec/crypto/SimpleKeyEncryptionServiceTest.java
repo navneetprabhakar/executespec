@@ -37,6 +37,28 @@ class SimpleKeyEncryptionServiceTest {
   }
 
   @Test
+  void requiredEncryptionRejectsDisabledConfigurationBeforeAnyKeyLookup() {
+    CryptoProperties props = new CryptoProperties();
+    props.setEnabled(false);
+    props.setRequireEncryption(true);
+    props.setGcpSecretName("synthetic-unused-resource");
+    var encryption = new SimpleKeyEncryptionService(props);
+    assertThatThrownBy(encryption::init)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Required encryption cannot be disabled");
+  }
+
+  @Test
+  void explicitOptionalLocalPassthroughRemainsAvailable() {
+    CryptoProperties props = new CryptoProperties();
+    props.setEnabled(false);
+    props.setRequireEncryption(false);
+    var encryption = new SimpleKeyEncryptionService(props);
+    encryption.init();
+    assertThat(encryption.encrypt("synthetic-local-value")).isEqualTo("synthetic-local-value");
+  }
+
+  @Test
   void roundTripWritesVersionedEnvelopeAndDecrypts() {
     var service = service(KEY_A, "1", Map.of(), true);
     String secret = "sk-ant-api03-super-secret";

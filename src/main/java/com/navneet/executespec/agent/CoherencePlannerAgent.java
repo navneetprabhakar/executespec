@@ -81,7 +81,8 @@ public class CoherencePlannerAgent {
     }
 
     PlanSafetyContractEnricher.Result deterministic =
-        PlanSafetyContractEnricher.enrich(plan, req.spec());
+        PlanSafetyContractEnricher.enrich(
+            plan, req.spec(), context == null ? null : context.workspaceRoot());
     Plan planWithSafetyContracts = deterministic.plan();
 
     String systemPrompt;
@@ -198,7 +199,10 @@ public class CoherencePlannerAgent {
     // Canonicalize once more before persistence so coherence cannot reintroduce the exact unsafe
     // instruction the pre-pass removed.
     PlanSafetyContractEnricher.Result postModel =
-        PlanSafetyContractEnricher.enrich(modelResult.patchedPlan(), req.spec());
+        PlanSafetyContractEnricher.enrich(
+            modelResult.patchedPlan(),
+            req.spec(),
+            context == null ? null : context.workspaceRoot());
     if (deterministic.contractsApplied() == 0 && postModel.contractsApplied() == 0) {
       return modelResult;
     }

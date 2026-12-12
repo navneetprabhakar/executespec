@@ -99,7 +99,7 @@ class SandboxCommandRoutingServiceTest {
   }
 
   @Test
-  void routingIsOffUntilEveryGatePinnedImageAndRuntimeReadinessArePresent() {
+  void routingIntentDoesNotDisappearWhenRuntimeReadinessIsUnavailable() {
     assertThat(routing.routingEnabled()).isFalse();
 
     when(flags.isEnabled(RunSandboxLifecycleService.FLAG_LIFECYCLE)).thenReturn(true);
@@ -110,13 +110,16 @@ class SandboxCommandRoutingServiceTest {
     assertThat(routing.routingEnabled()).as("dispatch alone must not route").isFalse();
 
     when(flags.isEnabled(RunSandboxLifecycleService.FLAG_LIFECYCLE)).thenReturn(true);
-    assertThat(routing.routingEnabled()).as("strict runtime must also be selected").isFalse();
+    assertThat(routing.routingEnabled()).isTrue();
+    assertThat(routing.readiness().enabled()).as("strict runtime must also be selected").isFalse();
 
     when(flags.isEnabled(RunSandboxRuntimeDispatcher.FLAG_CONTAINER_STRICT_V1)).thenReturn(true);
-    assertThat(routing.routingEnabled()).as("toolchain readiness is an independent gate").isFalse();
+    assertThat(routing.readiness().enabled())
+        .as("toolchain readiness is an independent gate")
+        .isFalse();
 
     when(flags.isEnabled(SandboxCommandRoutingService.FLAG_TOOLCHAIN_READINESS)).thenReturn(true);
-    assertThat(routing.routingEnabled()).as("runtime must be actually available").isFalse();
+    assertThat(routing.readiness().enabled()).as("runtime must be actually available").isFalse();
 
     when(dispatcher.selectedProfile()).thenReturn(SandboxIsolationProfile.CONTAINER_STRICT_V1);
     assertThat(routing.routingEnabled()).isTrue();
@@ -552,5 +555,27 @@ class SandboxCommandRoutingServiceTest {
         null,
         null,
         null);
+  }
+
+  @Test
+  void requiredButUnavailableSandboxRefusesShellWithoutConsultingHostPolicy() {
+    when(flags.isEnabled(RunSandboxLifecycleService.FLAG_LIFECYCLE)).thenReturn(true);
+    when(dispatcher.dispatchEnabled()).thenReturn(true);
+    var policy = mock(com.navneet.executespec.tool.ShellSandboxPolicy.class);
+    var shell =
+        new com.navneet.executespec.tool.ShellTool(
+            policy, null, null, new com.navneet.executespec.security.ContextSanitizer(), routing);
+    var args =
+        new com.fasterxml.jackson.databind.ObjectMapper()
+            .createObjectNode()
+            .put("command", "echo synthetic");
+    var result =
+        shell.execute(
+            args,
+            new com.navneet.executespec.tool.ExecutionContext(
+                "synthetic-run", "T1", Path.of("/synthetic-workspace")));
+    assertThat(result).isInstanceOf(com.navneet.executespec.tool.ToolResult.Err.class);
+    org.mockito.Mockito.verifyNoInteractions(policy);
+    verify(dispatcher, never()).exec(any(), any(), any());
   }
 }

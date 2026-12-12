@@ -25,13 +25,21 @@ public interface BillingActivationClaimRepository
   @Modifying
   @Query(
       value =
-          "INSERT INTO billing_activation_claim (id, gateway, claim_key, claimed_at) "
-              + "VALUES (:id, :gateway, :claimKey, :claimedAt) "
-              + "ON CONFLICT (gateway, claim_key) DO NOTHING",
+          "INSERT INTO billing_activation_claim (id, gateway, claim_key, claimed_at,"
+              + " subscription_id) VALUES (:id, :gateway, :claimKey, :claimedAt, :subscription) ON"
+              + " CONFLICT (gateway, claim_key) DO NOTHING",
       nativeQuery = true)
   int insertIfAbsent(
       @Param("id") String id,
       @Param("gateway") String gateway,
       @Param("claimKey") String claimKey,
-      @Param("claimedAt") Instant claimedAt);
+      @Param("claimedAt") Instant claimedAt,
+      @Param("subscription") java.util.UUID subscription);
+
+  @Query(
+      value =
+          "select subscription_id from billing_activation_claim where gateway=:gateway and"
+              + " claim_key=:key",
+      nativeQuery = true)
+  java.util.UUID owner(@Param("gateway") String gateway, @Param("key") String key);
 }

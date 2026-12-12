@@ -101,3 +101,29 @@ Do not overstate this as deployed leak-proofing. A live seeded canary still must
 Preview/container-image publication, process argv/logs, deleted historical Git objects, screenshots and
 recordings (OCR/DLP), and outbound email bodies/attachments remain separate release controls. Those
 residuals are explicit acceptance gates, not implicit coverage from `ArtifactPublicationGuard`.
+
+## Publication inspection boundaries (2026-12-11)
+
+Git enumeration uses separate NUL-framed tracked-index and untracked-path streams. Only the
+tracked stream accepts stage metadata; ordinary tab characters remain part of untracked names.
+Both streams share candidate-byte limits. A missing untracked candidate refuses publication.
+ZIP directories must have empty bodies, and entry reads retain size and cooperative deadline
+checks. These checks do not claim immutable filesystem snapshots or interruption of blocked I/O.
+Private-key redaction covers the complete block, or the remaining text when a block is truncated,
+while retaining newline counts. Example-like body text never exempts a detected private-key header.
+
+## Dependency command policy
+Explicitly disabled script controls are rejected. HIGH npm admission requires an explicit
+chained audit. An inline audit level is insufficient. Command validation alone does not attest
+that an isolated install or audit completed.
+
+
+GitCommitTreeReader checks the prepared commit against the receipt tree and streams its blobs
+through ArtifactPublicationGuard independently of HEAD, the index and the checkout. Gitlinks
+publish their label and object identity only. This complements the workspace preflight and does
+not certify unrelated historical commits.
+
+For the HIGH audit requirement, the supported shape is a single install followed by
+`&&` and an explicit audit from the same package manager. Additional shell segments
+require separate commands. npm, pnpm, Yarn and Bun each have a dedicated audit grammar.
+These checks do not produce an independent audit receipt.

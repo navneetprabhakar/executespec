@@ -86,7 +86,8 @@ class DeploymentContractPublicationAdmissionTest {
             tierEnforcementService,
             tierConfigRepository,
             publicationAdmissionService,
-            brownfieldHttpContractGuard);
+            brownfieldHttpContractGuard,
+            mock(DeploymentResources.class));
   }
 
   @Test

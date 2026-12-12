@@ -171,7 +171,7 @@ public class ContextAgentScanner {
       return "";
     }
     if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) return "";
-    return Files.readString(p);
+    return WorkspaceArtifactStore.read(projectPath, p, 8 * 1024 * 1024);
   }
 
   private String readContextDoc(Path projectPath) throws IOException {

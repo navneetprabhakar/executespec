@@ -187,6 +187,11 @@ public class StartupRunResumer {
             // states are exclusively owned by PlanGateResumeDispatcher.
             .filter(r -> RESUMABLE_STATUSES.contains(r.getStatus()))
             .filter(r -> "v2".equalsIgnoreCase(r.getHarnessVersion()))
+            // No checkpoint exists until the first inbound worker takes ownership.
+            .filter(
+                r ->
+                    !com.navneet.executespec.integration.InboundRunDispatch.PENDING.equals(
+                        r.getExecutingInstance()))
             // A WORKING+COMPLETED handoff can still be sitting in the executor queue. Its
             // process-unique owner is recovered only by PlanGateResumeDispatcher, which knows the
             // immutable receipt/outbox attempt budget. Once the Future starts, ownership is
@@ -324,7 +329,6 @@ public class StartupRunResumer {
             "StartupRunResumer: resumeAfterCrash threw for run={}; falling back to fail-cleanly",
             run.getRunId(),
             e);
-        run.setResumeAttempts(attempts + 1);
         markFailed(
             run,
             status,
@@ -343,10 +347,20 @@ public class StartupRunResumer {
 
   private void markFailed(PipelineRun run, String previousStatus, String reason) {
     String runId = run.getRunId();
-    run.setStatus("FAILED");
-    run.setFailureReason(reason);
-    run.setCompletedAt(Instant.now());
-    runRepo.save(run);
+    if (runRepo.failRecoveryCandidate(
+            runId,
+            previousStatus,
+            run.getExecutingInstance(),
+            run.getExecutionHeartbeat(),
+            run.getResumeAttempts() == null ? 0 : run.getResumeAttempts(),
+            reason,
+            Instant.now())
+        != 1) {
+      log.info(
+          "StartupRunResumer: run={} recovery snapshot superseded; no terminal event emitted",
+          runId);
+      return;
+    }
     log.warn("StartupRunResumer: run={} prev={} → FAILED ({})", runId, previousStatus, reason);
     try {
       broadcaster.emit(runId, RunEvent.runStatus(runId, "FAILED"));

@@ -84,13 +84,22 @@ final class PlanSafetyMigrationSupport {
   }
 
   static String consolidatedMigrationPath(Plan plan) {
+    return consolidatedMigrationPath(plan, null);
+  }
+
+  static String consolidatedMigrationPath(Plan plan, java.nio.file.Path workspace) {
     PlannedTask owner = consolidatedMigrationOwner(plan);
     if (owner != null && owner.touchesFiles() != null) {
       for (String path : owner.touchesFiles()) {
         if (isVersionMigrationPath(path)) return path;
       }
     }
-    return "backend/alembic/versions/001_initial_schema.py";
+    var prefix = PlanMigrationOwnershipReconciler.versionsPrefix(plan);
+    return prefix
+        + String.format(
+            Locale.ROOT,
+            "%03d_initial_schema.py",
+            Math.incrementExact(AlembicRevisionInventory.maximum(workspace, prefix)));
   }
 
   static boolean hasVersionMigration(PlannedTask task) {
@@ -102,7 +111,7 @@ final class PlanSafetyMigrationSupport {
 
   static boolean isVersionMigrationPath(String path) {
     String normalized = safe(path).replace('\\', '/').toLowerCase(Locale.ROOT);
-    return normalized.matches("(?s).*/alembic/versions/(?!__init__\\.py$)[^/.][^/]*\\.py$")
+    return ("/" + normalized).matches("(?s).*/alembic/versions/(?!__init__\\.py$)[^/.][^/]*\\.py$")
         || normalized.matches("(?s).*/db/migration/v[^/]+\\.(?:sql|java|kt)$");
   }
 
@@ -123,6 +132,29 @@ final class PlanSafetyMigrationSupport {
       boolean migrationOwner,
       String consolidatedPath,
       String migrationOwnerReference) {
+    return normalizeOwnershipDescription(
+        value, migrationOwner, consolidatedPath, migrationOwnerReference, false);
+  }
+
+  static boolean forwardOnly(Plan plan) {
+    return plan != null
+        && plan.requirements() != null
+        && plan.requirements().stream()
+            .anyMatch(
+                r ->
+                    r != null
+                        && safe(r.text())
+                            .matches(
+                                "(?is).*\\b(?:forward[- ]only|no downgrades?|without (?:a"
+                                    + " )?downgrade)\\b.*"));
+  }
+
+  static String normalizeOwnershipDescription(
+      String value,
+      boolean migrationOwner,
+      String consolidatedPath,
+      String migrationOwnerReference,
+      boolean forwardOnly) {
     String description =
         safe(value)
             .replaceAll("(?im)^MIGRATION OWNERSHIP CORRECTION \\(binding[^\\n]*(?:\\R|$)", "")
@@ -140,6 +172,13 @@ final class PlanSafetyMigrationSupport {
           VERSION_MIGRATION_REFERENCE
               .matcher(description)
               .replaceAll(Matcher.quoteReplacement("`" + canonicalPath + "`"));
+      if (forwardOnly) {
+        String binding =
+            "MIGRATION OWNERSHIP (binding): this task owns the single forward-only migration at "
+                + canonicalPath
+                + ". Preserve the forward-only direction.";
+        return description.contains(binding) ? description : description + "\n\n" + binding;
+      }
       description =
           description
               .replaceAll("(?i)\\bforward-only\\b", "reversible")

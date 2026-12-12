@@ -16,10 +16,7 @@ import java.util.concurrent.CancellationException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.navneet.executespec.agentsession.entity.AgentActionEvent;
 import com.navneet.executespec.agentsession.entity.AgentSession;
-import com.navneet.executespec.agentsession.entity.AgentTurn;
-import com.navneet.executespec.agentsession.repository.AgentActionEventRepository;
 import com.navneet.executespec.agentsession.repository.AgentSessionRepository;
-import com.navneet.executespec.agentsession.repository.AgentTurnRepository;
 import com.navneet.executespec.auth.security.AppUserDetails;
 import com.navneet.executespec.config.featureflag.FeatureFlagService;
 import com.navneet.executespec.cost.RunCostTracker;
@@ -57,8 +54,7 @@ public class ImplementerExecutionService {
 
   private final FeatureFlagService featureFlagService;
   private final AgentSessionRepository sessionRepository;
-  private final AgentTurnRepository turnRepository;
-  private final AgentActionEventRepository eventRepository;
+  private final ImplementerTurnLifecycle turnLifecycle;
   private final ImplementerMutationService mutationService;
   private final ImplementerWorkspaceScope workspaceScope;
   private final SubagentProtocolService protocolService;
@@ -109,31 +105,37 @@ public class ImplementerExecutionService {
     protocolService.authorizeWriter(
         parentSessionId, reservationId, root.toString(), session.getUserId(), orgId);
 
-    // RR-497 — the writer-execute path forwarded caller provider/model straight to the model loop,
-    // skipping the account/org model entitlement checks the normal stream startup enforces. Resolve
-    // the effective route and validate it so a PAT user cannot drive a model outside their picker
-    // entitlement or an impossible provider/model pair. A null (tier-routed) model is a no-op.
-    String effectiveProvider =
-        provider == null || provider.isBlank() ? session.getDefaultProvider() : provider;
-    String effectiveModel = model == null || model.isBlank() ? session.getDefaultModel() : model;
-    modelAccessService.assertModelAllowed(String.valueOf(user.getUser().getId()), effectiveModel);
-    modelAccessService.assertProviderAllowed(
-        String.valueOf(user.getUser().getId()), effectiveProvider);
-    modelAccessService.assertProviderModelPair(effectiveProvider, effectiveModel);
-    int rounds = Math.max(1, Math.min(MAX_ROUNDS, maxRounds <= 0 ? MAX_ROUNDS : maxRounds));
     String turnId = UUID.randomUUID().toString();
-    checkpoint(parentSessionId, turnId, reservationId, root, "PREPARED", objective);
     CapturingSink sink = new CapturingSink();
-    ExecutionContext context = new ExecutionContext(parentSessionId, "IMPLEMENTER", root);
-    List<ToolCallback> callbacks =
-        toolRegistry.bindForImplementer(
-            context,
-            TOOLS,
-            (tool, args) ->
-                mutationService.mutateResolved(
-                    parentSessionId, reservationId, root, tool, args, user, orgId));
-    String systemPrompt = systemPrompt(root, rounds);
     try {
+      // RR-497 — the writer-execute path forwarded caller provider/model straight to the model
+      // loop,
+      // skipping the account/org model entitlement checks the normal stream startup enforces.
+      // Resolve
+      // the effective route and validate it so a PAT user cannot drive a model outside their picker
+      // entitlement or an impossible provider/model pair. A null (tier-routed) model is a no-op.
+      String effectiveProvider =
+          provider == null || provider.isBlank() ? session.getDefaultProvider() : provider;
+      String effectiveModel = model == null || model.isBlank() ? session.getDefaultModel() : model;
+      modelAccessService.assertModelAllowed(String.valueOf(user.getUser().getId()), effectiveModel);
+      modelAccessService.assertProviderAllowed(
+          String.valueOf(user.getUser().getId()), effectiveProvider);
+      modelAccessService.assertProviderModelPair(effectiveProvider, effectiveModel);
+      int rounds = Math.max(1, Math.min(MAX_ROUNDS, maxRounds <= 0 ? MAX_ROUNDS : maxRounds));
+      turnLifecycle.begin(
+          session,
+          turnId,
+          objective,
+          checkpoint(parentSessionId, turnId, reservationId, root, "PREPARED", objective));
+      ExecutionContext context = new ExecutionContext(parentSessionId, "IMPLEMENTER", root);
+      List<ToolCallback> callbacks =
+          toolRegistry.bindForImplementer(
+              context,
+              TOOLS,
+              (tool, args) ->
+                  mutationService.mutateResolved(
+                      parentSessionId, reservationId, root, tool, args, user, orgId));
+      String systemPrompt = systemPrompt(root, rounds);
       specChatService.runTurnBoundedWithTools(
           sink,
           user,
@@ -158,15 +160,33 @@ public class ImplementerExecutionService {
             "IMPLEMENTER stopped without successful buildProject or runWorkspaceTests"
                 + " verification");
       }
-      persistTurn(session, turnId, objective, sink, "COMPLETED");
-      checkpoint(parentSessionId, turnId, reservationId, root, "COMPLETED", sink.summary());
+      if (!turnLifecycle.finish(
+          turnId,
+          "COMPLETED",
+          sink.summary(),
+          sink.usage,
+          checkpoint(parentSessionId, turnId, reservationId, root, "COMPLETED", sink.summary()))) {
+        throw new CancellationException("implementer turn already settled");
+      }
       return new ExecutionResult(
           "COMPLETED", sink.summary(), sink.turnCount, sink.usage.costUsd(), sink.toolCalls);
     } catch (RuntimeException failure) {
       String reason =
           failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();
-      persistTurn(session, turnId, objective, sink, "FAILED: " + reason);
-      checkpoint(parentSessionId, turnId, reservationId, root, "FAILED", reason);
+      try {
+        turnLifecycle.finish(
+            turnId,
+            "FAILED",
+            sink.summary(),
+            sink.usage,
+            checkpoint(parentSessionId, turnId, reservationId, root, "FAILED", reason));
+      } catch (RuntimeException settlementFailure) {
+        failure.addSuppressed(settlementFailure);
+        log.error(
+            "Implementer failure settlement remains pending for turn {}",
+            turnId,
+            settlementFailure);
+      }
       throw failure;
     } finally {
       try {
@@ -203,31 +223,7 @@ public class ImplementerExecutionService {
         sessionId, reservationId, root.toString(), user.getUser().getId(), orgId);
   }
 
-  private void persistTurn(
-      AgentSession session, String turnId, String objective, CapturingSink sink, String status) {
-    int sequence = Math.toIntExact(turnRepository.countBySessionId(session.getId()) + 1);
-    turnRepository.save(
-        AgentTurn.builder()
-            .id(turnId)
-            .sessionId(session.getId())
-            .orgId(session.getOrgId())
-            .userId(session.getUserId())
-            .sequence(sequence)
-            .userMessage(objective)
-            .assistantSummary(sink.summary())
-            .intentType("IMPLEMENTER_V1")
-            .intentConfidence(1.0)
-            .actionType("WRITE_SINGLE_WRITER")
-            .inputTokens(sink.usage.inputTokens())
-            .outputTokens(sink.usage.outputTokens())
-            .reasoningTokens(sink.usage.reasoningTokens())
-            .costUsd(sink.usage.costUsd())
-            .status(status)
-            .createdAt(Instant.now())
-            .build());
-  }
-
-  private void checkpoint(
+  private AgentActionEvent checkpoint(
       String sessionId,
       String turnId,
       String reservationId,
@@ -241,15 +237,14 @@ public class ImplementerExecutionService {
     payload.put(
         "detail", detail == null ? "" : detail.substring(0, Math.min(detail.length(), 2_000)));
     payload.put("workspaceFingerprint", fingerprint(root));
-    eventRepository.save(
-        AgentActionEvent.builder()
-            .id(UUID.randomUUID().toString())
-            .sessionId(sessionId)
-            .turnId(turnId)
-            .type("IMPLEMENTER_CHECKPOINT")
-            .payloadJson(writeJson(payload))
-            .createdAt(Instant.now())
-            .build());
+    return AgentActionEvent.builder()
+        .id(UUID.randomUUID().toString())
+        .sessionId(sessionId)
+        .turnId(turnId)
+        .type("IMPLEMENTER_CHECKPOINT")
+        .payloadJson(writeJson(payload))
+        .createdAt(Instant.now())
+        .build();
   }
 
   private String fingerprint(Path root) {
@@ -308,9 +303,7 @@ The server enforces one writer and rechecks the reservation before every mutatio
   private static final class CapturingSink implements SpecChatService.Sink {
     private final StringBuilder text = new StringBuilder();
     private final List<String> toolCalls = new ArrayList<>();
-    private final Map<String, String> toolNames = new LinkedHashMap<>();
-    private boolean mutationSeen;
-    private boolean verificationSucceeded;
+    private final ImplementerVerificationTracker evidence = new ImplementerVerificationTracker();
     private RunCostTracker.Snapshot usage = new RunCostTracker.Snapshot(0, 0, 0, 0, 0, 0);
     private int turnCount;
 
@@ -325,21 +318,12 @@ The server enforces one writer and rechecks the reservation before every mutatio
     @Override
     public void toolCall(String tool, String argsJson, String id) {
       toolCalls.add(tool);
-      toolNames.put(id, tool);
-      if ("writeFile".equals(tool) || "editFile".equals(tool)) mutationSeen = true;
+      evidence.called(tool, id);
     }
 
     @Override
     public void toolResult(String id, String resultJson) {
-      String tool = toolNames.get(id);
-      if (!"buildProject".equals(tool) && !"runWorkspaceTests".equals(tool)) return;
-      try {
-        com.fasterxml.jackson.databind.JsonNode result =
-            new ObjectMapper().readTree(resultJson == null ? "{}" : resultJson);
-        if (result.path("ok").asBoolean(false)) verificationSucceeded = true;
-      } catch (Exception ignored) {
-        // A malformed result is not verification evidence.
-      }
+      evidence.returned(id, resultJson);
     }
 
     @Override
@@ -353,11 +337,11 @@ The server enforces one writer and rechecks the reservation before every mutatio
     }
 
     private boolean mutationSeen() {
-      return mutationSeen;
+      return evidence.mutationSucceeded();
     }
 
     private boolean verificationSucceeded() {
-      return verificationSucceeded;
+      return evidence.verified();
     }
   }
 }

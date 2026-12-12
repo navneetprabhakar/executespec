@@ -312,6 +312,21 @@ final class PlanApiContractEvidence {
     return score;
   }
 
+  // An action name alone cannot establish resource ownership. Preserve the entire
+  // parent hierarchy, including nested resources, when both sides name an action.
+  static boolean sameActionResource(ApiEvidence producer, ApiEvidence consumer) {
+    String target = canonicalIdentityPath(producer.path());
+    String parent = target.substring(0, target.lastIndexOf('/'));
+    String source = canonicalIdentityPath(consumer.path());
+    if (source.equals(parent)) return true;
+    String segment = source.substring(source.lastIndexOf('/') + 1);
+    // A collection-only literal may be a copied route without any action. The
+    // existing client resolver also supports top-level noun aliases such as /adjustments.
+    if (!PlanApiTypedClientActionResolver.isActionSegment(segment)) return true;
+    return !parent.isEmpty() && source.substring(0, source.lastIndexOf('/')).equals(parent)
+        || target.equals(source);
+  }
+
   static ApiEvidence actionCompatibleProducer(List<ApiEvidence> producers, ApiEvidence consumer) {
     String context = consumer.context();
     final String desiredMethod;
@@ -325,6 +340,7 @@ final class PlanApiContractEvidence {
       List<ApiEvidence> actionCandidates =
           producers.stream()
               .filter(producer -> producer.path().endsWith("/" + explicitAction))
+              .filter(producer -> sameActionResource(producer, consumer))
               .filter(
                   producer -> Set.of("POST", "PUT", "PATCH", "DELETE").contains(producer.method()))
               .toList();

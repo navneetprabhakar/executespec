@@ -12,7 +12,7 @@ final class PlanDatabaseStackReconciler {
     if (plan == null || plan.tasks() == null) return plan;
     List<PlannedTask> tasks =
         plan.tasks().stream().map(PlanDatabaseStackReconciler::reconcileTask).toList();
-    return TaskExpansionPlanNormalizer.copyPlan(plan, tasks);
+    return PlanRevisionFactory.copyPlan(plan, tasks);
   }
 
   private static PlannedTask reconcileTask(PlannedTask task) {
@@ -27,7 +27,7 @@ final class PlanDatabaseStackReconciler {
     List<String> constraints =
         (task.hardConstraints() == null ? List.<String>of() : task.hardConstraints())
             .stream().map(PlanDatabaseStackReconciler::asyncSqliteUrl).toList();
-    return TaskExpansionPlanNormalizer.copyTask(task, description, constraints);
+    return PlanRevisionFactory.copyTask(task, description, constraints);
   }
 
   private static String asyncSqliteUrl(String value) {

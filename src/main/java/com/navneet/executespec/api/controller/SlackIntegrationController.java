@@ -57,7 +57,7 @@ public class SlackIntegrationController {
     guard.requireOrgAdmin(userDetails);
     String orgId = userDetails.getUser().getOrgId();
     if (orgId == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "User has no org");
-    String url = oauthService.generateInstallUrl(orgId);
+    String url = oauthService.generateInstallUrl(orgId, userDetails.getUser().getId());
     return ResponseEntity.ok(Map.of("installUrl", url));
   }
 
@@ -71,7 +71,7 @@ public class SlackIntegrationController {
   @GetMapping("/oauth/callback")
   public ResponseEntity<Void> oauthCallback(@RequestParam String code, @RequestParam String state) {
     try {
-      OrgSlackIntegration integration = oauthService.handleCallback(code, state, null);
+      OrgSlackIntegration integration = oauthService.handleCallback(code, state);
       log.info(
           "[Slack] OAuth success for org {}, workspace {}",
           integration.getOrgId(),

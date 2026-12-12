@@ -884,6 +884,8 @@ to boot — skip it for those.""";
       boolean isFinalTask,
       List<String> runJournal) {
     String runId = req.runContext().runId();
+    int expectedRecoveryAttempt =
+        TaskDecisionPersistence.captureRecoveryAttempt(taskRepo, runId, task.id());
     ResumeAction resumeAction =
         resume == null
             ? new ResumeAction(ResumeKind.RUN_FRESH, null)
@@ -903,7 +905,15 @@ to boot — skip it for those.""";
           TaskOutcome outcome;
           outcome =
               executeOne(
-                  task, plan, req, isFinalTask, null, approvedRoute, runJournal, generationContext);
+                  task,
+                  plan,
+                  req,
+                  isFinalTask,
+                  null,
+                  approvedRoute,
+                  runJournal,
+                  generationContext,
+                  expectedRecoveryAttempt);
           return outcome;
         };
     if (buildTaskGenerations == null) {
@@ -935,9 +945,14 @@ to boot — skip it for those.""";
                 dispatch,
                 taskStatus)
             : buildTaskGenerations.execute(taskIndex, task, plan, req, dispatch, taskStatus);
+    outcome = outcome.toBuilder().recoveryAttempt(expectedRecoveryAttempt).build();
     if (outcome.goalDonenessDecision() != null && outcome.continuationDecision() != null) {
       emitGoalAndContinuationDecision(
-          runId, task, outcome.goalDonenessDecision(), outcome.continuationDecision());
+          runId,
+          task,
+          outcome.goalDonenessDecision(),
+          outcome.continuationDecision(),
+          expectedRecoveryAttempt);
     }
     if (resume != null) return outcome;
     return maybeActOnContinuation(task, plan, req, isFinalTask, outcome);
@@ -1236,7 +1251,7 @@ to boot — skip it for those.""";
       GoalContinuationPolicyDecision retryDecision =
           BuildContinuationOutcomes.sameRouteDecision(sameRoute);
       return executeContinuationAction(
-          task, plan, req, isFinalTask, outcome, retryDecision, sameRoute, true);
+          task, plan, req, isFinalTask, outcome, retryDecision, sameRoute);
     }
     if (!actionableContinuationDecision(decision)) {
       return outcome;
@@ -1249,8 +1264,7 @@ to boot — skip it for those.""";
       return outcome;
     }
 
-    return executeContinuationAction(
-        task, plan, req, isFinalTask, outcome, decision, candidate, true);
+    return executeContinuationAction(task, plan, req, isFinalTask, outcome, decision, candidate);
   }
 
   private TaskOutcome executeContinuationAction(
@@ -1260,13 +1274,14 @@ to boot — skip it for those.""";
       boolean isFinalTask,
       TaskOutcome outcome,
       GoalContinuationPolicyDecision decision,
-      ModelProviderScore candidate,
-      boolean keepOriginalWhenSkipped) {
+      ModelProviderScore candidate) {
     String runId = req.runContext().runId();
+    int expectedRecoveryAttempt =
+        TaskDecisionPersistence.captureRecoveryAttempt(taskRepo, runId, task.id());
     ContinuationActionLimit actionLimit = reserveContinuationAction(runId, task.id(), decision);
     if (!actionLimit.allowed()) {
       emitContinuationActionSkipped(runId, task.id(), decision, candidate, actionLimit);
-      return keepOriginalWhenSkipped ? outcome : null;
+      return outcome;
     }
 
     String reason = firstReason(decision);
@@ -1350,7 +1365,8 @@ to boot — skip it for those.""";
                     null,
                     routeOverride.apply(generationContext),
                     null,
-                    generationContext),
+                    generationContext,
+                    expectedRecoveryAttempt),
             (status, statusReason) ->
                 BuildTaskStatusWriter.persist(
                     taskStatusPersistenceService,
@@ -1361,10 +1377,15 @@ to boot — skip it for those.""";
                     task.id(),
                     status,
                     statusReason));
+    rerunOutcome = rerunOutcome.toBuilder().recoveryAttempt(expectedRecoveryAttempt).build();
     if (rerunOutcome.goalDonenessDecision() != null
         && rerunOutcome.continuationDecision() != null) {
       emitGoalAndContinuationDecision(
-          runId, task, rerunOutcome.goalDonenessDecision(), rerunOutcome.continuationDecision());
+          runId,
+          task,
+          rerunOutcome.goalDonenessDecision(),
+          rerunOutcome.continuationDecision(),
+          expectedRecoveryAttempt);
     }
     return BuildContinuationOutcomes.merge(outcome, rerunOutcome, decision, candidate);
   }
@@ -1810,7 +1831,8 @@ to boot — skip it for those.""";
       com.navneet.executespec.context.SavedContext resumeFrom,
       ProviderModelOverride providerModelOverride,
       List<String> runJournal,
-      ExecutionContext generationContext) {
+      ExecutionContext generationContext,
+      int expectedRecoveryAttempt) {
     long taskStart = System.currentTimeMillis();
     rememberRecoveryAttempt(req.runContext().runId(), task.id());
     ExecutionContext taskCtx =
@@ -1931,7 +1953,8 @@ to boot — skip it for those.""";
             initialRoute != null && initialRoute.changed(),
             providerModelOverride != null,
             cfg.provider(),
-            cfg.tier()));
+            cfg.tier()),
+        expectedRecoveryAttempt);
     // 2026-05-04 — quirky pre-dispatch log so the Live Log tab has more than just
     // token counters during long worker loops. Format mirrors the "Starting task:" line so
     // the rendering stays uniform; copy varies by complexity to surface what the user is
@@ -2252,388 +2275,9 @@ to boot — skip it for those.""";
           .build();
     }
 
-    TaskOutcome continuationBeforeRetry =
-        maybeActOnContinuationBeforeSmokeRetry(
-            task, plan, req, isFinalTask, taskStart, primary, smoke, cfg);
-    if (continuationBeforeRetry != null) {
-      return continuationBeforeRetry;
-    }
-
-    log.warn(
-        "Executor task={} smoke test FAILED (exit={}), retrying once with error context",
-        task.id(),
-        smoke.exitCode());
-
-    // ONE retry with the build error injected.
-    // 2026-05-08 — set requireBuildVerification on the RETRY only. The first attempt keeps
-    // today's behaviour (no gate, since some legit early scaffold tasks naturally don't have
-    // a building project yet). On retry though, the build error is the explicit spec — the
-    // worker MUST re-run buildProject and see exit=0 before claiming done. Without this gate
-    // the retry can call completeTask after a single editFile and we get the same regression
-    // path that produced the 16/22 FINAL_BUILD_FAILED rate over the last 30 days.
-    String retryPrompt = composeUserPrompt(task, smoke.output(), workerEvidence);
-    // PR-D (2026-05-13) — adaptive iter budget on retry. If the primary attempt exhausted its
-    // iter or wall-clock budget, give the retry +50% headroom — the smoke-test feedback path
-    // depends on the worker actually completing, and burning the same budget twice on a
-    // genuinely-larger-than-MEDIUM task is the exact wasteful-retry pattern the user reported.
-    // Keep the boost capped at 1.5× so a runaway worker can't escalate unbounded; the
-    // user-cost-cap remains the hard ceiling regardless.
-    int retryMaxIter =
-        req.maxIterationsPerTask() != null ? req.maxIterationsPerTask() : cfg.maxIter;
-    int retryWallClock = cfg.wallClockSeconds;
-    boolean primaryHitIterCap = primary.outcome() == WorkerResult.Outcome.ITERATION_LIMIT_EXCEEDED;
-    boolean primaryHitWallClock =
-        primary.outcome() == WorkerResult.Outcome.WALL_CLOCK_EXCEEDED
-            || primary.outcome() == WorkerResult.Outcome.ABSOLUTE_DEADLINE_EXCEEDED;
-    if (primaryHitIterCap) {
-      retryMaxIter = Math.max(retryMaxIter, (int) Math.ceil(cfg.maxIter * 1.5));
-      log.info(
-          "Executor task={} primary exhausted iter cap ({} iter); retry boosted to {} iter",
-          task.id(),
-          cfg.maxIter,
-          retryMaxIter);
-    }
-    if (primaryHitWallClock) {
-      retryWallClock = (int) Math.ceil(cfg.wallClockSeconds * 1.5);
-      log.info(
-          "Executor task={} primary exhausted wall-clock ({}s); retry boosted to {}s",
-          task.id(),
-          cfg.wallClockSeconds,
-          retryWallClock);
-    }
-    // 2026-05-28 (RL-2026-05-052, T3.14) — context retention across retries. When the flag is
-    // ON, load the worker's prior context-snapshot so the retry continues from where it broke
-    // (re-issuing the failed build's edit on top of the prior context) instead of starting fresh
-    // and re-reading every file. Existing snapshot save happens every 5 iters inside
-    // WorkerAgent; this just wires the LOAD on the retry path. Flag-gated default OFF (V221).
-    WorkerTaskRequest retryReq =
-        com.navneet.executespec.engine.WorkerTaskRequestControls.preserveAcrossRetry(
-            workerReq,
-            WorkerTaskRequest.builder()
-                .provider(cfg.provider)
-                .model(cfg.model)
-                .systemPrompt(systemPrompt)
-                .userPrompt(retryPrompt)
-                .context(taskCtx)
-                .changeMode(CodeChangeMode.BUILD)
-                .maxIterations(retryMaxIter)
-                .temperature(0.0)
-                .maxTokensPerCall(cfg.maxTokens)
-                .stagnationWarnAfter(cfg.stagnationWarnAfter)
-                .stagnationForceAfter(cfg.stagnationForceAfter)
-                .wallClockSeconds(retryWallClock)
-                .requireBuildVerification(true)
-                .forceToolChoiceOnSalvage(cfg.forceToolChoiceOnSalvage)
-                // Preserve the server-owned worker controls across the smoke retry. A retry is a
-                // continuation of the same task, not a fresh flag-off execution.
-                .criticPass(
-                    featureFlagService != null
-                        && featureFlagService.isEnabled("worker.critic-pass.enabled"))
-                .verifyBeforeComplete(
-                    featureFlagService != null
-                        && featureFlagService.isEnabled("worker.verify-before-complete.enabled"))
-                .progressV2(
-                    featureFlagService != null
-                        && featureFlagService.isEnabled("worker.progress-v2.enabled"))
-                .autoVerify(
-                    featureFlagService != null
-                        && featureFlagService.isEnabled("worker.auto-verify.enabled"))
-                .mutationChurnForceAfter(maxEditChurn())
-                .build());
-    WorkerResult retry;
-    if (featureFlagService != null && featureFlagService.isEnabled(FLAG_RETRY_CONTEXT_RETENTION)) {
-      java.util.Optional<com.navneet.executespec.context.SavedContext> snapshot =
-          contextStore == null
-              ? java.util.Optional.empty()
-              : contextStore.loadForWorkspaceAttempt(taskCtx);
-      if (snapshot.isPresent()) {
-        log.info(
-            "Executor task={} retry CONTEXT-RETAINED from snapshot (iter={})",
-            task.id(),
-            snapshot.get().iteration());
-        retry =
-            runWorkerWithCancellationFence(
-                runId, task.id(), () -> worker.run(retryReq, snapshot.get()));
-      } else {
-        log.debug("Executor task={} retry context-retention flag ON but no snapshot", task.id());
-        retry = runWorkerWithCancellationFence(runId, task.id(), () -> worker.run(retryReq));
-      }
-    } else {
-      retry = runWorkerWithCancellationFence(runId, task.id(), () -> worker.run(retryReq));
-    }
-
-    int totalToolCalls = primary.toolCallsDispatched() + retry.toolCallsDispatched();
-    if (retry.outcome() != WorkerResult.Outcome.COMPLETED) {
-      // RR-269 — every route change must flow through maybeActOnContinuation; the deleted YAML
-      // fallback bypassed route pins, org policy, availability, confirmation, and spend fences.
-      log.warn(
-          "Executor task={} retry WORKER_FAILED outcome={}; marking COMPLETED_WITH_WARNING",
-          task.id(),
-          retry.outcome());
-      String retryFailureReason = WorkerFailureDescriber.describe(retry);
-      // RR-263 (P1 durable-state divergence) — this return path used to construct the terminal
-      // outcome WITHOUT persisting a terminal task status, so the row stayed WORKING (set before
-      // the primary attempt) until the run-level reconciliation. A crash in that window let DB
-      // polling/recovery see an in-flight task the executor already considered terminal, risking a
-      // duplicate rerun or a permanently "running" UI. Cross the durable terminalization seam
-      // (COMPLETED_WITH_WARNING maps to the V1 PARTIAL status) before constructing the outcome.
-      persistTaskStatus(runId, task.id(), "PARTIAL", retryFailureReason);
-      broadcaster.emit(runId, RunEvent.taskStatus(runId, task.id(), "PARTIAL"));
-      GoalTaskDecision goalDecision =
-          emitGoalDecision(
-              runId,
-              task,
-              retry,
-              TaskOutcome.Status.COMPLETED_WITH_WARNING,
-              false,
-              retryFailureReason,
-              cfg.provider,
-              cfg.model);
-      return TaskOutcome.builder()
-          .taskId(task.id())
-          .taskTitle(task.title())
-          .status(TaskOutcome.Status.COMPLETED_WITH_WARNING)
-          .workerOutcome(primary)
-          .retryAttempted(true)
-          .retryWorkerOutcome(retry)
-          .smokeTestPassed(false)
-          .smokeTestExitCode(smoke.exitCode())
-          .smokeTestOutput(smoke.output())
-          .totalLatencyMs(System.currentTimeMillis() - taskStart)
-          .toolCallsDispatched(totalToolCalls)
-          .dispatchedProvider(cfg.provider)
-          .dispatchedModel(cfg.model)
-          .goalDonenessDecision(goalDecision.doneness())
-          .continuationDecision(goalDecision.continuation())
-          .build();
-    }
-
-    // Retry completed — re-smoke.
-    SmokeTestResult retrySmoke = runSmokeTest(taskCtx, plan.buildCommand());
-    if (retrySmoke.passed()) {
-      log.info("Executor task={} SUCCESS_AFTER_RETRY", task.id());
-      String persistedStatus = acceptancePendingStatus(taskCtx, "COMPLETE");
-      persistTaskStatus(runId, task.id(), persistedStatus);
-      broadcaster.emit(runId, RunEvent.taskStatus(runId, task.id(), persistedStatus));
-      GoalTaskDecision goalDecision =
-          emitGoalDecision(
-              runId,
-              task,
-              retry,
-              TaskOutcome.Status.SUCCESS_AFTER_RETRY,
-              true,
-              null,
-              cfg.provider,
-              cfg.model);
-      return TaskOutcome.builder()
-          .taskId(task.id())
-          .taskTitle(task.title())
-          .status(TaskOutcome.Status.SUCCESS_AFTER_RETRY)
-          .workerOutcome(primary)
-          .retryAttempted(true)
-          .retryWorkerOutcome(retry)
-          .smokeTestPassed(true)
-          .smokeTestExitCode(retrySmoke.exitCode())
-          .smokeTestOutput(retrySmoke.output())
-          .totalLatencyMs(System.currentTimeMillis() - taskStart)
-          .toolCallsDispatched(totalToolCalls)
-          .dispatchedProvider(cfg.provider)
-          .dispatchedModel(cfg.model)
-          .goalDonenessDecision(goalDecision.doneness())
-          .continuationDecision(goalDecision.continuation())
-          .build();
-    }
-
-    // RR-262 — the primary AND retry worker both wrote zero files and the build smoke is still
-    // red. This was previously assumed to be environmental and promoted to COMPLETE/SUCCESS, but
-    // "the worker delivered nothing and verification is red" is the exact shape of a real broken
-    // baseline, an unimplemented task or a wrong build command — and it is precisely the state in
-    // which a success claim is least defensible. There is no environment-failure classifier and no
-    // verify-only task contract, so the failure cannot be attributed. It terminalises as PARTIAL:
-    // the run keeps its evidence and continues, but nothing is vouched for.
-    int totalFileWrites =
-        WorkerToolLogEvidence.countFileWrites(primary.toolCallLog())
-            + WorkerToolLogEvidence.countFileWrites(retry.toolCallLog());
-    if (totalFileWrites == 0) {
-      String zeroWriteReason =
-          "Build smoke failed after retry (exit "
-              + retrySmoke.exitCode()
-              + ") and the worker wrote no files; delivery is unverified";
-      log.warn(
-          "Executor task={} smoke failed after retry and worker wrote 0 files — marking PARTIAL"
-              + " (failed verification is never reported as success)",
-          task.id());
-      persistTaskStatus(runId, task.id(), "PARTIAL", zeroWriteReason);
-      broadcaster.emit(runId, RunEvent.taskStatus(runId, task.id(), "PARTIAL"));
-      GoalTaskDecision goalDecision =
-          emitGoalDecision(
-              runId,
-              task,
-              retry,
-              TaskOutcome.Status.COMPLETED_WITH_WARNING,
-              false,
-              zeroWriteReason,
-              cfg.provider,
-              cfg.model);
-      return TaskOutcome.builder()
-          .taskId(task.id())
-          .taskTitle(task.title())
-          .status(TaskOutcome.Status.COMPLETED_WITH_WARNING)
-          .workerOutcome(primary)
-          .retryAttempted(true)
-          .retryWorkerOutcome(retry)
-          .smokeTestPassed(false)
-          .smokeTestExitCode(retrySmoke.exitCode())
-          .smokeTestOutput(retrySmoke.output())
-          .totalLatencyMs(System.currentTimeMillis() - taskStart)
-          .toolCallsDispatched(totalToolCalls)
-          .dispatchedProvider(cfg.provider)
-          .dispatchedModel(cfg.model)
-          .goalDonenessDecision(goalDecision.doneness())
-          .continuationDecision(goalDecision.continuation())
-          .build();
-    }
-
-    // 2026-05-08 — HIGH-complexity tasks get a SECOND retry with the latest build error.
-    // Spring Boot multi-file scaffolds and similar heavy work occasionally need 2 build-error
-    // feedback loops to converge (LOW/MEDIUM tasks rarely benefit; their state space is small
-    // enough that retry-1 is decisive). retry-2 reuses the same requireBuildVerification gate
-    // so the worker MUST run buildProject and see exit=0 before claiming done. Cost ceiling
-    // is the per-run cost cap which absorbs the extra retry budget.
-    if (task.complexity() == PlannedTask.Complexity.HIGH) {
-      log.warn(
-          "Executor task={} HIGH-complexity, smoke still fails after retry-1; attempting retry-2",
-          task.id());
-      String retry2Prompt = composeUserPrompt(task, retrySmoke.output(), workerEvidence);
-      WorkerTaskRequest retry2Request =
-          com.navneet.executespec.engine.WorkerTaskRequestControls.preserveAcrossRetry(
-              workerReq,
-              WorkerTaskRequest.builder()
-                  .provider(cfg.provider)
-                  .model(cfg.model)
-                  .systemPrompt(systemPrompt)
-                  .userPrompt(retry2Prompt)
-                  .context(taskCtx)
-                  .changeMode(CodeChangeMode.BUILD)
-                  .maxIterations(
-                      req.maxIterationsPerTask() != null ? req.maxIterationsPerTask() : cfg.maxIter)
-                  .temperature(0.0)
-                  .maxTokensPerCall(cfg.maxTokens)
-                  .stagnationWarnAfter(cfg.stagnationWarnAfter)
-                  .stagnationForceAfter(cfg.stagnationForceAfter)
-                  .wallClockSeconds(cfg.wallClockSeconds)
-                  .requireBuildVerification(true)
-                  .forceToolChoiceOnSalvage(cfg.forceToolChoiceOnSalvage)
-                  .criticPass(
-                      featureFlagService != null
-                          && featureFlagService.isEnabled("worker.critic-pass.enabled"))
-                  .verifyBeforeComplete(
-                      featureFlagService != null
-                          && featureFlagService.isEnabled("worker.verify-before-complete.enabled"))
-                  .progressV2(
-                      featureFlagService != null
-                          && featureFlagService.isEnabled("worker.progress-v2.enabled"))
-                  .autoVerify(
-                      featureFlagService != null
-                          && featureFlagService.isEnabled("worker.auto-verify.enabled"))
-                  .mutationChurnForceAfter(maxEditChurn())
-                  .build());
-      WorkerResult retry2 =
-          runWorkerWithCancellationFence(runId, task.id(), () -> worker.run(retry2Request));
-      int totalToolCalls2 = totalToolCalls + retry2.toolCallsDispatched();
-      if (retry2.outcome() == WorkerResult.Outcome.COMPLETED) {
-        SmokeTestResult retry2Smoke = runSmokeTest(taskCtx, plan.buildCommand());
-        if (retry2Smoke.passed()) {
-          log.info("Executor task={} SUCCESS_AFTER_RETRY2 (HIGH complexity)", task.id());
-          String persistedStatus = acceptancePendingStatus(taskCtx, "COMPLETE");
-          persistTaskStatus(runId, task.id(), persistedStatus);
-          broadcaster.emit(runId, RunEvent.taskStatus(runId, task.id(), persistedStatus));
-          GoalTaskDecision goalDecision =
-              emitGoalDecision(
-                  runId,
-                  task,
-                  retry2,
-                  TaskOutcome.Status.SUCCESS_AFTER_RETRY,
-                  true,
-                  null,
-                  cfg.provider,
-                  cfg.model);
-          return TaskOutcome.builder()
-              .taskId(task.id())
-              .taskTitle(task.title())
-              .status(TaskOutcome.Status.SUCCESS_AFTER_RETRY)
-              .workerOutcome(primary)
-              .retryAttempted(true)
-              .retryWorkerOutcome(retry2)
-              .smokeTestPassed(true)
-              .smokeTestExitCode(retry2Smoke.exitCode())
-              .smokeTestOutput(retry2Smoke.output())
-              .totalLatencyMs(System.currentTimeMillis() - taskStart)
-              .toolCallsDispatched(totalToolCalls2)
-              .dispatchedProvider(cfg.provider)
-              .dispatchedModel(cfg.model)
-              .goalDonenessDecision(goalDecision.doneness())
-              .continuationDecision(goalDecision.continuation())
-              .build();
-        }
-        // retry-2 completed but smoke STILL fails → fall through to COMPLETED_WITH_WARNING
-        // below with the retry-2 smoke output as the "after retry" signal.
-        retrySmoke = retry2Smoke;
-        retry = retry2;
-        totalToolCalls = totalToolCalls2;
-      } else {
-        log.warn(
-            "Executor task={} retry-2 WORKER_FAILED outcome={}; falling through to"
-                + " COMPLETED_WITH_WARNING with retry-1 smoke as final signal",
-            task.id(),
-            retry2.outcome());
-        totalToolCalls = totalToolCalls2;
-      }
-    }
-
-    log.warn("Executor task={} smoke still fails after retry; COMPLETED_WITH_WARNING", task.id());
-    // 2026-05-02 — surface the smoke failure inline on the task card. Use exit code +
-    // a tail of the smoke output so the user sees something like "Build smoke failed
-    // (exit 1): SHELL BLOCKED 'bun' in: cd repos/frontend && bun install" instead of a
-    // bare PARTIAL with no explanation.
-    String smokeTail = retrySmoke.output() == null ? "" : retrySmoke.output();
-    if (smokeTail.length() > 240) {
-      smokeTail = smokeTail.substring(smokeTail.length() - 240);
-    }
-    String reason =
-        "Build smoke failed (exit "
-            + retrySmoke.exitCode()
-            + ") even after one retry"
-            + (smokeTail.isBlank() ? "" : " — " + smokeTail.trim().replaceAll("\\s+", " "));
-    persistTaskStatus(runId, task.id(), "PARTIAL", reason);
-    broadcaster.emit(runId, RunEvent.taskStatus(runId, task.id(), "PARTIAL"));
-    GoalTaskDecision goalDecision =
-        emitGoalDecision(
-            runId,
-            task,
-            retry,
-            TaskOutcome.Status.COMPLETED_WITH_WARNING,
-            false,
-            reason,
-            cfg.provider,
-            cfg.model);
-    return TaskOutcome.builder()
-        .taskId(task.id())
-        .taskTitle(task.title())
-        .status(TaskOutcome.Status.COMPLETED_WITH_WARNING)
-        .workerOutcome(primary)
-        .retryAttempted(true)
-        .retryWorkerOutcome(retry)
-        .smokeTestPassed(false)
-        .smokeTestExitCode(retrySmoke.exitCode())
-        .smokeTestOutput(retrySmoke.output())
-        .totalLatencyMs(System.currentTimeMillis() - taskStart)
-        .toolCallsDispatched(totalToolCalls)
-        .dispatchedProvider(cfg.provider)
-        .dispatchedModel(cfg.model)
-        .goalDonenessDecision(goalDecision.doneness())
-        .continuationDecision(goalDecision.continuation())
-        .build();
+    // End this physical attempt before any retry. Only the supervisor can admit another
+    // generation after verification and rollback, including retries on the same route.
+    return smokeRejection(task, req, taskStart, primary, smoke, cfg);
   }
 
   private GoalTaskDecision emitGoalDecision(
@@ -2693,8 +2337,10 @@ to boot — skip it for those.""";
       String runId,
       PlannedTask task,
       GoalDonenessDecision decision,
-      GoalContinuationPolicyDecision continuationDecision) {
-    persistGoalAndContinuationDecision(runId, task.id(), decision, continuationDecision);
+      GoalContinuationPolicyDecision continuationDecision,
+      int expectedRecoveryAttempt) {
+    persistGoalAndContinuationDecision(
+        runId, task.id(), decision, continuationDecision, expectedRecoveryAttempt);
     log.info(
         "Executor task={} goalDecision state={} decision={} reason={}",
         task.id(),
@@ -2730,18 +2376,13 @@ to boot — skip it for those.""";
     broadcaster.emit(runId, RunEvent.log(runId, task.id(), continuationSummary));
   }
 
-  private TaskOutcome maybeActOnContinuationBeforeSmokeRetry(
+  private TaskOutcome smokeRejection(
       PlannedTask task,
-      Plan plan,
       ExecutionRequest req,
-      boolean isFinalTask,
       long taskStart,
       WorkerResult primary,
       SmokeTestResult smoke,
       TierConfig cfg) {
-    if (!continuationActingEnabled || maxContinuationReruns() <= 0 || primary == null) {
-      return null;
-    }
     String runId = req.runContext().runId();
     String reason = smokeFailureReason(smoke, "before same-model retry");
     GoalDonenessDecision goalDecision =
@@ -2764,32 +2405,8 @@ to boot — skip it for those.""";
       return preRetryContinuationOutcome(
           task, taskStart, primary, smoke, cfg, goalDecision, continuationDecision);
     }
-    if (!actionableContinuationDecision(continuationDecision)) {
-      if (buildTaskGenerations != null) {
-        return preRetryContinuationOutcome(
-            task, taskStart, primary, smoke, cfg, goalDecision, continuationDecision);
-      }
-      return null;
-    }
-    ModelProviderScore candidate = continuationDecision.selectedCandidate().orElse(null);
-    if (candidate == null || sameProviderModel(candidate, cfg.provider, cfg.model)) {
-      if (buildTaskGenerations != null) {
-        return preRetryContinuationOutcome(
-            task, taskStart, primary, smoke, cfg, goalDecision, continuationDecision);
-      }
-      return null;
-    }
-    if (!continuationActionCapacityAvailable(runId, task.id(), continuationDecision.decision())) {
-      return null;
-    }
-    TaskOutcome preRetryOutcome =
-        preRetryContinuationOutcome(
-            task, taskStart, primary, smoke, cfg, goalDecision, continuationDecision);
-    if (buildTaskGenerations != null) {
-      return preRetryOutcome;
-    }
-    return executeContinuationAction(
-        task, plan, req, isFinalTask, preRetryOutcome, continuationDecision, candidate, false);
+    return preRetryContinuationOutcome(
+        task, taskStart, primary, smoke, cfg, goalDecision, continuationDecision);
   }
 
   private static TaskOutcome preRetryContinuationOutcome(
@@ -2815,17 +2432,6 @@ to boot — skip it for those.""";
         .goalDonenessDecision(goalDecision)
         .continuationDecision(continuationDecision)
         .build();
-  }
-
-  private boolean continuationActionCapacityAvailable(
-      String runId, String taskId, RunContinuationDecision decision) {
-    return switch (decision) {
-      case CHANGE_PROVIDER -> providerSwitchesUsed(runId) < maxProviderSwitches();
-      case STEP_UP_MODEL -> modelStepUpsUsed(runId, taskId) < maxModelStepUps();
-      case STEP_DOWN_MODEL -> modelStepDownsUsed(runId, taskId) < maxModelStepDowns();
-      case CONTINUE_SAME_MODEL_PROVIDER, STOP_DONE, STOP_BLOCKED, STOP_FAILED, STOP_WASTE_GUARD ->
-          false;
-    };
   }
 
   private static String smokeFailureReason(SmokeTestResult smoke, String phase) {
@@ -3435,40 +3041,20 @@ to boot — skip it for those.""";
       String runId,
       String taskIdShort,
       GoalDonenessDecision goalDecision,
-      GoalContinuationPolicyDecision continuationDecision) {
-    if (taskRepo == null
-        || objectMapper == null
-        || runId == null
-        || runId.length() < 8
-        || taskIdShort == null) {
-      return;
-    }
-    String key = runId.substring(0, 8) + "_" + taskIdShort;
+      GoalContinuationPolicyDecision continuationDecision,
+      int expectedRecoveryAttempt) {
+    if (objectMapper == null) return;
     try {
-      String goalJson = objectMapper.writeValueAsString(goalDecision);
-      String continuationJson = serializeContinuationDecision(continuationDecision);
-      if (taskStatusPersistenceService != null) {
-        // Route through the proxied transactional seam so the pessimistic row lock has an active
-        // transaction. Without this, a fast-fail task (early worker router/provider error) reaches
-        // findByIdForUpdate with no ambient transaction and TransactionRequiredException silently
-        // drops the goal/continuation evidence — the case where an operator most needs it.
-        taskStatusPersistenceService.persistGoalDecisionJson(
-            runId, taskIdShort, goalJson, continuationJson);
-        return;
-      }
-      // Test/bounded-constructor path (no transactional service): mocked repos tolerate the inline
-      // lock; a real DB without a transaction is only reachable through the service branch above.
-      var existing = taskRepo.findByIdForUpdate(key);
-      if (existing.isEmpty()) {
-        log.debug("persistGoalDecision: row not found id={}", key);
-        return;
-      }
-      var task = existing.get();
-      task.setGoalDonenessJson(goalJson);
-      task.setContinuationDecisionJson(continuationJson);
-      taskRepo.saveAndFlush(task);
-    } catch (Exception ex) {
-      log.warn("persistGoalDecision: {} failed: {}", key, ex.getMessage(), ex);
+      TaskDecisionPersistence.persist(
+          taskRepo,
+          taskStatusPersistenceService,
+          runId,
+          taskIdShort,
+          expectedRecoveryAttempt,
+          objectMapper.writeValueAsString(goalDecision),
+          serializeContinuationDecision(continuationDecision));
+    } catch (Exception failure) {
+      log.warn("Task decision serialization failed run={} task={}", runId, taskIdShort, failure);
     }
   }
 

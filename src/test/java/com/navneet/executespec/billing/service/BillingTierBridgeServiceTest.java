@@ -3,6 +3,7 @@ package com.navneet.executespec.billing.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.Optional;
@@ -29,6 +30,60 @@ class BillingTierBridgeServiceTest {
       mock(BillingNotificationService.class);
   private final BillingTierBridgeService service =
       new BillingTierBridgeService(userRepo, orgRepo, planRepo, subRepo, notificationService);
+
+  @Test
+  void remainingSourcesDetermineTierAndKeyModeIndependentlyOfOrdering() {
+    var old = BillingSubscription.builder().id(UUID.randomUUID()).userId("u").orgId("o").build();
+    var current = BillingSubscription.builder().billingPlanId(UUID.randomUUID()).build();
+    var higher = BillingSubscription.builder().billingPlanId(UUID.randomUUID()).build();
+    var user = AppUser.builder().id("u").tier("ENTERPRISE").build();
+    var org = Org.builder().id("o").tier("ENTERPRISE").keySourceMode("OWN_KEYS").build();
+    when(userRepo.findById("u")).thenReturn(Optional.of(user));
+    when(orgRepo.findById("o")).thenReturn(Optional.of(org));
+    when(subRepo.findOtherLiveByUserId("u", old.getId()))
+        .thenReturn(java.util.List.of(current, higher));
+    when(subRepo.findOtherLiveByOrgId("o", old.getId())).thenReturn(java.util.List.of(current));
+    when(planRepo.findById(current.getBillingPlanId()))
+        .thenReturn(Optional.of(BillingPlan.builder().tier("PRO").keyMode("MANAGED").build()));
+    when(planRepo.findById(higher.getBillingPlanId()))
+        .thenReturn(Optional.of(BillingPlan.builder().tier("TEAM").keyMode("BYOK").build()));
+    service.downgradeToFree(old);
+    assertThat(user.getTier()).isEqualTo("TEAM");
+    assertThat(org.getTier()).isEqualTo("PRO");
+    assertThat(org.getKeySourceMode()).isEqualTo("SYSTEM");
+    verifyNoInteractions(notificationService);
+  }
+
+  @Test
+  void conflictingEqualRankSourcesRequireReview() {
+    var existing = BillingSubscription.builder().billingPlanId(UUID.randomUUID()).build();
+    when(planRepo.findById(existing.getBillingPlanId()))
+        .thenReturn(Optional.of(BillingPlan.builder().tier("BYOK").keyMode("BYOK").build()));
+    var projection =
+        EntitlementTransitionPolicy.projection(
+            planRepo,
+            java.util.List.of(existing),
+            BillingPlan.builder().tier("TEAM").keyMode("MANAGED").build());
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> projection.applyUser(userRepo, "u"))
+        .isInstanceOf(
+            com.navneet.executespec.billing.exception.UnresolvedWebhookDependencyException.class);
+    verifyNoInteractions(userRepo, orgRepo);
+  }
+
+  @Test
+  void retiringOlderSubscriptionPreservesOtherPaidSources() {
+    var old = BillingSubscription.builder().id(UUID.randomUUID()).userId("u").orgId("o").build();
+    var next = BillingSubscription.builder().billingPlanId(UUID.randomUUID()).build();
+    var user = AppUser.builder().id("u").tier("TEAM").build();
+    when(userRepo.findById("u")).thenReturn(Optional.of(user));
+    when(subRepo.findOtherLiveByUserId("u", old.getId())).thenReturn(java.util.List.of(next));
+    when(subRepo.findOtherLiveByOrgId("o", old.getId())).thenReturn(java.util.List.of(next));
+    when(planRepo.findById(next.getBillingPlanId()))
+        .thenReturn(Optional.of(BillingPlan.builder().tier("TEAM").build()));
+    service.downgradeToFree(old);
+    assertThat(user.getTier()).isEqualTo("TEAM");
+    verifyNoInteractions(orgRepo, notificationService);
+  }
 
   @Test
   void upgradeTierSyncsUserOrgTierAndKeySourceMode() {

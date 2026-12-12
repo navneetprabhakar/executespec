@@ -251,7 +251,7 @@ public class WorkspaceGenerationRecoveryService {
       requireCas(claimed, "WORKSPACE_GENERATION_RECOVERY_CLAIM_FAILED");
       recoveryClaimed = true;
       WorkspaceGenerationAttempt row = require(stale.getId());
-      reconcileInterruptedArchive(stale, recoveryLease);
+      reconcileInterruptedArchive(row, recoveryLease);
       telemetry.authority("TAKEOVER", Authority.RECOVERY.name());
       telemetry.recovery(
           row.getRunId(),
@@ -260,7 +260,7 @@ public class WorkspaceGenerationRecoveryService {
           "ROLLBACK",
           "CLAIMED",
           WorkspaceGenerationState.ROLLING_BACK.name());
-      if (preDispatch(stale.getState())) {
+      if (preDispatch(row)) {
         int resolved =
             transactions.execute(
                 ignored ->
@@ -381,21 +381,19 @@ public class WorkspaceGenerationRecoveryService {
    * verified object, but it can no longer be an unidentifiable physical effect.
    */
   private void reconcileInterruptedArchive(WorkspaceGenerationAttempt stale, Lease recoveryLease) {
-    WorkspaceGenerationStepStore.Kind kind;
-    if (stale.getState() == WorkspaceGenerationState.AUTHORITY_ACQUIRED) {
-      kind = WorkspaceGenerationStepStore.Kind.BEFORE_ARCHIVE_UPLOAD;
-    } else if (stale.getState() == WorkspaceGenerationState.CHECKPOINTING) {
-      kind = WorkspaceGenerationStepStore.Kind.CANDIDATE_ARCHIVE_UPLOAD;
-    } else {
-      return;
-    }
-    List<WorkspaceGenerationStepStore.Step> incomplete =
-        generationSteps.incomplete(stale.getId(), kind);
+    // Recovery state is overwritten on every takeover. Durable journal obligations survive it.
+    List<WorkspaceGenerationStepStore.Step> incomplete = new java.util.ArrayList<>();
+    incomplete.addAll(
+        generationSteps.incomplete(
+            stale.getId(), WorkspaceGenerationStepStore.Kind.BEFORE_ARCHIVE_UPLOAD));
+    incomplete.addAll(
+        generationSteps.incomplete(
+            stale.getId(), WorkspaceGenerationStepStore.Kind.CANDIDATE_ARCHIVE_UPLOAD));
     if (incomplete.isEmpty()) return;
-    if (incomplete.size() != 1) {
+    if (incomplete.size() != 1)
       throw new IllegalStateException("WORKSPACE_GENERATION_ARCHIVE_STEP_AMBIGUOUS");
-    }
     WorkspaceGenerationStepStore.Step step = incomplete.getFirst();
+    WorkspaceGenerationStepStore.Kind kind = step.kind();
     Path root = currentWorkspaceRoot(stale.getRunId());
     recoveryLease.assertOwned();
     CorrectionWorkspaceTransaction.Checkpoint checkpoint = workspaces.begin(root);
@@ -432,10 +430,14 @@ public class WorkspaceGenerationRecoveryService {
             "recoveredBeforeRollback", true));
   }
 
-  private static boolean preDispatch(WorkspaceGenerationState state) {
-    return state == WorkspaceGenerationState.ADMITTED
-        || state == WorkspaceGenerationState.OPERATION_CLAIMED
-        || state == WorkspaceGenerationState.AUTHORITY_ACQUIRED;
+  private static boolean preDispatch(WorkspaceGenerationAttempt attempt) {
+    // V400 permits a no-checkpoint rollback/retry shape only before physical dispatch. The
+    // checkpoint identity, unlike the transient lifecycle label, survives replacement processes.
+    return attempt.getBeforeGeneration() == null
+        && attempt.getRepositoriesJson() == null
+        && attempt.getBeforeCheckpointKey() == null
+        && attempt.getBeforeCheckpointDigest() == null
+        && attempt.getBeforeCheckpointCompletedAt() == null;
   }
 
   private CorrectionWorkspaceTransaction.Checkpoint readCheckpoint(

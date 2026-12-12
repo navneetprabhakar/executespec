@@ -53,6 +53,7 @@ import org.springframework.ai.chat.model.Generation;
 class WorkerAgentToolDispatchTest {
 
   private LlmRouter lastRouter;
+  private ToolRegistry workerRegistry;
 
   private static AssistantMessage.ToolCall toolCall(String name, String args) {
     return new AssistantMessage.ToolCall("call_" + UUID.randomUUID(), "function", name, args);
@@ -116,6 +117,7 @@ class WorkerAgentToolDispatchTest {
     LlmRouter router = mock(LlmRouter.class);
     lastRouter = router;
     ToolRegistry registry = mock(ToolRegistry.class);
+    workerRegistry = registry;
     ContextStore contextStore = mock(ContextStore.class);
     Metrics metrics = mock(Metrics.class);
     RunCostTracker costTracker = mock(RunCostTracker.class);
@@ -171,6 +173,125 @@ class WorkerAgentToolDispatchTest {
         .temperature(0.0)
         .maxTokensPerCall(4096)
         .build();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(
+      value = com.navneet.executespec.engine.CodeChangeMode.class,
+      names = {"BUILD", "PATCH"})
+  void scriptedWorkerMustProduceExecutableBytes(
+      com.navneet.executespec.engine.CodeChangeMode mode,
+      @org.junit.jupiter.api.io.TempDir Path workspace)
+      throws Exception {
+    workspace = workspace.toRealPath();
+    var file = workspace.resolve("src/Fixture.java");
+    var original = "public class Fixture { public static int sum(int x,int y){ return x-y; } }";
+    var expected = original.replace("x-y", "x+y");
+    var reads = new com.navneet.executespec.tool.ReadFileStateStore();
+    var sandbox = new com.navneet.executespec.tool.FileSandboxPolicy();
+    var scanner = new com.navneet.executespec.security.CodeAbuseScanner();
+    var secrets = new com.navneet.executespec.security.GeneratedSecretScanner();
+    var events = mock(SseBroadcaster.class);
+    var args = new ObjectMapper().createObjectNode().put("path", "src/Fixture.java");
+    var context = new ExecutionContext("qualification-" + mode, "T1", workspace);
+    Tool mutation;
+    if (mode == com.navneet.executespec.engine.CodeChangeMode.PATCH) {
+      java.nio.file.Files.createDirectories(file.getParent());
+      java.nio.file.Files.writeString(file, original);
+      reads.recordReadFromDisk(context.runId(), file);
+      args.putArray("edits").addObject().put("oldStr", "return x-y;").put("newStr", "return x+y;");
+      mutation =
+          new com.navneet.executespec.tool.EditFileTool(
+              sandbox, scanner, secrets, events, reads, null);
+    } else {
+      var lease =
+          mock(com.navneet.executespec.integration.RunWorkspaceAuthorityService.Lease.class);
+      org.mockito.Mockito.when(lease.runId()).thenReturn(context.runId());
+      var lifecycle =
+          mock(com.navneet.executespec.workspacegeneration.WorkspaceGenerationLifecycle.class);
+      var prepared =
+          new com.navneet.executespec.workspacegeneration.WorkspaceGenerationLifecycle.Prepared(
+              UUID.randomUUID(), null, lease);
+      context =
+          context.withWorkspaceGenerationAuthority(
+              new com.navneet.executespec.workspacegeneration.WorkspaceGenerationDispatchAuthority(
+                  context.runId(),
+                  "T1",
+                  prepared,
+                  com.navneet.executespec.workspacegeneration.WorkspaceGenerationDispatchAuthority
+                      .Phase.MUTATION,
+                  lifecycle));
+      args.put("content", expected);
+      mutation =
+          new com.navneet.executespec.tool.WriteFileTool(
+              sandbox, scanner, secrets, events, reads, null);
+    }
+    java.nio.file.Files.writeString(workspace.resolve("baseline.txt"), "unchanged");
+    fixtureGit(workspace, "init", "-q");
+    fixtureGit(workspace, "add", ".");
+    fixtureGit(
+        workspace,
+        "-c",
+        "user.name=Synthetic",
+        "-c",
+        "user.email=worker@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "synthetic baseline");
+    var transaction = new com.navneet.executespec.integration.CorrectionWorkspaceTransaction();
+    var baseline = transaction.begin(workspace);
+    var worker =
+        newWorker(
+            List.of(
+                responseWithCalls(toolCall(mutation.name(), args.toString())),
+                responseWithCalls(toolCall("completeTask", "{}")),
+                responseWithCalls(toolCall("completeTask", "{}"))),
+            null,
+            events);
+    org.mockito.Mockito.when(workerRegistry.find(mutation.name())).thenReturn(mutation);
+    var result =
+        worker.run(req().toBuilder().context(context).changeMode(mode).maxIterations(5).build());
+    assertThat(result.outcome()).isEqualTo(WorkerResult.Outcome.COMPLETED);
+    assertThat(result.toolCallLog()).noneMatch(entry -> entry.contains("-> ERR"));
+    // Only compile our exact synthetic source. The held-out check never enters worker context.
+    assertThat(java.nio.file.Files.readString(file)).isEqualTo(expected);
+    var classes = java.nio.file.Files.createDirectory(workspace.resolve("classes"));
+    assertThat(
+            javax.tools.ToolProvider.getSystemJavaCompiler()
+                .run(null, null, null, "-proc:none", "-d", classes.toString(), file.toString()))
+        .isZero();
+    try (var loader =
+        new java.net.URLClassLoader(new java.net.URL[] {classes.toUri().toURL()}, null)) {
+      var sum = loader.loadClass("Fixture").getMethod("sum", int.class, int.class);
+      assertThat(sum.invoke(null, -9, 4)).isEqualTo(-5);
+      assertThat(sum.invoke(null, 12, 0)).isEqualTo(12);
+    }
+    assertThat(transaction.captureGeneration(workspace)).isNotEqualTo(baseline.generation());
+    transaction.rollback(baseline);
+    assertThat(transaction.captureGeneration(workspace)).isEqualTo(baseline.generation());
+    if (mode == com.navneet.executespec.engine.CodeChangeMode.PATCH)
+      assertThat(java.nio.file.Files.readString(file)).isEqualTo(original);
+    else assertThat(file).doesNotExist();
+    assertThat(classes).doesNotExist();
+  }
+
+  private static void fixtureGit(Path workspace, String... args) throws Exception {
+    var command = new java.util.ArrayList<>(List.of("git", "-c", "core.hooksPath=/dev/null"));
+    command.addAll(List.of(args));
+    var process =
+        new ProcessBuilder(command).directory(workspace.toFile()).redirectErrorStream(true).start();
+    try {
+      assertThat(process.waitFor(20, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+      assertThat(process.exitValue())
+          .as(
+              new String(
+                  process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8))
+          .isZero();
+    } finally {
+      process.destroyForcibly();
+    }
   }
 
   @Test

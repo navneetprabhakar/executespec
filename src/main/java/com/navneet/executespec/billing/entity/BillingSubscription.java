@@ -21,6 +21,11 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class BillingSubscription {
 
+  @jakarta.persistence.Version
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @jakarta.persistence.Column(name = "write_version")
+  private long writeVersion;
+
   @Id
   @GeneratedValue(strategy = GenerationType.UUID)
   private UUID id;

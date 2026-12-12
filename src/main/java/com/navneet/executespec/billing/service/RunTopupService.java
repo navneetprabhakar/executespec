@@ -44,7 +44,7 @@ public class RunTopupService {
   private final AppUserRepository userRepo;
   private final ActivityAuditService auditService;
   private final BillingNotificationService notificationService;
-  private final InvoiceService invoiceService;
+  private final TopupInvoiceQueue invoices;
   private final ManagedAiUsageService managedAiUsageService;
   private final BillingEntityResolver billingEntityResolver;
   private final PaymentGatewayRouter gatewayRouter;
@@ -255,6 +255,7 @@ public class RunTopupService {
             .remaining(0)
             .source("AI_CREDIT_PURCHASE")
             .amountPaidInr(0)
+            .quotedUsdCents(intent.amountUsdCents())
             .grantReason(intent.grantReason())
             .status("PENDING")
             .build();
@@ -304,6 +305,12 @@ public class RunTopupService {
       return topup;
     }
 
+    return creditCapturedOrder(topup, paymentId);
+  }
+
+  RunTopup creditCapturedOrder(RunTopup topup, String paymentId) {
+    String userId = topup.getUserId();
+    String orderId = topup.getGatewayOrderId();
     int activated = topupRepo.markPendingPurchaseCredited(orderId, paymentId, Instant.now());
     if (activated == 0) {
       log.warn("Top-up activation lost race: orderId={}", orderId);
@@ -343,7 +350,7 @@ public class RunTopupService {
     }
 
     // Generate invoice (durable-obligation semantics — RR-113).
-    generateTopupInvoiceOrRecordObligation(topup, paymentId, "RAZORPAY");
+    invoices.enqueue(topup, paymentId, "RAZORPAY", topup.getAmountPaidInr());
 
     log.info(
         "Top-up credited: userId={}, quantity={}, orderId={}",
@@ -351,58 +358,6 @@ public class RunTopupService {
         topup.getQuantity(),
         orderId);
     return topup;
-  }
-
-  /**
-   * Generate the tax invoice for a credited top-up. RR-113 — generation used to be a swallowed
-   * "non-blocking" catch on Razorpay and absent entirely on Stripe, so a completed payment could
-   * end up with no invoice AND no recoverable work item. It must not fail the already-charged
-   * credit, so a failure instead records a durable, queryable obligation ({@code
-   * TOPUP_INVOICE_GENERATION_FAILED}, keyed by top-up + payment id) that ops can act on. Automatic
-   * outbox retry is deferred.
-   */
-  private void generateTopupInvoiceOrRecordObligation(
-      RunTopup topup, String paymentId, String gateway) {
-    try {
-      TopupPackage pkg = resolvePackage(topup);
-      invoiceService.generateTopupInvoice(topup, pkg, paymentId);
-    } catch (Exception e) {
-      log.error(
-          "Invoice generation failed for top-up {} ({}) — recording durable obligation: {}",
-          topup.getId(),
-          gateway,
-          e.getMessage());
-      auditService.record(
-          ActivityAudit.builder()
-              .eventType("TOPUP_INVOICE_GENERATION_FAILED")
-              .entityType("BILLING")
-              .entityId(topup.getId().toString())
-              .actorId(topup.getUserId())
-              .orgId(topup.getOrgId())
-              .newValue(
-                  auditJson(
-                      Map.of(
-                          "topupId", topup.getId().toString(),
-                          "paymentId", paymentId == null ? "" : paymentId,
-                          "gateway", gateway,
-                          "quantity", topup.getQuantity(),
-                          "error", e.getClass().getSimpleName())))
-              .build());
-    }
-  }
-
-  /** Resolve the purchased package from the {@code pkg:<uuid>} grant-reason marker, if present. */
-  private TopupPackage resolvePackage(RunTopup topup) {
-    if (topup.getGrantReason() == null || !topup.getGrantReason().startsWith("pkg:")) {
-      return null;
-    }
-    try {
-      return packageRepo
-          .findById(UUID.fromString(topup.getGrantReason().substring(4)))
-          .orElse(null);
-    } catch (Exception ignored) {
-      return null;
-    }
   }
 
   /**
@@ -418,7 +373,8 @@ public class RunTopupService {
    * <p>The status flip is now a single conditional UPDATE keyed by top-up id. Exactly one caller
    * can win it; every loser returns the already-credited row without granting anything.
    */
-  public RunTopup creditStripeTopup(String topupId, String sessionId, String paymentId) {
+  public RunTopup creditStripeTopup(
+      String topupId, String sessionId, String paymentId, long amount, String currency) {
     UUID id = UUID.fromString(topupId);
     RunTopup topup =
         topupRepo
@@ -430,6 +386,16 @@ public class RunTopupService {
       return topup;
     }
 
+    if (sessionId == null
+        || sessionId.isBlank()
+        || !sessionId.equals(topup.getGatewayOrderId())
+        || paymentId == null
+        || paymentId.isBlank()
+        || !"usd".equalsIgnoreCase(currency)
+        || amount <= 0
+        || !Long.valueOf(amount).equals(topup.getQuotedUsdCents())) {
+      throw new BillingException("Stripe settlement does not match the pending quote");
+    }
     int claimed = topupRepo.claimPendingStripeTopup(id, sessionId, paymentId, Instant.now());
     if (claimed == 0) {
       // A concurrent delivery of the same Stripe event won the claim and has already granted
@@ -464,7 +430,7 @@ public class RunTopupService {
             .build());
 
     // Generate invoice (RR-113 — the Stripe credit path previously generated no invoice at all).
-    generateTopupInvoiceOrRecordObligation(topup, paymentId, "STRIPE");
+    invoices.enqueue(topup, paymentId, "STRIPE", amount);
     return topup;
   }
 

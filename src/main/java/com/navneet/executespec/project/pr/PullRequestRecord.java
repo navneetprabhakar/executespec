@@ -54,6 +54,11 @@ public class PullRequestRecord {
 
   @Id @Builder.Default private UUID id = UUID.randomUUID();
 
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @jakarta.persistence.Version
+  @Column(name = "projection_version", nullable = false)
+  private Long projectionVersion;
+
   /**
    * Pipeline-run id when this PR is tied to a single V2 run; null for system PRs (BOOTSTRAP /
    * ARCHITECTURE / CONTRACT / CHAT_TOOL). V169 made the column nullable so non-run PR sources can
@@ -121,7 +126,7 @@ public class PullRequestRecord {
    * CiFailureAutoFixService.MAX_AUTO_FIX_ATTEMPTS} (default 3) so a runaway CI ↔ planner loop
    * cannot burn credits indefinitely.
    */
-  @Column(name = "ci_auto_fix_attempts", nullable = false)
+  @Column(name = "ci_auto_fix_attempts", nullable = false, updatable = false)
   @Builder.Default
   private Integer ciAutoFixAttempts = 0;
 

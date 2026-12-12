@@ -242,7 +242,9 @@ public class SpringHttpSurfaceExtractor {
               "multiple method-level mappings are ambiguous");
         }
         AnnotationExpr mapping = methodMappings.get(0);
-        List<String> methods = methods(root, source.path(), mapping);
+        List<String> methods =
+            SpringHttpMethodCondition.resolve(
+                classMappings, mapping, annotation -> methods(root, source.path(), annotation));
         List<String> methodPaths = mappingPaths(root, source.path(), mapping);
         int line = mapping.getBegin().map(position -> position.line).orElse(1);
         String sourceLocation = relative(root, source.path()) + ":" + line;

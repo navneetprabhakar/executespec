@@ -39,6 +39,9 @@ public class IntegrationEventLog {
   @Column(name = "event_id", nullable = false)
   private String eventId; // webhook delivery ID (idempotency key)
 
+  @Column(name = "run_id")
+  private String runId;
+
   @Column(name = "created_at", nullable = false)
   private Instant createdAt;
 

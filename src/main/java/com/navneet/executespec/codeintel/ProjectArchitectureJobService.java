@@ -1,6 +1,5 @@
 package com.navneet.executespec.codeintel;
 
-import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
@@ -13,7 +12,6 @@ import java.util.UUID;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.navneet.executespec.executioncontext.LlmExecutionBudget;
 import com.navneet.executespec.executioncontext.LlmExecutionContextService;
 import com.navneet.executespec.executioncontext.LlmExecutionOperationCoordinator;
 import com.navneet.executespec.executioncontext.LlmExecutionOperationDescriptor;
@@ -212,7 +210,7 @@ public class ProjectArchitectureJobService {
             job.requestedProvider(),
             job.projectArchitectureModel(),
             job.requestedByUserId(),
-            new LlmExecutionBudget(1_000_000L, 120_000L, 1_120_000L, new BigDecimal("10.00"), 64));
+            job.budgetPolicy().limits());
     try {
       if (!store.bindPrepared(
           lease,

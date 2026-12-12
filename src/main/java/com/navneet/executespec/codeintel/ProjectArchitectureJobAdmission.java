@@ -52,7 +52,15 @@ class ProjectArchitectureJobAdmission {
     }
     Project project = requireProject(projectId);
     String model = exactModel.trim();
-    return create(projectId, project, actorUserId, branchOverride, provider, model, model);
+    return create(
+        projectId,
+        project,
+        actorUserId,
+        branchOverride,
+        provider,
+        model,
+        model,
+        ArchitectureBudget.CONFIRMED_V1);
   }
 
   ProjectArchitectureJobStore.Job requestWithProvider(
@@ -81,7 +89,8 @@ class ProjectArchitectureJobAdmission {
         branchOverride,
         projectRoute.getActualProvider(),
         repoRoute.getModel(),
-        projectRoute.getModel());
+        projectRoute.getModel(),
+        ArchitectureBudget.STANDARD_V1);
   }
 
   private ProjectArchitectureJobStore.Job create(
@@ -91,11 +100,13 @@ class ProjectArchitectureJobAdmission {
       String branchOverride,
       LlmProvider provider,
       String repoModel,
-      String projectModel) {
+      String projectModel,
+      ArchitectureBudget budgetPolicy) {
     String branch = normalizeBranch(branchOverride);
     ProjectArchitectureJobStore.Job job =
         store.createOrGet(
             UUID.randomUUID(),
+            budgetPolicy,
             projectId,
             project.getOrgId(),
             actorUserId,
@@ -104,7 +115,8 @@ class ProjectArchitectureJobAdmission {
             repoModel,
             projectModel,
             Duration.ofSeconds(properties.getDeadlineSeconds()));
-    if (!Objects.equals(job.requestedByUserId(), actorUserId)
+    if (job.budgetPolicy() != budgetPolicy
+        || !Objects.equals(job.requestedByUserId(), actorUserId)
         || !Objects.equals(job.requestedBranch(), branch)
         || !job.requestedProvider().equals(provider.name())
         || !job.repoArchitectureModel().equals(repoModel)

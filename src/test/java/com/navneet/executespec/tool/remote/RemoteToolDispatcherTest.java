@@ -56,8 +56,46 @@ class RemoteToolDispatcherTest {
   void setUp() {
     broadcaster = mock(SseBroadcaster.class);
     stateService = mock(LocalHandsStateService.class);
+    when(stateService.settle(any(), any(), any(), any(), any(), any(), any()))
+        .thenAnswer(
+            call ->
+                new LocalHandsStateService.Settlement(
+                    LocalHandsStateService.SettlementStatus.PERSISTED, call.getArgument(6)));
     when(stateService.pending(any())).thenReturn(java.util.List.of());
     dispatcher = new RemoteToolDispatcher(broadcaster, om, stateService, 120_000L);
+  }
+
+  @Test
+  void uncertainRestartDoesNotRedispatch() {
+    dispatcher.register("r1");
+    when(stateService.findRestartedResult(any(), any(), any(), any()))
+        .thenThrow(new IllegalStateException("unavailable"));
+    assertThat(dispatcher.dispatch("r1", "t1", "shell", "{}")).contains("Reconcile");
+    org.mockito.Mockito.verifyNoInteractions(broadcaster);
+  }
+
+  @Test
+  void uncertainSettlementLeavesWaiterForExactRetry() throws Exception {
+    dispatcher.register("r1");
+    when(stateService.settle(any(), any(), any(), any(), any(), any(), any()))
+        .thenReturn(
+            new LocalHandsStateService.Settlement(
+                LocalHandsStateService.SettlementStatus.UNAVAILABLE, null),
+            new LocalHandsStateService.Settlement(
+                LocalHandsStateService.SettlementStatus.ALREADY_RECORDED, "canonical"));
+    doAnswer(
+            call -> {
+              var id =
+                  om.readTree(call.getArgument(1, RunEvent.class).payload()).get("callId").asText();
+              org.assertj.core.api.Assertions.assertThatThrownBy(
+                      () -> dispatcher.complete("r1", id, "{}"))
+                  .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+              dispatcher.complete("r1", id, "{}");
+              return null;
+            })
+        .when(broadcaster)
+        .emit(eq("r1"), any(RunEvent.class));
+    assertThat(dispatcher.dispatch("r1", "t1", "readFile", "{}")).isEqualTo("canonical");
   }
 
   @Test
@@ -170,7 +208,7 @@ class RemoteToolDispatcherTest {
             eq("read"),
             any());
     verify(stateService)
-        .recordCompleted(
+        .settle(
             eq("r1"),
             eq(frame.get("callId").asText()),
             eq("t1"),
@@ -233,7 +271,7 @@ class RemoteToolDispatcherTest {
       assertThat(om.readTree(result.get(2, TimeUnit.SECONDS)).path("content").asText())
           .isEqualTo("first");
       verify(stateService, org.mockito.Mockito.times(1))
-          .recordCompleted(
+          .settle(
               eq("r1"),
               eq(callId[0]),
               eq("t1"),

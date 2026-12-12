@@ -33,9 +33,12 @@ public class GreenfieldBaselinePlanner {
         && !plan.tasks().isEmpty()
         && !plan.tasks().getFirst().id().equals(task.id())) {
       GreenfieldBaselinePlan bootstrap = plan(root, plan.tasks().getFirst(), plan, workspaceOrigin);
+      boolean pythonHttp =
+          bootstrap.kind() == GreenfieldBaselinePlan.Kind.PYTHON
+              && "HTTP_SERVICE".equals(bootstrap.runtimeSurface());
       return new GreenfieldBaselinePlan(
-          GreenfieldBaselinePlan.Kind.EXISTING,
-          "EXISTING_REPOSITORY",
+          pythonHttp ? bootstrap.kind() : GreenfieldBaselinePlan.Kind.EXISTING,
+          pythonHttp ? bootstrap.runtimeSurface() : "EXISTING_REPOSITORY",
           false,
           bootstrap.supported(),
           bootstrap.filesToCreate(),

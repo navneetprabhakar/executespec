@@ -276,3 +276,8 @@ The existing profile-gated, SUPER_ADMIN-only tracking stream now retains its bea
 check for the lifetime of the stream through `SseSubscriptionAccess`. Delivery reloads current
 identity and administrator authority; PAT scope/expiry/revocation remain enforced. The profile
 and method-security gates remain unchanged; this does not enable benchmark features in production.
+
+## Campaign execution
+k-eval sends the durable reservation amount as an enforced cap even in serial campaign mode.
+The configured backend ceiling may tighten it. The Harbor adapter aborts on a rejected stream,
+deadline, duplicate call or missing terminal evidence. No automatic tool replay occurs.

@@ -25,9 +25,10 @@ ES_BASE="${ES_BASE:-http://localhost:8080}"
 ADMIN_ENV="${ADMIN_ENV:-$HOME/swebench-bench/.espec-admin.env}"
 HARBOR="${HARBOR:-$TB_DIR/.venv/bin/harbor}"
 JOB_DIR="$JOBS_DIR/$JOB_NAME"
-# `harbor upload <job-dir> --public` is the known shape; verify with `harbor upload --help`
-# on the box first and override HARBOR_UPLOAD_ARGS if the flags differ for 0.13.1.
-HARBOR_UPLOAD_ARGS="${HARBOR_UPLOAD_ARGS:-upload $JOB_DIR --public}"
+SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[[ "$JOB_NAME" =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ && ! -L "$JOB_DIR" ]] || exit 2
+[[ "${HARBOR_UPLOAD_ARGS:-upload $JOB_DIR --public}" == "upload $JOB_DIR --public" ]] || exit 2
+HARBOR_UPLOAD_ARGS="upload $JOB_DIR --public"
 LEADERBOARD_SLUG="${LEADERBOARD_SLUG:-terminal-bench-2-1}"
 METADATA_FILE="${METADATA_FILE:-}"
 SUBMIT_LEADERBOARD="${SUBMIT_LEADERBOARD:-1}"
@@ -37,13 +38,16 @@ LOG(){ echo "$(date '+%H:%M:%S') [submit-tb] $*"; }
 
 [ -d "$JOB_DIR" ] || { LOG "FATAL: job dir not found: $JOB_DIR"; exit 1; }
 
-# ── auth token for the in-app event API ─────────────────────────────────────
-[ -f "$ADMIN_ENV" ] && . "$ADMIN_ENV"
-ESPEC_ADMIN_EMAIL="${ESPEC_ADMIN_EMAIL:-${ES_ADMIN_EMAIL:-}}"
-ESPEC_ADMIN_PW="${ESPEC_ADMIN_PW:-${ES_ADMIN_PW:-}}"
-TK=$(curl -s -X POST "$ES_BASE/api/auth/login" -H 'Content-Type: application/json' \
-  -d "{\"email\":\"${ESPEC_ADMIN_EMAIL:-}\",\"password\":\"${ESPEC_ADMIN_PW:-}\"}" \
-  | python3 -c "import sys,json;print(json.load(sys.stdin).get('accessToken',''))" 2>/dev/null)
+TK=""
+[[ "$REQUIRE_ATIF" == 1 ]] || { LOG "ATIF validation is mandatory"; exit 2; }
+verify_publication(){
+  local installed
+  [[ "$HARBOR" == */harbor && -x "$HARBOR" && -x "${HARBOR%/harbor}/python" ]] || return 2
+  installed=$("${HARBOR%/harbor}/python" -I -c 'from importlib.metadata import version; print(version("harbor"))') || return 2
+  TB_FROZEN_CONFIG="$TB_DIR/es-tb-official-${JOB_NAME}.yaml" \
+    TB_INSTALLED_HARBOR="$installed" python3 "$SCRIPTS/official_profile.py" publish-check --job-dir "$JOB_DIR"
+}
+verify_publication || exit 2
 
 # ── resolve the benchmark_run id (for the dashboard event) ───────────────────
 RUN_ID="${RUN_ID:-}"
@@ -155,7 +159,7 @@ PY
     RC=$?
     [ "$RC" -eq 0 ] || { post_event '{"type":"SUBMISSION_FAILED","message":"ATIF schema validation failed — see submit log"}'; exit "$RC"; }
   else
-    LOG "ATIF schema validation skipped (Harbor venv python not found at $HARBOR_PY)"
+    LOG "ATIF validator unavailable"; exit 2
   fi
 else
   LOG "ATIF preflight skipped (REQUIRE_ATIF=0)"
@@ -168,20 +172,28 @@ if [ "$SUBMIT_LEADERBOARD" = "1" ] && [ -z "$METADATA_FILE" ]; then
 fi
 [ -z "$METADATA_FILE" ] || [ -f "$METADATA_FILE" ] || { LOG "FATAL: metadata file not found: $METADATA_FILE"; exit 1; }
 
-# ── 2. mark SUBMITTING on the dashboard ─────────────────────────────────────
-post_event '{"type":"SUBMISSION_STARTED","message":"harbor upload --public + leaderboard submit"}'
-
 if [ "${DRY_RUN:-}" = "1" ]; then
   LOG "DRY_RUN — would run: $HARBOR $HARBOR_UPLOAD_ARGS"
   [ "$SUBMIT_LEADERBOARD" = "1" ] && LOG "DRY_RUN — would run: $HARBOR leaderboard submit -l $LEADERBOARD_SLUG -j <uploaded-job-id> -m $METADATA_FILE"
   exit 0
 fi
 
+# ── auth token for the in-app event API ─────────────────────────────────────
+[ -f "$ADMIN_ENV" ] && . "$ADMIN_ENV"
+ESPEC_ADMIN_EMAIL="${ESPEC_ADMIN_EMAIL:-${ES_ADMIN_EMAIL:-}}"
+ESPEC_ADMIN_PW="${ESPEC_ADMIN_PW:-${ES_ADMIN_PW:-}}"
+TK=$(curl -s -X POST "$ES_BASE/api/auth/login" -H 'Content-Type: application/json' \
+  -d "{\"email\":\"${ESPEC_ADMIN_EMAIL:-}\",\"password\":\"${ESPEC_ADMIN_PW:-}\"}" \
+  | python3 -c "import sys,json;print(json.load(sys.stdin).get('accessToken',''))" 2>/dev/null)
+
+# ── 2. mark SUBMITTING on the dashboard ─────────────────────────────────────
+post_event '{"type":"SUBMISSION_STARTED","message":"harbor upload --public + leaderboard submit"}'
+
 # ── 3. public Harbor upload ─────────────────────────────────────────────────
 LOG "uploading: $HARBOR $HARBOR_UPLOAD_ARGS"
 OUT="$JOBS_DIR/${JOB_NAME}-submit.log"
-# shellcheck disable=SC2086
-"$HARBOR" $HARBOR_UPLOAD_ARGS 2>&1 | tee "$OUT"
+verify_publication || exit 2
+"$HARBOR" upload "$JOB_DIR" --public 2>&1 | tee "$OUT"
 RC=${PIPESTATUS[0]}
 
 # ── 4. reflect/upload or submit the result ──────────────────────────────────

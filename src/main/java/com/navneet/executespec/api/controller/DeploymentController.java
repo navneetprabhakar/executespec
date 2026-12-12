@@ -392,7 +392,9 @@ public class DeploymentController {
     guard.requireRunWriteAccess(d.getRunId(), userDetails);
 
     try {
-      deployEngine.rollback(id, userDetails.getUser().getId());
+      // Run write authorization above permits collaborators; cloud identity stays with the
+      // deployment.
+      deployEngine.rollback(id, d.getUserId());
       return ResponseEntity.ok().build();
     } catch (IllegalStateException e) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());
@@ -419,7 +421,8 @@ public class DeploymentController {
     guard.requireRunWriteAccess(d.getRunId(), userDetails);
 
     try {
-      deployEngine.destroy(id, userDetails.getUser().getId());
+      // Use the recorded owner after authorizing the actor, never the actor's unrelated default.
+      deployEngine.destroy(id, d.getUserId());
       return ResponseEntity.noContent().build();
     } catch (IllegalStateException e) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());

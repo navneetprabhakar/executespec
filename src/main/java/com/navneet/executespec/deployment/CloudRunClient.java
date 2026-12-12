@@ -426,6 +426,11 @@ public class CloudRunClient {
     log.info("Rolled back {} to revision {}", serviceName, revisionName);
   }
 
+  public java.util.Optional<String> servingRevision(String name)
+      throws IOException, InterruptedException {
+    return inventory.servingRevision(name);
+  }
+
   /** Delete a Cloud Run service entirely (TTL cleanup). */
   public void deleteService(String serviceName) throws IOException, InterruptedException {
     exec(

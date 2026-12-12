@@ -23,7 +23,36 @@ public class ReservedPipelineRunStore {
   private final EntityManager entityManager;
   private final ThreadLocal<String> reservedRunId = new ThreadLocal<>();
 
+  private final ThreadLocal<Boolean> inbound = new ThreadLocal<>();
+
+  public <T> T withInboundRun(String id, Runnable link, Supplier<T> submit) {
+    if (hasReservation()) throw new IllegalStateException("Nested run reservation");
+    inbound.set(true);
+    try {
+      return withLinkedRun(id, link, submit);
+    } finally {
+      inbound.remove();
+    }
+  }
+
+  private final ThreadLocal<Runnable> onInsert = new ThreadLocal<>();
+
+  // Link the inbound delivery in the same transaction as the reserved run, before dispatch.
+  public <T> T withLinkedRun(String id, Runnable link, Supplier<T> submit) {
+    if (hasReservation()) throw new IllegalStateException("Nested run reservation");
+    onInsert.set(java.util.Objects.requireNonNull(link));
+    try {
+      return scoped(id, submit);
+    } finally {
+      onInsert.remove();
+    }
+  }
+
   public PipelineRun withReservedRunId(String runId, Supplier<PipelineRun> submission) {
+    return scoped(runId, submission);
+  }
+
+  private <T> T scoped(String runId, Supplier<T> submission) {
     validateReservation(runId, submission);
     if (reservedRunId.get() != null) {
       throw new IllegalStateException("nested reserved run submission is not allowed");
@@ -47,8 +76,15 @@ public class ReservedPipelineRunStore {
 
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   public PipelineRun insert(PipelineRun run) {
+    if (Boolean.TRUE.equals(inbound.get())) run.setExecutingInstance(InboundRunDispatch.PENDING);
     entityManager.persist(run);
     entityManager.flush();
+    if (onInsert.get() != null) {
+      if (!run.getRunId().equals(reservedRunId.get()))
+        throw new IllegalStateException("Run identity changed");
+      onInsert.get().run();
+      entityManager.flush();
+    }
     return run;
   }
 
@@ -75,7 +111,7 @@ public class ReservedPipelineRunStore {
         : reservedRunId;
   }
 
-  private static void validateReservation(String runId, Supplier<PipelineRun> submission) {
+  private static void validateReservation(String runId, Supplier<?> submission) {
     if (runId == null || runId.isBlank()) throw new IllegalArgumentException("runId is required");
     try {
       UUID.fromString(runId);

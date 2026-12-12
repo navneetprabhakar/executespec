@@ -86,21 +86,58 @@ public class AccountingService {
 
   @Transactional(readOnly = true)
   public RevenueMetrics getRevenueMetrics(LocalDate from, LocalDate to) {
-    Long collections = entryRepo.sumByAccountAndType("BANK", "DEBIT", from, to);
-    Long revenue = entryRepo.sumByAccountAndType("REVENUE", "CREDIT", from, to);
-    Long tax = entryRepo.sumByAccountAndType("GST_OUTPUT", "CREDIT", from, to);
-
-    long c = collections != null ? collections : 0;
-    long r = revenue != null ? revenue : 0;
-    long t = tax != null ? tax : 0;
+    long c = net("BANK", "DEBIT", from, to);
+    long r = net("REVENUE", "CREDIT", from, to);
+    long t = net("GST_OUTPUT", "CREDIT", from, to);
 
     // MRR = subscription revenue this month (approximation)
     LocalDate monthStart = LocalDate.now().withDayOfMonth(1);
     LocalDate monthEnd = monthStart.plusMonths(1).minusDays(1);
-    Long monthlyRevenue = entryRepo.sumByAccountAndType("REVENUE", "CREDIT", monthStart, monthEnd);
-    long mrr = monthlyRevenue != null ? monthlyRevenue : 0;
+    long mrr = net("REVENUE", "CREDIT", monthStart, monthEnd);
+    return new RevenueMetrics(c, r, t, mrr, Math.multiplyExact(mrr, 12));
+  }
 
-    return new RevenueMetrics(c, r, t, mrr, mrr * 12);
+  private long net(String account, String positive, LocalDate start, LocalDate end) {
+    Long plus = entryRepo.sumByAccountAndType(account, positive, start, end);
+    Long minus =
+        entryRepo.sumByAccountAndType(
+            account, "CREDIT".equals(positive) ? "DEBIT" : "CREDIT", start, end);
+    return Math.subtractExact(plus == null ? 0L : plus, minus == null ? 0L : minus);
+  }
+
+  // The caller locks the invoice and changes its status in this transaction.
+  @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+  public void reverseForVoid(Invoice invoice) {
+    var entries = entryRepo.findByInvoiceId(invoice.getId());
+    if (entries.isEmpty()) return;
+    var reversed = new ArrayList<AccountingEntry>();
+    var today = LocalDate.now();
+    long balance = 0;
+    for (var entry : entries) {
+      boolean debit =
+          switch (entry.getEntryType()) {
+            case "DEBIT" -> true;
+            case "CREDIT" -> false;
+            default -> throw new IllegalStateException("Unknown journal side");
+          };
+      if (!"INR".equals(entry.getCurrency()) || entry.getAmount() < 0)
+        throw new IllegalStateException("Invoice requires manual reconciliation");
+      balance =
+          Math.addExact(balance, debit ? entry.getAmount() : Math.negateExact(entry.getAmount()));
+      var reversal =
+          buildEntry(
+              "VOID-" + invoice.getId(),
+              entry.getAccount(),
+              debit ? "CREDIT" : "DEBIT",
+              entry.getAmount(),
+              invoice);
+      reversal.setEntryDate(today);
+      reversal.setPeriodStart(today.withDayOfMonth(1));
+      reversal.setPeriodEnd(today);
+      reversed.add(reversal);
+    }
+    if (balance != 0) throw new IllegalStateException("Unbalanced invoice journal");
+    entryRepo.saveAll(reversed);
   }
 
   public record GstSummary(
@@ -124,9 +161,10 @@ public class AccountingService {
       if (inv.getInvoiceDate().isBefore(range[0]) || inv.getInvoiceDate().isAfter(range[1]))
         continue;
 
-      cgst += inv.getCgstAmount();
-      sgst += inv.getSgstAmount();
-      igst += inv.getIgstAmount();
+      int sign = "CREDIT_NOTE".equals(inv.getInvoiceType()) ? -1 : 1;
+      cgst += sign * inv.getCgstAmount();
+      sgst += sign * inv.getSgstAmount();
+      igst += sign * inv.getIgstAmount();
     }
 
     return new GstSummary(cgst, sgst, igst, cgst + sgst + igst, financialYear, quarter);

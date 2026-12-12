@@ -123,6 +123,11 @@ public class PipelineRun {
   @Column(columnDefinition = "TEXT")
   private String reviewJson; // TaskReviewReport JSON
 
+  /** V405: exact advisory re-review invocation; internal lifecycle evidence, not a public field. */
+  @JsonIgnore
+  @Column(name = "review_attempt_id")
+  private java.util.UUID reviewAttemptId;
+
   /**
    * V251 (RL-2026-06-198) — final run-level goal proof derived from the validation report ledger.
    * This is a durable cache for run detail clients; the validation report remains the source of
@@ -590,7 +595,7 @@ public class PipelineRun {
    * Conversation history as a JSON array of {@code {role, content}} objects. Roles: "user" |
    * "assistant". Null until the first message is sent.
    */
-  @Column(name = "chat_history_json", columnDefinition = "TEXT")
+  @Column(name = "chat_history_json", updatable = false, columnDefinition = "TEXT")
   private String chatHistoryJson;
 
   /**
@@ -598,7 +603,7 @@ public class PipelineRun {
    * conversation controller (10 user + 10 assistant).
    */
   @Builder.Default
-  @Column(name = "chat_message_count", columnDefinition = "integer default 0")
+  @Column(name = "chat_message_count", updatable = false, columnDefinition = "integer default 0")
   private int chatMessageCount = 0;
 
   /**

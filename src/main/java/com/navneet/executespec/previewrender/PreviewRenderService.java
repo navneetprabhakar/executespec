@@ -294,7 +294,7 @@ public class PreviewRenderService {
     AtomicBoolean running = new AtomicBoolean(true);
     ConcurrentHashMap<String, PreviewRenderOperationRoot.Active> operations =
         new ConcurrentHashMap<>();
-    Thread renewal = startLeaseRenewal(jobId, owner, running, operations);
+    Thread renewal = startLeaseRenewal(jobId, owner, running, operations, Thread.currentThread());
     Outcome outcome;
     try {
       outcome = renderJob(jobId, runId, route, owner, operations);
@@ -302,7 +302,8 @@ public class PreviewRenderService {
       log.error("preview-render job failed run={} job={}", runId, jobId, e);
       outcome = Outcome.of(PreviewRenderJob.Status.FAILED, "RENDER_JOB_ERROR");
     } finally {
-      running.set(false);
+      boolean lost = !running.getAndSet(false);
+      if (lost) outcome = Outcome.of(PreviewRenderJob.Status.FAILED, "LEASE_LOST");
       renewal.interrupt();
     }
 
@@ -431,10 +432,11 @@ public class PreviewRenderService {
           uncertain = true;
         }
         PreviewRenderOperationRoot.Active active = operations.remove(surface.id());
-        boolean persisted = persistSurface(jobId, runId, surface, result, i);
-        if (persisted && active != null && !uncertain) {
-          operationRoot.complete(active);
-        } else if (active != null) {
+        boolean persisted =
+            !Thread.currentThread().isInterrupted()
+                && persistSurface(
+                    jobId, runId, surface, result, i, owner, uncertain ? null : active);
+        if ((!persisted || uncertain) && active != null) {
           terminateOperation(
               active,
               uncertain ? "PREVIEW_PROVIDER_OUTCOME_UNCERTAIN" : "PREVIEW_BUNDLE_PERSIST_FAILED",
@@ -464,41 +466,49 @@ public class PreviewRenderService {
       UUID jobId,
       String owner,
       AtomicBoolean running,
-      ConcurrentHashMap<String, PreviewRenderOperationRoot.Active> operations) {
+      ConcurrentHashMap<String, PreviewRenderOperationRoot.Active> operations,
+      Thread worker) {
+    var snapshot = ContextSnapshotFactory.builder().build().captureAll();
     return Thread.ofVirtual()
         .name("preview-render-lease-" + jobId)
         .start(
-            () -> {
-              while (running.get()) {
-                try {
-                  Thread.sleep(Duration.ofSeconds(Math.max(5, leaseSeconds / 3)));
-                } catch (InterruptedException e) {
-                  Thread.currentThread().interrupt();
-                  return;
-                }
-                if (!running.get()) {
-                  return;
-                }
-                try {
-                  if (jobRepository.renewLease(
-                          jobId, owner, Instant.now().plusSeconds(leaseSeconds))
-                      == 0) {
-                    log.warn("preview-render lease no longer held job={}", jobId);
-                    return;
-                  }
-                  if (operationRoot != null) {
-                    for (var operation : operations.values()) {
-                      if (!operationRoot.heartbeat(operation, Duration.ofSeconds(leaseSeconds))) {
-                        log.warn("preview-render operation lease no longer held job={}", jobId);
+            snapshot.wrap(
+                () -> {
+                  while (running.get()) {
+                    try {
+                      Thread.sleep(Duration.ofSeconds(Math.max(5, leaseSeconds / 3)));
+                    } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                      return;
+                    }
+                    if (!running.get()) {
+                      return;
+                    }
+                    try {
+                      if (jobRepository.renewLease(
+                              jobId, owner, Instant.now().plusSeconds(leaseSeconds))
+                          == 0) {
+                        log.warn("preview-render lease no longer held job={}", jobId);
+                        if (running.compareAndSet(true, false)) worker.interrupt();
                         return;
                       }
+                      if (operationRoot != null) {
+                        for (var operation : operations.values()) {
+                          if (!operationRoot.heartbeat(
+                              operation, Duration.ofSeconds(leaseSeconds))) {
+                            log.warn("preview-render operation lease no longer held job={}", jobId);
+                            if (running.compareAndSet(true, false)) worker.interrupt();
+                            return;
+                          }
+                        }
+                      }
+                    } catch (RuntimeException e) {
+                      log.warn("preview-render lease renewal failed job={}", jobId, e);
+                      if (running.compareAndSet(true, false)) worker.interrupt();
+                      return;
                     }
                   }
-                } catch (RuntimeException e) {
-                  log.warn("preview-render lease renewal failed job={}", jobId, e);
-                }
-              }
-            });
+                }));
   }
 
   /** The exact run-baseline product paths allowed to affect screen discovery. Fails closed. */
@@ -522,28 +532,37 @@ public class PreviewRenderService {
       String runId,
       PreviewSurface surface,
       PreviewRenderAgent.RenderedSurface result,
-      int order) {
+      int order,
+      String owner,
+      PreviewRenderOperationRoot.Active active) {
     try {
-      bundleRepository.save(
-          PreviewRenderBundle.builder()
-              .jobId(jobId)
-              .runId(runId)
-              .surfaceId(surface.id())
-              .sourcePath(surface.path())
-              .displayName(surface.displayName())
-              .renderTarget(surface.target().name())
-              .fidelity(surface.target().fidelity().name())
-              .viewportWidth(surface.target().defaultWidth())
-              .viewportHeight(surface.target().defaultHeight())
-              .status(
-                  result.ok()
-                      ? PreviewRenderBundle.Status.RENDERED.name()
-                      : PreviewRenderBundle.Status.FAILED.name())
-              // Rejected output is never persisted, only its category.
-              .html(result.ok() ? result.html() : null)
-              .failureReason(result.failureReason())
-              .displayOrder(order)
-              .build());
+      if (result.ok() && active == null && operationRoot != null) return false;
+      jobRepository.underLease(
+          jobId,
+          owner,
+          () -> {
+            bundleRepository.save(
+                PreviewRenderBundle.builder()
+                    .jobId(jobId)
+                    .runId(runId)
+                    .surfaceId(surface.id())
+                    .sourcePath(surface.path())
+                    .displayName(surface.displayName())
+                    .renderTarget(surface.target().name())
+                    .fidelity(surface.target().fidelity().name())
+                    .viewportWidth(surface.target().defaultWidth())
+                    .viewportHeight(surface.target().defaultHeight())
+                    .status(
+                        result.ok()
+                            ? PreviewRenderBundle.Status.RENDERED.name()
+                            : PreviewRenderBundle.Status.FAILED.name())
+                    // Rejected output is never persisted, only its category.
+                    .html(result.ok() ? result.html() : null)
+                    .failureReason(result.failureReason())
+                    .displayOrder(order)
+                    .build());
+            if (active != null) operationRoot.complete(active);
+          });
       return true;
     } catch (RuntimeException e) {
       log.warn("preview-render could not persist surface={} run={}", surface.id(), runId, e);

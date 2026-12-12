@@ -61,7 +61,7 @@ final class PlanSafetyTaskPhase4 {
           && (!PlanSafetyMigrationSupport.requiresConsolidatedMigration(policy.plan())
               || PlanSafetyMigrationSupport.isConsolidatedMigrationOwner(
                   patch.task, policy.plan()))) {
-        String migrationPath = idempotencyMigrationPath(policy.plan().tasks());
+        String migrationPath = idempotencyMigrationPath(policy.plan().tasks(), policy.workspace());
         if (!patch.touchesFiles.contains(migrationPath)) {
           patch.touchesFiles.add(migrationPath);
           patch.applied++;
@@ -415,7 +415,8 @@ final class PlanSafetyTaskPhase4 {
         patch.applied++;
         patch.summaries.add(patch.task.id() + " owns the canonical root test script");
       }
-      String rootBuildNormalized = rewriteRootBuildExecution(patch.description);
+      var rootContract = RootBuildContract.from(policy.requirements());
+      String rootBuildNormalized = rewriteRootBuildExecution(patch.description, rootContract);
       if (!Objects.equals(patch.description, rootBuildNormalized)) {
         patch.description = rootBuildNormalized;
         patch.applied++;
@@ -423,10 +424,9 @@ final class PlanSafetyTaskPhase4 {
       }
       if (!safe(patch.description).contains("build.sh")) {
         patch.description =
-            "Create executable root `build.sh`: run Python 3.12 compile/import checks"
-                + " for backend/app, then run `npm --prefix frontend run build`. It must use"
-                + " already-installed dependencies and must not run tests or package installers."
-                + "\n\n"
+            "Create executable root build.sh. "
+                + rootContract.build()
+                + " Keep tests and installers separate.\n\n"
                 + safe(patch.description);
         patch.applied++;
         patch.summaries.add(
@@ -435,20 +435,17 @@ final class PlanSafetyTaskPhase4 {
       patch.applied +=
           addConstraint(
               patch.constraints,
-              "The root ./build.sh must compile/import-check the Python 3.12 backend and run the"
-                  + " React production build via npm --prefix frontend run build, using only"
-                  + " already-installed dependencies; ./run_tests.sh separately runs backend"
-                  + " pytest, real-HTTP acceptance, frontend Vitest, and required browser E2E"
-                  + " suites exactly once.",
+              rootContract.build() + " " + rootContract.verification(),
               patch.task.id(),
               "full-stack root build and test orchestration",
               patch.summaries);
       if (containsAny(policy.requirements(), "black-box", "black box", "acceptance")) {
         String onceOnly =
             "RUN TESTS ONCE (binding): ./run_tests.sh must not run a black-box acceptance module"
-                + " inside a broad backend pytest selection and then invoke it again separately;"
-                + " either exclude it from the broad selection or run the complete backend suite"
-                + " once. Invoke frontend tests only through declared package.json scripts.";
+                + " inside a broad backend test selection and then invoke it again separately."
+                + (rootContract.packageScripts()
+                    ? " Invoke frontend tests only through declared package.json scripts."
+                    : "");
         if (!patch.description.contains(onceOnly)) {
           patch.description = patch.description + "\n\n" + onceOnly;
           patch.applied++;

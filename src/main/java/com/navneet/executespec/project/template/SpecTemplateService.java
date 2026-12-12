@@ -7,7 +7,8 @@ import java.util.UUID;
 
 import com.navneet.executespec.auth.entity.AppUser;
 import com.navneet.executespec.auth.entity.Project;
-import com.navneet.executespec.auth.repository.ProjectRepository;
+import com.navneet.executespec.auth.security.AppUserDetails;
+import com.navneet.executespec.project.security.ProjectAccessGuard;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -27,7 +28,7 @@ import lombok.extern.slf4j.Slf4j;
 public class SpecTemplateService {
 
   private final ProjectSpecTemplateRepository repo;
-  private final ProjectRepository projectRepo;
+  private final ProjectAccessGuard projectAccessGuard;
 
   public record CreateRequest(String name, String description, String requirementTemplate) {}
 
@@ -52,8 +53,8 @@ public class SpecTemplateService {
   }
 
   /** Project-scoped list; auto-includes any org templates the project belongs to. */
-  public List<TemplateDto> listForProject(String projectId, AppUser caller) {
-    Project project = requireProjectAccess(projectId, caller);
+  public List<TemplateDto> listForProject(String projectId, AppUserDetails caller) {
+    Project project = projectAccessGuard.assertCanRead(projectId, caller);
     List<TemplateDto> out = new ArrayList<>();
     repo.findByOwnerTypeAndOwnerIdAndDeletedAtIsNullOrderByCreatedAtDesc(
             ProjectSpecTemplate.OwnerType.PROJECT, projectId)
@@ -67,8 +68,8 @@ public class SpecTemplateService {
   }
 
   @Transactional
-  public TemplateDto createForProject(String projectId, AppUser caller, CreateRequest req) {
-    requireProjectAccess(projectId, caller);
+  public TemplateDto createForProject(String projectId, AppUserDetails caller, CreateRequest req) {
+    projectAccessGuard.assertCanWrite(projectId, caller);
     validate(req);
     ProjectSpecTemplate t =
         ProjectSpecTemplate.builder()
@@ -77,7 +78,7 @@ public class SpecTemplateService {
             .name(req.name().trim())
             .description(req.description() == null ? null : req.description().trim())
             .requirementTemplate(req.requirementTemplate())
-            .createdBy(caller.getId())
+            .createdBy(caller.getUser().getId())
             .build();
     return TemplateDto.from(repo.save(t));
   }
@@ -102,15 +103,19 @@ public class SpecTemplateService {
   }
 
   @Transactional
-  public void delete(String templateId, AppUser caller) {
+  public void delete(String projectId, String templateId, AppUserDetails caller) {
+    Project project = projectAccessGuard.assertCanWrite(projectId, caller);
     ProjectSpecTemplate t =
         repo.findById(UUID.fromString(templateId))
             .orElseThrow(
                 () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Template not found"));
     // Authorization: PROJECT-scoped → project access. ORG-scoped → org match.
     if (t.getOwnerType() == ProjectSpecTemplate.OwnerType.PROJECT) {
-      requireProjectAccess(t.getOwnerId(), caller);
-    } else if (!t.getOwnerId().equals(caller.getOrgId())) {
+      if (!projectId.equals(t.getOwnerId())) {
+        throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Template not found");
+      }
+    } else if (!t.getOwnerId().equals(project.getOrgId())
+        || !t.getOwnerId().equals(caller.getUser().getOrgId())) {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Cannot delete this template");
     }
     t.setDeletedAt(Instant.now());
@@ -127,20 +132,5 @@ public class SpecTemplateService {
     if (req.name().length() > 255) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "name too long (max 255)");
     }
-  }
-
-  private Project requireProjectAccess(String projectId, AppUser caller) {
-    Project project =
-        projectRepo
-            .findById(projectId)
-            .orElseThrow(
-                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Project not found"));
-    // Same access model as other project-scoped controllers: caller's org
-    // must match the project's org. Per-user PROJECT_DEVELOPER scoping is
-    // enforced upstream by the security filter; here we trust the principal.
-    if (project.getOrgId() != null && !project.getOrgId().equals(caller.getOrgId())) {
-      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Project not visible to caller");
-    }
-    return project;
   }
 }

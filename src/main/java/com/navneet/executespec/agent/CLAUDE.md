@@ -431,3 +431,33 @@ body is closed on exit, including late acquisition; tracing context is captured 
 Synthetic regressions verify immediate 503 preservation, empty completion, and task/body shutdown
 before/after a first chunk. Live socket cancellation and provider accounting after disconnect are
 not proven. Streaming remains default OFF; no activation, provider spend or migration change.
+
+## Final plan admission
+PlannerOutputUtils retains all parsed tasks. PlannerTaskCapPolicy owns the bounded coarsening
+retry. AdmittedPlanFactory checks the last candidate again after all repairs for size plus
+scope or skeleton ownership. Explicit source routes take precedence over heuristic aliases.
+
+
+RootBuildContract keeps root tasks aligned with explicit stack requirements.
+OrderStatusContract supplies the persisted lifecycle status during aggregate correction.
+RunPlanningCoordinator passes the workspace to TaskExecutionBriefCompiler for initial and repaired
+candidates. AlembicRevisionInventory rejects colliding numeric revisions and existing file targets.
+This checks filenames, not the entire Alembic dependency graph.
+
+### Repository migration allocation
+
+The planning coordinator and coherence passes supply the execution workspace to safety
+enrichment and final normalization. Generated numeric Alembic revisions consult that directory
+before assignment. Explicit revisions must still pass the final history check. The inventory
+checks filenames and occupied numeric prefixes. It cannot infer Alembic graph ancestry.
+
+### Action route reconciliation
+
+When both literals name actions, typed-client and general action matching compare their
+canonical parent paths. Path parameters may have different names. Different nested parents
+remain distinct. The existing copied collection-route correction and top-level typed noun
+aliases are unchanged. This is a narrow check and does not establish payload equivalence.
+
+### Plan revisions
+
+Use package-private PlanRevisionFactory for normalization that replaces tasks, descriptions, touched files or hard constraints. Its toBuilder copies preserve unrelated evidence. Extend PlanRevisionFactoryTest when adding a revision shape.

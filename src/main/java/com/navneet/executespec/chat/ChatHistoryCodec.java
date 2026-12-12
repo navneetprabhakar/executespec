@@ -42,8 +42,7 @@ final class ChatHistoryCodec {
     try {
       return mapper.readValue(json, new TypeReference<>() {});
     } catch (Exception e) {
-      log.warn("ChatService failed to parse chat history — starting fresh: {}", e.getMessage());
-      return new ArrayList<>();
+      throw new IllegalStateException("Stored chat history is unreadable", e);
     }
   }
 
@@ -51,8 +50,7 @@ final class ChatHistoryCodec {
     try {
       return mapper.writeValueAsString(history);
     } catch (Exception e) {
-      log.warn("ChatService failed to serialize chat history: {}", e.getMessage());
-      return "[]";
+      throw new IllegalStateException("Could not serialize chat history", e);
     }
   }
 }

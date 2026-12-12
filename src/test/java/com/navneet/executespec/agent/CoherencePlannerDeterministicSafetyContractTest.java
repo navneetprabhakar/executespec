@@ -2730,6 +2730,61 @@ class CoherencePlannerDeterministicSafetyContractTest {
         && !normalized.contains("does not provide effective");
   }
 
+  @Test
+  void rootBuildDoesNotChooseAStackForAnUnrelatedProject() {
+    var original =
+        Plan.builder()
+            .requirements(
+                List.of(
+                    requirement(
+                        "R1",
+                        "Root build/test orchestration must build the Go backend and Vue frontend"
+                            + " using pnpm.")))
+            .tasks(
+                List.of(
+                    task(
+                        "T1",
+                        "Root verification",
+                        "Keep the Go and Vue build commands.",
+                        List.of("build.sh", "run_tests.sh"))))
+            .build();
+    var result = PlanSafetyContractEnricher.enrich(original).plan().tasks().getFirst();
+    String combined = result.description() + " " + result.hardConstraints();
+    assertThat(combined)
+        .contains("Go and Vue", "repository root")
+        .doesNotContain("Python 3.12", "React", "npm --prefix", "Vitest", "pytest");
+  }
+
+  @Test
+  void aggregateSchemaUsesTheDeclaredOrderLifecycle() {
+    var original =
+        Plan.builder()
+            .requirements(
+                List.of(
+                    requirement(
+                        "R1",
+                        "Orders use DRAFT, RESERVED, COMMITTED, and CANCELLED lifecycle states."),
+                    requirement("R2", "Create an order and reserve an order atomically."),
+                    requirement("R3", "Release/cancel a reservation exactly once."),
+                    requirement("R4", "Persist reservation lines and reservation lifecycle.")))
+            .tasks(
+                List.of(
+                    task(
+                        "T1",
+                        "Order and reservation models",
+                        "Order.status values are DRAFT, RESERVED, COMMITTED, CANCELLED."
+                            + " Reservation.status uses ACTIVE and RELEASED.",
+                        List.of("backend/app/models.py"))))
+            .build();
+    var once = PlanSafetyContractEnricher.enrich(original).plan();
+    var twice = PlanSafetyContractEnricher.enrich(once).plan();
+    assertThat(twice.tasks().getFirst().description())
+        .containsOnlyOnce(
+            "Order persists status (string: DRAFT | RESERVED | COMMITTED | CANCELLED, default"
+                + " DRAFT)")
+        .doesNotContain("default PENDING");
+  }
+
   private static RequirementSpec requirement(String id, String text) {
     return new RequirementSpec(id, text, RequirementSpec.RequirementKind.FUNCTIONAL);
   }

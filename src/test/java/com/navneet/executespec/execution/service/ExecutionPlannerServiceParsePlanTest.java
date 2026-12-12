@@ -15,14 +15,14 @@ class ExecutionPlannerServiceParsePlanTest {
           mock(com.navneet.executespec.agent.LlmRouter.class),
           mock(com.navneet.executespec.router.ModelResolver.class),
           new ObjectMapper(),
-          mock(com.navneet.executespec.execution.repository.ExecutionRunRepository.class),
-          mock(com.navneet.executespec.execution.repository.ExecutionSolutionRepository.class),
           mock(com.navneet.executespec.codeintel.repository.ProjectCodeMapRepository.class),
           mock(com.navneet.executespec.project.repository.ProjectRepoRepository.class),
           mock(com.navneet.executespec.memory.ProjectMemoryProvider.class),
           mock(FileConflictDetector.class),
           mock(com.navneet.executespec.sse.SseBroadcaster.class),
-          mock(ExecutionRunCasUpdater.class));
+          mock(ExecutionLaunchPhaseStore.class),
+          org.mockito.Mockito.mock(ExecutionPlanPublisher.class),
+          org.mockito.Mockito.mock(com.navneet.executespec.agent.PromptAssembler.class));
 
   @Test
   void solutionDependsOnIsConvertedToDependencyEdges() throws Exception {

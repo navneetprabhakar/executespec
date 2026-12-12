@@ -104,14 +104,14 @@ public class CodeIndexStateStore {
   public void reconcile(String projectId, UUID repoId, String currentSourceSha) {
     jdbc.update(
         "UPDATE project_code_index_state SET status='STALE', status_reason='LEASE_EXPIRED',"
-            + " lease_owner=NULL, lease_expires_at=NULL, updated_at=NOW()"
+            + " lease_owner=NULL, lease_expires_at=NULL, updated_at=clock_timestamp()"
             + " WHERE project_id=? AND repo_id=? AND status='INDEXING'"
-            + " AND lease_expires_at IS NOT NULL AND lease_expires_at < NOW()",
+            + " AND lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp()",
         projectId,
         repoId);
     jdbc.update(
         "UPDATE project_code_index_state SET status='STALE',"
-            + " status_reason='SOURCE_REVISION_CHANGED', updated_at=NOW()"
+            + " status_reason='SOURCE_REVISION_CHANGED', updated_at=clock_timestamp()"
             + " WHERE project_id=? AND repo_id=? AND source_sha<>? AND status<>'INDEXING'",
         projectId,
         repoId,
@@ -146,18 +146,19 @@ public class CodeIndexStateStore {
         jdbc.query(
             "INSERT INTO project_code_index_state(project_id, repo_id, source_sha, status,"
                 + " status_reason, lease_owner, lease_token, lease_expires_at, started_at,"
-                + " completed_at, updated_at) VALUES (?, ?, ?, 'INDEXING', NULL, ?, 1, ?, NOW(),"
-                + " NULL, NOW()) ON CONFLICT(project_id, repo_id) DO UPDATE SET"
-                + " source_sha=EXCLUDED.source_sha, status='INDEXING', status_reason=NULL,"
-                + " discovered_files=0, eligible_files=0, indexed_files=0, refreshed_files=0,"
-                + " unchanged_files=0, skipped_files=0, deleted_files=0, failed_files=0,"
-                + " indexed_chunks=0, coverage_percent=0, inventory_truncated=FALSE,"
-                + " lease_owner=EXCLUDED.lease_owner,"
+                + " completed_at, updated_at) VALUES (?, ?, ?, 'INDEXING', NULL, ?, 1, ?,"
+                + " clock_timestamp(), NULL, clock_timestamp()) ON CONFLICT(project_id, repo_id) DO"
+                + " UPDATE SET source_sha=EXCLUDED.source_sha, status='INDEXING',"
+                + " status_reason=NULL, discovered_files=0, eligible_files=0, indexed_files=0,"
+                + " refreshed_files=0, unchanged_files=0, skipped_files=0, deleted_files=0,"
+                + " failed_files=0, indexed_chunks=0, coverage_percent=0,"
+                + " inventory_truncated=FALSE, lease_owner=EXCLUDED.lease_owner,"
                 + " lease_token=project_code_index_state.lease_token+1,"
-                + " lease_expires_at=EXCLUDED.lease_expires_at, started_at=NOW(),"
-                + " completed_at=NULL, updated_at=NOW() WHERE"
+                + " lease_expires_at=EXCLUDED.lease_expires_at, started_at=clock_timestamp(),"
+                + " completed_at=NULL, updated_at=clock_timestamp() WHERE"
                 + " project_code_index_state.lease_expires_at IS NULL OR"
-                + " project_code_index_state.lease_expires_at < NOW() RETURNING lease_token",
+                + " project_code_index_state.lease_expires_at < clock_timestamp() RETURNING"
+                + " lease_token",
             (rs, rowNum) -> rs.getLong(1),
             projectId,
             repoId,
@@ -173,9 +174,9 @@ public class CodeIndexStateStore {
   public boolean renew(Lease lease, Duration duration) {
     Instant expiresAt = Instant.now().plus(duration);
     return jdbc.update(
-            "UPDATE project_code_index_state SET lease_expires_at=?, updated_at=NOW()"
+            "UPDATE project_code_index_state SET lease_expires_at=?, updated_at=clock_timestamp()"
                 + " WHERE project_id=? AND repo_id=? AND status='INDEXING' AND lease_owner=?"
-                + " AND lease_token=? AND lease_expires_at>NOW()",
+                + " AND lease_token=? AND lease_expires_at>clock_timestamp()",
             Timestamp.from(expiresAt),
             lease.projectId(),
             lease.repoId(),
@@ -190,9 +191,10 @@ public class CodeIndexStateStore {
                 + " eligible_files=?, indexed_files=?, refreshed_files=?, unchanged_files=?,"
                 + " skipped_files=?, deleted_files=?, failed_files=?, indexed_chunks=?,"
                 + " coverage_percent=?, inventory_truncated=?, lease_owner=NULL,"
-                + " lease_expires_at=NULL, completed_at=NOW(), updated_at=NOW() WHERE project_id=?"
-                + " AND repo_id=? AND status='INDEXING' AND lease_owner=? AND lease_token=? AND"
-                + " lease_expires_at>NOW()",
+                + " lease_expires_at=NULL, completed_at=clock_timestamp(),"
+                + " updated_at=clock_timestamp() WHERE project_id=? AND repo_id=? AND"
+                + " status='INDEXING' AND lease_owner=? AND lease_token=? AND"
+                + " lease_expires_at>clock_timestamp()",
             result.status().name(),
             boundedReason(result.reason()),
             result.discoveredFiles(),
@@ -216,9 +218,9 @@ public class CodeIndexStateStore {
   public boolean fail(Lease lease, String reason) {
     return jdbc.update(
             "UPDATE project_code_index_state SET status='FAILED', status_reason=?,"
-                + " lease_owner=NULL, lease_expires_at=NULL, completed_at=NOW(), updated_at=NOW()"
-                + " WHERE project_id=? AND repo_id=? AND status='INDEXING' AND lease_owner=? AND"
-                + " lease_token=?",
+                + " lease_owner=NULL, lease_expires_at=NULL, completed_at=clock_timestamp(),"
+                + " updated_at=clock_timestamp() WHERE project_id=? AND repo_id=? AND"
+                + " status='INDEXING' AND lease_owner=? AND lease_token=?",
             boundedReason(reason),
             lease.projectId(),
             lease.repoId(),

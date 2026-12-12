@@ -138,27 +138,39 @@ public class DeploymentGitHubService {
       throw new IOException("GitHub PAT required to push — connect your PAT in Integrations.");
     }
     try {
-      Git git;
-      if (workspacePath.resolve(".git").toFile().exists()) {
-        git = Git.open(workspacePath.toFile());
-        try {
+      try (Git git =
+          workspacePath.resolve(".git").toFile().exists()
+              ? Git.open(workspacePath.toFile())
+              : Git.init().setDirectory(workspacePath.toFile()).call()) {
+        if (git.getRepository().getRemoteNames().contains("origin"))
           git.remoteRemove().setRemoteName("origin").call();
-        } catch (Exception ignored) {
+        git.remoteAdd().setName("origin").setUri(new URIish(repoUrl + ".git")).call();
+        git.add().addFilepattern(".").call();
+        var commit = git.commit().setMessage("[Deploy] Push workspace for deployment").call();
+        String branch = git.getRepository().getFullBranch();
+        if (branch == null || !branch.startsWith("refs/heads/"))
+          throw new IOException("Expected deployment branch");
+        publicationGuard.assertCommitSafe(
+            git.getRepository(), commit.name(), commit.getTree().name());
+        var results =
+            git.push()
+                .setRemote("origin")
+                .setRefSpecs(new org.eclipse.jgit.transport.RefSpec(commit.name() + ":" + branch))
+                .setCredentialsProvider(new UsernamePasswordCredentialsProvider(pat, ""))
+                .call();
+        boolean confirmed = false;
+        for (var result : results) {
+          var update = result.getRemoteUpdate(branch);
+          if (update == null
+              || !commit.equals(update.getNewObjectId())
+              || (update.getStatus() != org.eclipse.jgit.transport.RemoteRefUpdate.Status.OK
+                  && update.getStatus()
+                      != org.eclipse.jgit.transport.RemoteRefUpdate.Status.UP_TO_DATE))
+            throw new IOException("Deployment push not confirmed");
+          confirmed = true;
         }
-      } else {
-        git = Git.init().setDirectory(workspacePath.toFile()).call();
+        if (!confirmed) throw new IOException("No deployment push result");
       }
-
-      git.remoteAdd().setName("origin").setUri(new URIish(repoUrl + ".git")).call();
-
-      git.add().addFilepattern(".").call();
-      git.commit().setMessage("[Deploy] Push workspace for deployment").call();
-      git.push()
-          .setRemote("origin")
-          .setCredentialsProvider(new UsernamePasswordCredentialsProvider(pat, ""))
-          .call();
-      git.close();
-
       log.info("Pushed workspace to {}", repoUrl);
     } catch (Exception e) {
       throw new IOException("Git push failed: " + e.getMessage(), e);

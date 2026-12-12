@@ -279,9 +279,11 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
 
 def _manifest_files(job_dir: Path) -> Iterable[Path]:
     for path in sorted(job_dir.rglob("*")):
-        if not path.is_file() or path.is_symlink():
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise OfficialProfileRefusal(REFUSE_CORRUPT_CHECKSUM, "unsupported job entry")
+        if not path.is_file():
             continue
-        if path.name in _MANIFEST_EXCLUDE:
+        if path.parent == job_dir and path.name in _MANIFEST_EXCLUDE:
             continue
         yield path
 
@@ -451,12 +453,45 @@ def profile_from_env(env: Optional[Dict[str, str]] = None) -> OfficialProfile:
     )
 
 
+def verify_publication_inputs(job_dir: Path, profile: OfficialProfile, installed: str) -> None:
+    """Compare actual trials with an independently supplied, pinned dataset roster."""
+    if installed != profile.frozen_versions["harbor_version"]:
+        raise OfficialProfileRefusal(REFUSE_CORRUPT_CHECKSUM, "Harbor version differs from seal")
+    config = Path(os.environ.get("TB_FROZEN_CONFIG", ""))
+    try:
+        if (not config.is_file() or config.is_symlink() or
+                config.resolve().is_relative_to(job_dir.resolve()) or
+                sha256_file(config) != profile.frozen_versions["config_sha256"]):
+            raise OfficialProfileRefusal(REFUSE_CORRUPT_CHECKSUM, "frozen configuration differs from seal")
+    except OSError as exc:
+        raise OfficialProfileRefusal(REFUSE_CORRUPT_CHECKSUM, "configuration unreadable") from exc
+    path = Path(os.environ.get("TB_ROSTER_FILE", ""))
+    try:
+        raw = path.read_bytes()
+        roster = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        raise OfficialProfileRefusal(REFUSE_CORRUPT_CHECKSUM, "dataset roster unreadable") from exc
+    tasks = roster.get("tasks") if isinstance(roster, dict) else None
+    if (hashlib.sha256(raw).hexdigest() != os.environ.get("TB_ROSTER_SHA256")
+            or path.resolve().is_relative_to(job_dir.resolve())
+            or not isinstance(tasks, list)
+            or not all(isinstance(task, str) and task.strip() == task and task for task in tasks)
+            or len(set(tasks)) != len(tasks)
+            or roster.get("suite") != profile.suite
+            or roster.get("dataset_version") != profile.frozen_versions["dataset_version"]
+            or roster.get("agent_version") != profile.frozen_versions["agent_version"]
+            or roster.get("container_image_digest") != profile.frozen_versions["container_image_digest"]
+            or not re.fullmatch(r"(?:sha256:)?[a-f0-9]{64}", profile.frozen_versions["container_image_digest"])
+            or set(tasks) != {trial.task for trial in collect_trials(job_dir)}):
+        raise OfficialProfileRefusal(REFUSE_CORRUPT_CHECKSUM, "dataset roster mismatch")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover - CLI shim
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "command", choices=["validate-profile", "gate", "seal", "verify"]
+        "command", choices=["validate-profile", "gate", "seal", "verify", "publish-check"]
     )
     parser.add_argument("--job-dir", default="")
     args = parser.parse_args(argv)
@@ -469,6 +504,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # pragma: no cover - CLI
             return 0
 
         job_dir = Path(args.job_dir)
+        if args.command == "publish-check":
+            if not profile.expected_task_count or profile.expected_task_count < 1:
+                raise OfficialProfileRefusal(REFUSE_CORRUPT_CHECKSUM, "expected task count required")
+            assert_submittable(job_dir, profile)
+            verify_publication_inputs(job_dir, profile, os.environ.get("TB_INSTALLED_HARBOR", ""))
+            expected = build_manifest(job_dir, profile)
+            if not (job_dir / MANIFEST_FILENAME).is_file():
+                raise OfficialProfileRefusal(REFUSE_MANIFEST_MISSING, "missing submission manifest")
+            if json.loads((job_dir / MANIFEST_FILENAME).read_text()) != expected:
+                raise OfficialProfileRefusal(REFUSE_CORRUPT_CHECKSUM, "job or profile differs from seal")
+            return 0
         if args.command == "gate":
             summary = assert_submittable(job_dir, profile)
             print(json.dumps(summary, sort_keys=True))

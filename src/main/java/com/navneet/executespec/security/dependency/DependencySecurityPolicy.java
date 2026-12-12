@@ -51,8 +51,8 @@ import lombok.extern.slf4j.Slf4j;
  *       compromised versions as alpha/beta/rc/next/canary. Blocked at HIGH (configurable via {@code
  *       agent.security.deps.allow-prerelease}).
  *   <li><b>Known-CVE deps</b> — managers' built-in {@code audit} subcommand checks installed deps
- *       against the public CVE DB. {@code --audit-level=high} on npm + {@code && <manager> audit}
- *       chained for bun/pnpm/yarn is mandatory at HIGH.
+ *       against advisory data. HIGH requires a separate chained audit for the same manager. This is
+ *       a command grammar check only. It does not attest execution or findings.
  *   <li><b>Registry hijack</b> — adversary points {@code .npmrc} at an attacker-controlled
  *       registry. {@code --registry=<allowed>} pin enforced at HIGH against {@code
  *       agent.security.deps.allowed-registries}.
@@ -204,15 +204,16 @@ public class DependencySecurityPolicy {
     }
 
     if (effective == GuardrailLevel.HIGH) {
-      if (requireAudit && !hasAuditCoverage(fullCommand, inv.tool)) {
+      if (requireAudit
+          && (hasDisabledFlag(inv, "audit")
+              || isFalsy(inv.env().get("NPM_CONFIG_AUDIT"))
+              || !hasAuditCoverage(segment, fullCommand, inv.tool))) {
         return block(
             effective,
             "MISSING_AUDIT",
             "HIGH guardrail requires the install to gate on a vulnerability audit — append "
                 + auditHint(inv.tool)
-                + " to the chained command, OR add "
-                + inlineAuditHint(inv.tool)
-                + " when the manager supports an inline flag. Got: "
+                + " directly after the install. Got: "
                 + segment);
       }
       if (!allowPrerelease && PRERELEASE.matcher(segment).find()) {
@@ -257,6 +258,16 @@ public class DependencySecurityPolicy {
     String tool = tokens[i];
     if (tool.contains("/")) tool = tool.substring(tool.lastIndexOf('/') + 1);
     String verb = i + 1 < tokens.length ? tokens[i + 1] : "";
+    if (verb.startsWith("-")) {
+      // Restrict pre-verb options to recognized install forms. The outer shell policy
+      // remains responsible for the executable and verb allowlist.
+      for (int n = i + 1; n < tokens.length; n++) {
+        if (List.of("ci", "install", "i", "add").contains(tokens[n])) {
+          verb = tokens[n];
+          break;
+        }
+      }
+    }
     // Everything from the manager token onward — the flag surface this policy inspects.
     String args = String.join(" ", java.util.Arrays.copyOfRange(tokens, i, tokens.length));
 
@@ -315,9 +326,30 @@ public class DependencySecurityPolicy {
    * that merely constrain the lockfile ({@code --immutable}, {@code --frozen-lockfile}) do NOT
    * qualify and are handled by {@link #isLockfileMode} instead.
    */
+  private static boolean hasDisabledFlag(InstallInvocation inv, String name) {
+    String flag = "--" + name;
+    String[] parts = inv.args().split(" ");
+    for (int i = 0; i < parts.length; i++) {
+      String arg = stripQuotes(parts[i]);
+      if (arg.equals("--") || arg.equals("--no-" + name) || arg.startsWith("--no-" + name + "="))
+        return true;
+      if (arg.startsWith(flag + "=") && !arg.equals(flag + "=true")) return true;
+      if (arg.equals(flag) && i + 1 < parts.length && isFalsy(stripQuotes(parts[i + 1])))
+        return true;
+    }
+    return false;
+  }
+
+  private static boolean enabledFlag(InstallInvocation inv, String name) {
+    if (hasDisabledFlag(inv, name)) return false;
+    return java.util.Arrays.stream(inv.args().split(" "))
+        .anyMatch(arg -> arg.equals("--" + name) || arg.equals("--" + name + "=true"));
+  }
+
   private static boolean hasIgnoreScripts(InstallInvocation inv) {
     String s = " " + inv.args() + " ";
-    boolean explicitFlag = s.contains(" --ignore-scripts");
+    boolean explicitFlag = enabledFlag(inv, "ignore-scripts");
+    if (hasDisabledFlag(inv, "ignore-scripts")) return false;
     boolean npmConfigEnv = isTruthy(inv.env().get("NPM_CONFIG_IGNORE_SCRIPTS"));
     return switch (inv.tool()) {
       case "npm", "pnpm" -> explicitFlag || npmConfigEnv;
@@ -327,19 +359,18 @@ public class DependencySecurityPolicy {
       case "yarn" ->
           explicitFlag
               || npmConfigEnv
-              || s.contains(" --mode=skip-build")
+              || s.contains(" --mode=skip-build ")
               || isFalsy(inv.env().get("YARN_ENABLE_SCRIPTS"));
       default -> true; // unknown — let allowlist handle it
     };
   }
 
   private static boolean isLockfileMode(String segment, InstallInvocation inv) {
-    String s = " " + inv.args() + " ";
     return switch (inv.tool) {
-      case "npm" -> inv.verb.equals("ci") || s.contains(" --frozen-lockfile");
-      case "bun" -> s.contains(" --frozen-lockfile");
-      case "pnpm" -> s.contains(" --frozen-lockfile");
-      case "yarn" -> s.contains(" --immutable") || s.contains(" --frozen-lockfile");
+      case "npm" -> inv.verb.equals("ci") || enabledFlag(inv, "frozen-lockfile");
+      case "bun" -> enabledFlag(inv, "frozen-lockfile");
+      case "pnpm" -> enabledFlag(inv, "frozen-lockfile");
+      case "yarn" -> enabledFlag(inv, "immutable") || enabledFlag(inv, "frozen-lockfile");
       default -> true;
     };
   }
@@ -415,14 +446,20 @@ public class DependencySecurityPolicy {
     }
   }
 
-  private static boolean hasAuditCoverage(String fullCommand, String tool) {
-    String c = fullCommand == null ? "" : fullCommand.toLowerCase();
+  private static boolean hasAuditCoverage(String segment, String fullCommand, String tool) {
+    if (fullCommand == null) return false;
+    String[] commands = fullCommand.split("&&", -1);
+    if (commands.length != 2 || !commands[0].strip().equals(segment.strip())) return false;
+    String audit = commands[1].strip();
+    String levels = "(?:info|low|moderate|high)";
     return switch (tool) {
-      case "npm" -> c.contains("--audit-level") || c.contains("npm audit");
-      case "bun" -> c.contains("bun audit");
-      case "pnpm" -> c.contains("pnpm audit");
-      case "yarn" -> c.contains("yarn audit") || c.contains("yarn npm audit");
-      default -> true;
+      case "npm", "pnpm" ->
+          audit.matches(tool + "[ \\t]+audit(?:[ \\t]+--audit-level=" + levels + ")?");
+      case "bun" -> audit.matches("bun[ \\t]+audit");
+      case "yarn" ->
+          audit.matches(
+              "yarn[ \\t]+(?:npm[ \\t]+)?audit(?:[ \\t]+--severity[ \\t]+" + levels + ")?");
+      default -> false;
     };
   }
 
@@ -503,13 +540,6 @@ public class DependencySecurityPolicy {
       case "pnpm" -> "`&& pnpm audit --audit-level=high`";
       case "yarn" -> "`&& yarn npm audit --severity high`";
       default -> "an audit step";
-    };
-  }
-
-  private static String inlineAuditHint(String tool) {
-    return switch (tool) {
-      case "npm" -> "`--audit-level=high`";
-      default -> "an inline audit flag (not supported for this tool — use the chained form)";
     };
   }
 

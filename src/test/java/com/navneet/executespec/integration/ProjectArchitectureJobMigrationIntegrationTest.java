@@ -48,6 +48,7 @@ class ProjectArchitectureJobMigrationIntegrationTest {
       seed(jdbc);
       Flyway upgrade = flyway(dataSource, schema, MigrationVersion.fromVersion("353"));
       assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(1);
+      flyway(dataSource, schema, null).migrate();
       ProjectArchitectureJobStore store = new ProjectArchitectureJobStore(jdbc);
 
       var first = create(store, "project-map");
@@ -376,7 +377,7 @@ class ProjectArchitectureJobMigrationIntegrationTest {
                     || lower.equals("pat")
                     || lower.contains("api_key");
               });
-      assertThat(upgrade.migrate().migrationsExecuted).isZero();
+      assertThat(flyway(dataSource, schema, null).migrate().migrationsExecuted).isZero();
     } finally {
       jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
     }
@@ -386,6 +387,7 @@ class ProjectArchitectureJobMigrationIntegrationTest {
       ProjectArchitectureJobStore store, String projectId) {
     return store.createOrGet(
         UUID.randomUUID(),
+        com.navneet.executespec.codeintel.ArchitectureBudget.STANDARD_V1,
         projectId,
         "org-map",
         "user-map",

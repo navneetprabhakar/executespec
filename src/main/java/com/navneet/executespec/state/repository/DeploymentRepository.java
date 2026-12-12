@@ -21,6 +21,9 @@ public interface DeploymentRepository extends JpaRepository<Deployment, String> 
 
   List<Deployment> findByRunIdOrderByCreatedAtDesc(String runId);
 
+  List<Deployment> findByServiceNameAndGcpProjectAndGcpRegion(
+      String name, String project, String region);
+
   List<Deployment> findByStatus(DeployStatus status);
 
   @Query(

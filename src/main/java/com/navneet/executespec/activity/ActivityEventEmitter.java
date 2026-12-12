@@ -113,6 +113,10 @@ public class ActivityEventEmitter {
             summary,
             structuredPayload);
       }
+    } catch (Exception ex) {
+      log.warn("Feed delivery failed for {} ({})", type, ex.getClass().getSimpleName());
+    }
+    try {
       if (type.writesTo(ActivityEventType.Surface.AUDIT)) {
         writeAuditEntry(
             projectId,
@@ -135,7 +139,7 @@ public class ActivityEventEmitter {
     }
   }
 
-  private void writeFeedEntry(
+  void writeFeedEntry(
       UUID projectId,
       ActivityEventType type,
       UUID actorUserId,
@@ -168,7 +172,7 @@ public class ActivityEventEmitter {
 
   // Internal: audit write (dual-surface events only)
 
-  private void writeAuditEntry(
+  void writeAuditEntry(
       UUID projectId,
       ActivityEventType type,
       UUID actorUserId,

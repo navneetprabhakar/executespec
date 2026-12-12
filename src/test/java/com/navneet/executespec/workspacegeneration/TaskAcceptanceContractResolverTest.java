@@ -142,6 +142,40 @@ class TaskAcceptanceContractResolverTest {
   }
 
   @Test
+  void laterPythonHttpTaskKeepsRuntimeProofWithoutBootstrappingAgain() throws Exception {
+    var first =
+        PlannedTask.builder()
+            .id("T1")
+            .title("Create health API")
+            .description("GET /health")
+            .touchesFiles(List.of("main.py"))
+            .requiredArtifacts(List.of("main.py"))
+            .build();
+    var next =
+        first.toBuilder().id("T2").title("Add items").description("Implement POST /items").build();
+    var plan =
+        Plan.builder()
+            .planTitle("API")
+            .runtimeSurface(Plan.RuntimeSurface.HTTP)
+            .projectType("python")
+            .tasks(List.of(first, next))
+            .build();
+    var service = new GreenfieldBaselineService();
+    var bootstrap = service.plan(workspace, first, plan, WorkspaceOrigin.GREENFIELD);
+    service.materialize(workspace, bootstrap);
+    java.nio.file.Files.writeString(workspace.resolve("main.py"), "# synthetic");
+    var later = service.plan(workspace, next, plan, WorkspaceOrigin.GREENFIELD);
+    assertThat(later.greenfield()).isFalse();
+    assertThat(later.filesToCreate()).isEqualTo(bootstrap.filesToCreate());
+    var contract = resolver.resolveFailureFirst(next, plan, 1, workspace, later);
+    assertThat(contract.runtimeSurface()).isEqualTo("HTTP_SERVICE");
+    assertThat(contract.baselineKind()).isEqualTo("PYTHON");
+    assertThat(contract.endpointExpectations()).contains("POST /items");
+    assertThat(contract.requiredProofStrength())
+        .isEqualTo(AcceptanceProofStrength.RUNTIME_CONTRACT);
+  }
+
+  @Test
   void httpContractFreezesOwnedMethodPathsAndRequiresRuntimeProof() {
     PlannedTask task =
         PlannedTask.builder()

@@ -112,7 +112,8 @@ final class PlanSafetyTaskPhase1 {
     String migrationEvidence =
         (safe(patch.description) + "\n" + String.join("\n", patch.constraints))
             .toLowerCase(Locale.ROOT);
-    if (migrationEvidence.contains("forward-only")
+    if (!PlanSafetyMigrationSupport.forwardOnly(policy.plan())
+        && migrationEvidence.contains("forward-only")
         && migrationEvidence.matches("(?s).*downgrade.{0,100}(?:drop|removes?).*")) {
       patch.description = patch.description.replaceAll("(?i)\\bforward-only\\b", "reversible");
       for (int index = 0; index < patch.constraints.size(); index++) {
@@ -166,9 +167,18 @@ final class PlanSafetyTaskPhase1 {
       patch.applied++;
       patch.summaries.add(patch.task.id() + " repaired technical identifier spacing");
     }
+    boolean explicitRoute =
+        extractApiEndpoints(patch.description).stream()
+            .anyMatch(
+                path ->
+                    extractApiEndpoints(policy.requirements())
+                        .contains(path.toLowerCase(Locale.ROOT)));
     patch.endpointNormalized =
-        normalizeApiEndpoints(patch.description, policy.canonicalApiEndpoints());
-    if (policy.requirements().contains("audit")
+        explicitRoute
+            ? patch.description
+            : normalizeApiEndpoints(patch.description, policy.canonicalApiEndpoints());
+    if (!explicitRoute
+        && policy.requirements().contains("audit")
         && containsAny(
             patch.endpointNormalized.toLowerCase(Locale.ROOT), "audit", "history", "timeline")) {
       patch.endpointNormalized =
@@ -180,10 +190,10 @@ final class PlanSafetyTaskPhase1 {
               normalizeAuditHistoryReads(
                   constraint, policy.canonicalApiEndpoints().get(ApiOperation.AUDIT_HISTORY)));
     }
-    if (!isFrontendOnlyTask(patch.task) && planUsesApiBasePath(policy.plan())) {
+    if (!explicitRoute && !isFrontendOnlyTask(patch.task) && planUsesApiBasePath(policy.plan())) {
       patch.endpointNormalized = normalizeBackendApiBasePath(patch.endpointNormalized);
     }
-    if (policy.reservationAggregateRequired()) {
+    if (!explicitRoute && policy.reservationAggregateRequired()) {
       patch.endpointNormalized =
           patch.endpointNormalized.replaceAll(
               "(?i)(POST\\s+`?)/api/reservations/reserve(`?)", "$1/api/reservations$2");
@@ -304,7 +314,7 @@ final class PlanSafetyTaskPhase1 {
         && (!PlanSafetyMigrationSupport.requiresConsolidatedMigration(policy.plan())
             || PlanSafetyMigrationSupport.isConsolidatedMigrationOwner(
                 patch.task, policy.plan()))) {
-      String migrationPath = idempotencyMigrationPath(policy.plan().tasks());
+      String migrationPath = idempotencyMigrationPath(policy.plan().tasks(), policy.workspace());
       if (!patch.touchesFiles.contains(migrationPath)) {
         patch.touchesFiles.add(migrationPath);
         patch.applied++;

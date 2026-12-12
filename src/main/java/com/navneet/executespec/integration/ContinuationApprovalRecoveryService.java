@@ -36,6 +36,7 @@ class ContinuationApprovalRecoveryService {
   private final AgentTaskRepository taskRepository;
   private final PipelineRunRepository runRepository;
   private final ValidationReportRepository validationReportRepository;
+  private final org.springframework.transaction.PlatformTransactionManager transactionManager;
 
   @Value("${execution.continuation.approval-stale-after:PT4H}")
   private Duration approvalStaleAfter;
@@ -74,37 +75,53 @@ class ContinuationApprovalRecoveryService {
             .stream()
             .limit(100)
             .toList();
+    var transaction =
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager);
     for (AgentTask task : queued) {
-      var run = runRepository.findById(task.getRunId()).orElse(null);
-      if (run != null
-          && run.getExecutionHeartbeat() != null
-          && run.getExecutionHeartbeat().isAfter(now.minus(RUN_HEARTBEAT_FRESHNESS))) {
-        continue;
+      try {
+        boolean failed =
+            Boolean.TRUE.equals(
+                transaction.execute(ignored -> failQueued(task, staleBefore, Instant.now())));
+        if (failed)
+          log.error(
+              "Failed stale queued continuation approval run={} task={}; publication evidence"
+                  + " invalidated and a fresh run is required",
+              task.getRunId(),
+              task.getTaskId());
+      } catch (RuntimeException failure) {
+        log.error(
+            "Continuation recovery rolled back for run={} task={}; receipt remains retryable",
+            task.getRunId(),
+            task.getTaskId(),
+            failure);
       }
-      int failed =
-          taskRepository.failStaleQueuedContinuationApproval(
-              task.getTaskId(),
-              task.getContinuationApprovalId(),
-              task.getContinuationApprovalProposalDigest(),
-              staleBefore,
-              now);
-      if (failed != 1) {
-        continue;
-      }
-      validationReportRepository
-          .findByRunId(task.getRunId())
-          .ifPresent(
-              report -> {
-                report.setStatus("STALE");
-                validationReportRepository.save(report);
-              });
-      runRepository.claimTerminalTransitionWithReasons(
-          task.getRunId(), "FAILED", FAILURE_REASON, FAILURE_REASON, now);
-      log.error(
-          "Failed stale queued continuation approval run={} task={}; publication evidence"
-              + " invalidated and a fresh run is required",
-          task.getRunId(),
-          task.getTaskId());
     }
+  }
+
+  private boolean failQueued(AgentTask task, Instant staleBefore, Instant now) {
+    // Every write shares this transaction and the run-first lock used by continuation admission.
+    var run = runRepository.findByIdForTaskContinuation(task.getRunId()).orElse(null);
+    if (run == null
+        || (run.getExecutionHeartbeat() != null
+            && run.getExecutionHeartbeat().isAfter(now.minus(RUN_HEARTBEAT_FRESHNESS))))
+      return false;
+    int failed =
+        taskRepository.failStaleQueuedContinuationApproval(
+            task.getTaskId(),
+            task.getContinuationApprovalId(),
+            task.getContinuationApprovalProposalDigest(),
+            staleBefore,
+            now);
+    if (failed != 1) return false;
+    validationReportRepository
+        .findByRunId(task.getRunId())
+        .ifPresent(
+            report -> {
+              report.setStatus("STALE");
+              validationReportRepository.save(report);
+            });
+    runRepository.claimTerminalTransitionWithReasons(
+        task.getRunId(), "FAILED", FAILURE_REASON, FAILURE_REASON, now);
+    return true;
   }
 }

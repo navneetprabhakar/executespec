@@ -277,7 +277,7 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
 # gcloud, docker — fails with "Failed to exec spawn helper", which fails every
 # run. vfork bypasses jspawnhelper entirely, so a stale-minor JVM keeps working
 # until its next restart. Keep this in lockstep with the env-patch in
-# .github/workflows/deploy.yml so a normal deploy applies it without a reboot.
+# scripts/deploy-local.sh so operator-managed deployment applies it without a reboot.
 JAVA_OPTS="-Xms4g -Xmx12g -XX:+UseG1GC -Djdk.lang.Process.launchMechanism=vfork"
 
 # Preview VM deployment
@@ -337,35 +337,37 @@ log "Systemd service configured"
 
 log "Phase 8: Fetch application JAR"
 
+CURRENT_SHA=""
 if [ -n "$DEPLOY_BUCKET" ]; then
   CURRENT_SHA=$(gsutil cat "gs://${DEPLOY_BUCKET}/CURRENT_SHA" 2>/dev/null || echo "")
   if [ -n "$CURRENT_SHA" ]; then
+    [[ "$CURRENT_SHA" =~ ^[0-9a-f]{40}$ ]] || { log "Invalid release pointer"; exit 1; }
     JAR_PATH="$RELEASES_DIR/app-${CURRENT_SHA}.jar"
-    if [ ! -f "$JAR_PATH" ]; then
-      log "Downloading app-${CURRENT_SHA}.jar from GCS..."
-      if ! gsutil cp "gs://${DEPLOY_BUCKET}/releases/app-${CURRENT_SHA}.jar" "$JAR_PATH" 2>/dev/null; then
-        log "WARN: CURRENT_SHA JAR not found in GCS (pruned?). Falling back to latest available..."
-        LATEST_JAR=$(gsutil ls "gs://${DEPLOY_BUCKET}/releases/app-*.jar" 2>/dev/null | sort | tail -1 || echo "")
-        if [ -n "$LATEST_JAR" ]; then
-          FALLBACK_NAME=$(basename "$LATEST_JAR")
-          JAR_PATH="$RELEASES_DIR/$FALLBACK_NAME"
-          gsutil cp "$LATEST_JAR" "$JAR_PATH"
-          log "Downloaded fallback JAR: $FALLBACK_NAME"
-        else
-          log "ERROR: No JARs available in GCS — waiting for CI/CD deploy"
-          JAR_PATH=""
-        fi
+    JAR_URI="gs://${DEPLOY_BUCKET}/releases/app-${CURRENT_SHA}.jar"
+    EXPECTED_DIGEST=$(gcloud storage objects describe "$JAR_URI" --format='value(metadata.sha256)') || exit 1
+    [[ "$EXPECTED_DIGEST" =~ ^[0-9a-f]{64}$ ]] || { log "Missing release digest"; exit 1; }
+    if ! printf '%s  %s\n' "$EXPECTED_DIGEST" "$JAR_PATH" | sha256sum -c - >/dev/null 2>&1; then
+      candidate=$(mktemp "$RELEASES_DIR/.candidate.XXXXXXXX") || exit 1
+      if ! gsutil cp "$JAR_URI" "$candidate" ||
+         ! printf '%s  %s\n' "$EXPECTED_DIGEST" "$candidate" | sha256sum -c -; then
+        rm -f "$candidate"
+        log "Could not verify selected release"
+        exit 1
       fi
+      chmod 644 "$candidate"
+      mv -f "$candidate" "$JAR_PATH"
     fi
-    if [ -n "$JAR_PATH" ] && [ -f "$JAR_PATH" ]; then
-      ln -sf "$JAR_PATH" "$APP_DIR/app.jar"
-      log "Linked app.jar → $(basename "$JAR_PATH")"
-    fi
+    ln -sfn "$JAR_PATH" "$APP_DIR/app.jar"
   else
     log "No CURRENT_SHA found in GCS — skipping JAR download (first deploy?)"
   fi
 else
   log "No deploy bucket configured — skipping JAR download"
+fi
+
+if [ -z "$CURRENT_SHA" ] && { [ -e "$APP_DIR/app.jar" ] || [ -L "$APP_DIR/app.jar" ]; }; then
+  log "Cannot verify existing application without a release pointer"
+  exit 1
 fi
 
 # ── 8b. Sync design system files from GCS ───────────────────────────────────

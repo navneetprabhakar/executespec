@@ -39,6 +39,7 @@ public class SlackNotificationService {
   private final SlackMessageBuilder messageBuilder;
   private final SlackRateLimiter rateLimiter;
   private final StateStore stateStore;
+  private final SlackInstallStore installs;
   private final TaskExecutor slackExecutor;
 
   public SlackNotificationService(
@@ -50,6 +51,7 @@ public class SlackNotificationService {
       SlackMessageBuilder messageBuilder,
       SlackRateLimiter rateLimiter,
       StateStore stateStore,
+      SlackInstallStore installs,
       @Qualifier("slackNotificationExecutor") TaskExecutor slackExecutor) {
     this.integrationRepo = integrationRepo;
     this.channelRepo = channelRepo;
@@ -60,6 +62,7 @@ public class SlackNotificationService {
     this.rateLimiter = rateLimiter;
     this.stateStore = stateStore;
     this.slackExecutor = slackExecutor;
+    this.installs = installs;
   }
 
   /**
@@ -215,8 +218,7 @@ public class SlackNotificationService {
   private void handleSlackError(String error, OrgSlackIntegration integration, String orgId) {
     if ("token_revoked".equals(error) || "invalid_auth".equals(error)) {
       log.warn("[Slack] Bot token revoked/invalid for org {} — removing integration", orgId);
-      channelRepo.deleteByOrgId(orgId);
-      integrationRepo.delete(integration);
+      installs.invalidate(integration);
     } else if ("channel_not_found".equals(error) || "not_in_channel".equals(error)) {
       log.warn("[Slack] Channel issue for org {}: {}", orgId, error);
     }

@@ -210,8 +210,7 @@ public class ContextAgent {
     if (stripped.startsWith("[")) {
       try {
         String patched = applyPatch(currentDoc != null ? currentDoc : "", stripped, runId);
-        Files.writeString(
-            p, patched, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE);
+        WorkspaceArtifactStore.replace(projectPath, p, patched, 8 * 1024 * 1024);
         log.info("Context Agent: applied JSON patch to CODEBASE_CONTEXT.md for run {}", runId);
         return;
       } catch (Exception e) {
@@ -229,14 +228,15 @@ public class ContextAgent {
             + " sidecar only",
         runId);
     if (currentDoc != null && !Files.exists(p)) {
-      Files.writeString(p, currentDoc, StandardOpenOption.CREATE_NEW);
+      SafeWorkspacePath.requireWithin(projectPath, p);
+      Files.writeString(
+          p, currentDoc, StandardOpenOption.CREATE_NEW, java.nio.file.LinkOption.NOFOLLOW_LINKS);
     }
     Path rejected =
         SafeWorkspacePath.resolveWithin(
             projectPath,
             ".agent-context/CODEBASE_CONTEXT.rejected." + safeRunIdSegment(runId) + ".txt");
-    Files.writeString(
-        rejected, llmResponse, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE);
+    WorkspaceArtifactStore.replace(projectPath, rejected, llmResponse, 8 * 1024 * 1024);
   }
 
   /**
@@ -460,7 +460,13 @@ public class ContextAgent {
     entry.append("**Files changed:** ").append(fileCount).append("\n");
     entry.append("*Auto-updated by Context Agent.*\n");
 
-    Files.writeString(p, entry.toString(), StandardOpenOption.APPEND, StandardOpenOption.CREATE);
+    SafeWorkspacePath.requireWithin(projectPath, p);
+    Files.writeString(
+        p,
+        entry.toString(),
+        StandardOpenOption.APPEND,
+        StandardOpenOption.CREATE,
+        java.nio.file.LinkOption.NOFOLLOW_LINKS);
   }
 
   private boolean hasAnythingChanged(ContextAgentInput input) {

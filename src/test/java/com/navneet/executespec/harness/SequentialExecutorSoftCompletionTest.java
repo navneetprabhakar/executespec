@@ -1896,6 +1896,24 @@ class SequentialExecutorSoftCompletionTest {
             + saveLog);
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void disabledOrZeroContinuationBudgetNeverRedispatchesFailedSmokeInPlace(boolean enabled) {
+    stubTaskRow();
+    when(worker.run(any(WorkerTaskRequest.class), any())).thenReturn(workerCompleted(2));
+    when(buildProjectTool.execute(any(), any()))
+        .thenReturn(new ToolResult.Ok("exit=1\ncompile failed"));
+
+    var executor = newExecutor();
+    ReflectionTestUtils.setField(executor, "continuationActingEnabled", enabled);
+    ReflectionTestUtils.setField(executor, "continuationRerunLimit", enabled ? 0 : 1);
+    var result = executor.execute(req(singleTaskPlan(), true));
+    assertEquals(false, result.perTask().getFirst().smokeTestPassed());
+    assertEquals(false, result.perTask().getFirst().retryAttempted());
+    verify(worker, times(1)).run(any(WorkerTaskRequest.class), any());
+    verify(worker, never()).run(any(WorkerTaskRequest.class));
+  }
+
   @Test
   void pre_retry_blocked_upgrade_proposal_stops_before_same_provider_retry() {
     stubTaskRow();

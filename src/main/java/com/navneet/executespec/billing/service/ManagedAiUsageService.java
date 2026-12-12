@@ -204,10 +204,10 @@ public class ManagedAiUsageService {
                 usage.costUsd(), policy.getRetailMultiplier(), properties.getCreditsPerUsd())
             : 0;
     if (platform) {
-      period.setRawCogsUsedUsd(period.getRawCogsUsedUsd() + usage.costUsd());
-      period.setAiCreditsUsed(period.getAiCreditsUsed() + credits);
+      period.setRawCogsUsedUsd(addSpend(period.getRawCogsUsedUsd(), usage.costUsd()));
+      period.setAiCreditsUsed(Math.addExact(period.getAiCreditsUsed(), credits));
       if ("FRONTIER".equals(modelClassifier.costClass(model))) {
-        period.setFrontierRawUsedUsd(period.getFrontierRawUsedUsd() + usage.costUsd());
+        period.setFrontierRawUsedUsd(addSpend(period.getFrontierRawUsedUsd(), usage.costUsd()));
       }
     }
     String after = routingPolicy.recomputeState(period);
@@ -299,6 +299,8 @@ public class ManagedAiUsageService {
   @Transactional
   public ApprovalEvaluation assertCanApproveEstimatedSpend(
       String billingUserId, String billingOrgId, boolean ownKeysMode, double estimateHighUsd) {
+    if (properties.isEnabled() && !ownKeysMode && !Double.isFinite(estimateHighUsd))
+      throw new IllegalArgumentException("Invalid managed estimate");
     if (!properties.isEnabled() || ownKeysMode || estimateHighUsd <= 0.0) {
       return ApprovalEvaluation.unlimited(
           ownKeysMode ? "BYOK_EXEMPT" : !properties.isEnabled() ? "DISABLED" : "ZERO_ESTIMATE");
@@ -469,5 +471,11 @@ public class ManagedAiUsageService {
     public static CallAuthorization allowed(String provider, String model, String state) {
       return new CallAuthorization(provider, model, state, false, null);
     }
+  }
+
+  private static double addSpend(double total, double delta) {
+    if (delta < 0 || total < 0 || !Double.isFinite(total + delta))
+      throw new ArithmeticException("Invalid managed spend");
+    return total + delta;
   }
 }

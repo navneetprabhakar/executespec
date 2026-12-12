@@ -1,6 +1,6 @@
 # Repository explorer contract
 
-`repositoryexplorer/` is a provider-free contract layer for a possible future repository explorer.
+`repositoryexplorer/` lives in the test source set as a provider-free contract layer for a possible future repository explorer.
 It does not call `LlmRouter`, register a Spring bean, invoke a provider, or participate in the
 planner, worker, reviewer, CLI, VS Code, or Web execution paths.
 

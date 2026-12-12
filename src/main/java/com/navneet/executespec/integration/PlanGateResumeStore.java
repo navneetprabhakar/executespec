@@ -475,7 +475,7 @@ class PlanGateResumeStore {
     // Preserve the explicit queued-lane marker while no local Future is registered. A null owner
     // would make generic StartupRunResumer mistake this backoff window for a runtime-started crash
     // and bypass the outbox attempt budget. The next dispatcher claim replaces this marker with
-    // its own process-unique queued owner.
+    // its own handoff-unique queued owner.
     run.setExecutionHeartbeat(null);
     run.setResumedAt(now);
     runRepository.save(run);

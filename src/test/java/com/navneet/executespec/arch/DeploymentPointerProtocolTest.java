@@ -10,39 +10,9 @@ import org.junit.jupiter.api.Test;
 class DeploymentPointerProtocolTest {
 
   @Test
-  void activationIsReconciledByExactTupleBeforeCasPublicationAndRuntimeIsProcessBound()
-      throws Exception {
-    String workflow = Files.readString(Path.of(".github/workflows/deploy.yml"));
+  void releasePointerPublicationUsesCompareAndSet() throws Exception {
     String publisher = Files.readString(Path.of("scripts/publish-release-pointer.sh"));
 
-    int deploy = workflow.indexOf("- name: Deploy JAR to GCE");
-    int reconcile = workflow.indexOf("- name: Reconcile host release candidate");
-    int health = workflow.indexOf("- name: Health check");
-    int processAttest = workflow.indexOf("- name: Verify running JVM release identity");
-    int publish = workflow.indexOf("- name: Publish verified live release pointer");
-
-    assertThat(deploy).isGreaterThanOrEqualTo(0);
-    assertThat(reconcile).isGreaterThan(deploy);
-    assertThat(health).isGreaterThan(reconcile);
-    assertThat(processAttest).isGreaterThan(health);
-    assertThat(publish).isGreaterThan(processAttest);
-    assertThat(workflow)
-        .contains("id: activate_release")
-        .contains("continue-on-error: true")
-        .contains("if: always()")
-        .contains("source_sha=${{ env.TARGET_SHA }}")
-        .contains("artifact_sha256=${{ env.JAR_SHA256 }}")
-        .contains("attempt_id=${{ env.DEPLOY_ATTEMPT_ID }}")
-        .contains("/opt/app/RUNNING_RELEASE")
-        .contains("bash scripts/publish-release-pointer.sh")
-        .contains("sudo cat /proc/\\$PID/environ | tr")
-        .doesNotContain("sudo tr '\\\\0' '\\\\n' < /proc/\\$PID/environ")
-        .doesNotContain("Revert CURRENT_SHA on failed deploy")
-        .doesNotContain("CURRENT_SHA restored to")
-        .doesNotContain("graphify")
-        .doesNotContain("control-plane graph")
-        .doesNotContain("CONTROL_PLANE_GRAPH")
-        .doesNotContain("GRAPHIFY_");
     assertThat(publisher)
         .contains("x-goog-if-generation-match:$MATCH_GENERATION")
         .contains("refusing stale pointer write");

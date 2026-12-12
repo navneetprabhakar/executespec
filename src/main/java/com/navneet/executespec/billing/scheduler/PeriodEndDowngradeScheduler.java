@@ -2,15 +2,13 @@ package com.navneet.executespec.billing.scheduler;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.UUID;
 
 import com.navneet.executespec.auth.repository.AppUserRepository;
 import com.navneet.executespec.auth.repository.OrgRepository;
-import com.navneet.executespec.auth.service.TierEnforcementService;
-import com.navneet.executespec.billing.entity.BillingPlan;
 import com.navneet.executespec.billing.entity.BillingSubscription;
 import com.navneet.executespec.billing.repository.BillingPlanRepository;
 import com.navneet.executespec.billing.repository.BillingSubscriptionRepository;
+import com.navneet.executespec.billing.service.EntitlementTransitionPolicy;
 
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -45,6 +43,7 @@ public class PeriodEndDowngradeScheduler {
   private final BillingPlanRepository planRepo;
   private final AppUserRepository userRepo;
   private final OrgRepository orgRepo;
+  private final org.springframework.transaction.PlatformTransactionManager transactions;
 
   @Scheduled(cron = "0 */30 * * * *") // Every 30 minutes
   public void handlePeriodEndDowngrades() {
@@ -54,9 +53,12 @@ public class PeriodEndDowngradeScheduler {
     log.info(
         "[PeriodEndDowngrade] Found {} cancelled subscriptions past period end", expired.size());
 
+    var tx = new org.springframework.transaction.support.TransactionTemplate(transactions);
+    tx.setPropagationBehavior(
+        org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     for (BillingSubscription sub : expired) {
       try {
-        downgradeIfNoRemainingPaidSource(sub);
+        tx.executeWithoutResult(ignored -> recheckAndDowngrade(sub));
       } catch (Exception e) {
         log.error(
             "[PeriodEndDowngrade] Failed to downgrade sub {}: {}", sub.getId(), e.getMessage());
@@ -64,97 +66,35 @@ public class PeriodEndDowngradeScheduler {
     }
   }
 
-  void downgradeIfNoRemainingPaidSource(BillingSubscription sub) {
-    BillingSubscription supersedingUserSub =
-        firstPaidSource(subRepo.findOtherLiveByUserId(sub.getUserId(), sub.getId()));
-
-    if (supersedingUserSub != null) {
-      log.info(
-          "[PeriodEndDowngrade] Skipping user downgrade for sub {} — user {} still holds paid"
-              + " subscription {}",
-          sub.getId(),
-          sub.getUserId(),
-          supersedingUserSub.getId());
-    } else {
-      userRepo
-          .findById(sub.getUserId())
-          .ifPresent(
-              user -> {
-                if (!"FREE".equals(user.getTier())) {
-                  user.setTier("FREE");
-                  userRepo.save(user);
-                  log.info("[PeriodEndDowngrade] Downgraded user {} to FREE", user.getEmail());
-                }
-              });
+  void recheckAndDowngrade(BillingSubscription snapshot) {
+    if (!EntitlementTransitionPolicy.tryAcquire(subRepo, snapshot)) {
+      log.info("Deferring period-end reconciliation for busy subscription {}", snapshot.getId());
+      return;
     }
+    var current = subRepo.findById(snapshot.getId()).orElse(null);
+    if (current == null
+        || !java.util.Objects.equals(snapshot.getUserId(), current.getUserId())
+        || !java.util.Objects.equals(snapshot.getOrgId(), current.getOrgId())
+        || !("CANCELLED".equals(current.getStatus())
+            || "CANCELLING_AT_PERIOD_END".equals(current.getStatus()))
+        || current.getCurrentPeriodEnd() == null
+        || !current.getCurrentPeriodEnd().isBefore(Instant.now())) return;
+    downgradeIfNoRemainingPaidSource(current);
+  }
 
-    // Downgrade org if subscription is org-level — same reconciliation, org-scoped.
+  void downgradeIfNoRemainingPaidSource(BillingSubscription sub) {
+    EntitlementTransitionPolicy.projection(
+            planRepo, subRepo.findOtherLiveByUserId(sub.getUserId(), sub.getId()), null)
+        .applyUser(userRepo, sub.getUserId());
     if (sub.getOrgId() != null) {
-      BillingSubscription supersedingOrgSub =
-          firstPaidSource(subRepo.findOtherLiveByOrgId(sub.getOrgId(), sub.getId()));
-      if (supersedingOrgSub != null) {
-        log.info(
-            "[PeriodEndDowngrade] Skipping org downgrade for sub {} — org {} still holds paid"
-                + " subscription {}",
-            sub.getId(),
-            sub.getOrgId(),
-            supersedingOrgSub.getId());
-      } else {
-        orgRepo
-            .findById(sub.getOrgId())
-            .ifPresent(
-                org -> {
-                  boolean changed = false;
-                  if (!"FREE".equals(org.getTier())) {
-                    org.setTier("FREE");
-                    changed = true;
-                  }
-                  // A retained OWN_KEYS/HYBRID mode would keep customer credentials dispatchable
-                  // after the BYOK entitlement ends. Repair historical stale FREE rows too; stored
-                  // secrets remain recoverable if the customer upgrades again.
-                  if (!"SYSTEM".equals(org.getKeySourceMode())) {
-                    org.setKeySourceMode("SYSTEM");
-                    changed = true;
-                  }
-                  if (changed) {
-                    orgRepo.save(org);
-                    log.info("[PeriodEndDowngrade] Downgraded org {} to FREE", org.getName());
-                  }
-                });
-      }
+      EntitlementTransitionPolicy.projection(
+              planRepo, subRepo.findOtherLiveByOrgId(sub.getOrgId(), sub.getId()), null)
+          .applyOrg(orgRepo, sub.getOrgId());
     }
 
     // Mark subscription as DOWNGRADED (terminal state)
     sub.setStatus("DOWNGRADED");
     sub.setUpdatedAt(Instant.now());
     subRepo.save(sub);
-  }
-
-  /**
-   * The first still-valid paid subscription in {@code candidates}, or {@code null} when none
-   * remains. A candidate counts only when its own period has not already lapsed — an equally stale
-   * row must not indefinitely block the downgrade — and when its plan resolves to a paid tier under
-   * the canonical {@link TierEnforcementService#isPaidTier} vocabulary.
-   *
-   * <p>A candidate whose plan row cannot be resolved is treated as paid: an unreadable plan is not
-   * evidence that the customer stopped paying, and holding the tier is the recoverable failure.
-   */
-  private BillingSubscription firstPaidSource(List<BillingSubscription> candidates) {
-    Instant now = Instant.now();
-    for (BillingSubscription candidate : candidates) {
-      if (candidate.getCurrentPeriodEnd() != null
-          && candidate.getCurrentPeriodEnd().isBefore(now)) {
-        continue;
-      }
-      UUID planId = candidate.getBillingPlanId();
-      if (planId == null) {
-        return candidate;
-      }
-      BillingPlan plan = planRepo.findById(planId).orElse(null);
-      if (plan == null || TierEnforcementService.isPaidTier(plan.getTier())) {
-        return candidate;
-      }
-    }
-    return null;
   }
 }

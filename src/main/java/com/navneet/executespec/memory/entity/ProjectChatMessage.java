@@ -44,6 +44,10 @@ public class ProjectChatMessage {
   @Column(name = "created_at", nullable = false)
   private Instant createdAt;
 
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "compacted_by", length = 64)
+  private String compactedBy;
+
   @PrePersist
   void prePersist() {
     if (id == null) id = UUID.randomUUID().toString();

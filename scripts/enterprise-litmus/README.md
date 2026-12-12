@@ -162,3 +162,64 @@ money or mutate external systems and require reviewed adapters plus live confirm
 only records already-completed external work. An allowlisted corruption-only case that cannot be
 produced safely remains an explicit non-PASS `NOT_RUN`; it can complete the evidence record but
 keeps `goEligible=false`. Publicly executable cases cannot use `NOT_RUN`.
+
+Campaign persistence uses exclusive creation and checks the loaded manifest's byte digest
+under a writer lock. An interrupted fixture action leaves a .pending intent. Inspect the
+recorded operation and the remote resource before reconciling it. Never repeat a mutation
+merely because its caller timed out. A stale .lock after process death also requires
+operator reconciliation. New fixture repositories carry the campaign ID as their description.
+Older fixtures without this ownership evidence need separate handling.
+
+### Interrupted fixture operations
+
+Keep the manifest and adjacent private files together. Fixture creation records the GitHub
+node ID in a create receipt. Cleanup checks the identity and targets that exact ID.
+Fixture subprocesses use temporary homes. The GitHub CLI uses its configured directory.
+After confirming that no writer is running, use `fixture reconcile` to finish a pending local
+transition with a matching durable success receipt. It performs no remote operation.
+If the receipt is absent, the lock remains or any identity differs, stop and reconcile
+the recorded intent against the remote service before resuming. Historical fixtures
+without a matching create receipt are ineligible for automated deletion.
+
+For an interrupted creation with no receipt, set the original
+`EXECUTESPEC_LITMUS_GITHUB_OWNER` and use `fixture reconcile --confirm-live=YES`
+to authorize a read-only lookup. The tool records a receipt only when the exact
+private repository, campaign description, main branch and prepared commit match.
+A missing repository, changed head or uncertain deletion still requires operator
+reconciliation. A failed lookup cannot distinguish absence from lost access.
+
+Live preflight reads the declared Actions run and checks its ID, URL, head commit,
+completion and success. It also checks the exact account-visible model via /api/models/me.
+A continuation must name the merged hero as parent. Failed CI belongs to that continuation
+PR and the repair uses a distinct run. Offline evidence entry remains an operator assertion.
+Workflow success alone cannot establish what is currently serving traffic.
+
+### Reconcile an individual hero against a usage export
+
+Save the ordered JSON array of all pages from the schema 4 usage audit in a private
+mode-0600 file outside the repository. Choose one organization and a window covering
+the complete run. Set the physical ledger evidenceSha256 to SHA-256 of the canonical
+JSON array (lib.mjs canonicalJson). Use the same file for the read-only check.
+
+```sh
+node scripts/enterprise-litmus/litmus.mjs reconcile-usage --org ORG --hero 1 --evidence-file PATH
+```
+
+The check verifies pagination, digest, project and run identity, every attempt and
+the sum of known costs. It prints only the run ID, count and cost. It does not mutate
+the campaign. Provenance and time-window completeness must be independently established.
+For GO-eligible CLI advance to COMPLETE, also pass `--org ORG --usage-file PATH`. Use a separate
+mode-0600 JSON file containing the three ordered arrays of pages, one per hero.
+Non-GO completion can still record an unsuccessful campaign without exports.
+Each export must cover both recorded RUNNING and VERIFIED events. Each page must
+carry the same schema 4 run totals with MATCH status and no missing or unknown-cost
+records. A partial run in the same organization window can prevent qualification. Physical attempt
+identities cannot be shared across heroes. The manifest schema and audit evidence
+object stay unchanged. Offline manifest replay alone cannot prove export provenance.
+
+Deletion binds the create receipt's immutable repository ID and sends the digest of the
+prepared command as the mutation ID. The acknowledgement must echo that ID. A restart
+with an identical completed deletion is a local no-op. The repository adapter can check
+an independent audit event against the pending command, original ID and successful result.
+The CLI has no live deletion audit reader. Preserve pending state for operator reconciliation
+when an acknowledgement is lost. A missing repository alone cannot establish deletion.

@@ -24,6 +24,20 @@ class RunOrchestratorContinuationSubmitOptionsTest {
       mock(RunContinuationBenchmarkPriorFlag.class);
 
   @Test
+  void unapprovedPlanningRecoveryPreservesModeAndGate() {
+    var run =
+        PipelineRun.builder()
+            .status("PLANNING")
+            .executionMode("PROTOTYPE")
+            .approvedExecutionMode("REALTIME")
+            .skipApproval(false)
+            .build();
+    var request = RunOrchestrator.RunPipelineRequest.fromPausedRow(run);
+    assertEquals("PROTOTYPE", request.executionMode());
+    org.junit.jupiter.api.Assertions.assertFalse(request.skipApproval());
+  }
+
+  @Test
   void applyContinuationSubmitOptions_marksExplicitContinuationPolicyBeforeAsyncPipeline() {
     RunOrchestrator.applyContinuationSubmitOptions(
         "run-1", true, false, confirmationFlag, benchmarkPriorFlag);

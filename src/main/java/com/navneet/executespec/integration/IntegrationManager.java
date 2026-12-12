@@ -40,6 +40,8 @@ public class IntegrationManager {
   private final RunOrchestrator v2Orchestrator;
   private final IntegrationProperties integrationProperties;
   private final AppUserRepository userRepo;
+  private final ReservedPipelineRunStore reservations;
+  private final InboundRunDispatch dispatch;
 
   public IntegrationManager(
       List<InboundAdapter> inbound,
@@ -48,7 +50,11 @@ public class IntegrationManager {
       StateStore stateStore,
       RunOrchestrator v2Orchestrator,
       IntegrationProperties integrationProperties,
-      AppUserRepository userRepo) {
+      AppUserRepository userRepo,
+      ReservedPipelineRunStore reservations,
+      InboundRunDispatch dispatch) {
+    this.dispatch = dispatch;
+    this.reservations = reservations;
     this.inboundAdapters = inbound.stream().collect(toMap(InboundAdapter::sourceType, a -> a));
     this.integrationRunRepo = integrationRunRepo;
     this.eventLogRepo = eventLogRepo;
@@ -149,8 +155,10 @@ public class IntegrationManager {
     // RR-638 — pass normalized headers into id extraction + parsing so an adapter can consult the
     // provider's authoritative event type / delivery id (Bitbucket carries both only in headers).
     String eventId = adapter.extractEventId(headers, rawBody);
-    if (eventLogRepo.existsBySourceTypeAndEventId(sourceType, eventId)) {
-      log.info("[Integration] Duplicate event {} from {} — skipped", eventId, sourceType);
+    var previous = eventLogRepo.findBySourceTypeAndEventId(sourceType, eventId);
+    if (previous.isPresent()) {
+      previous.map(IntegrationEventLog::getRunId).ifPresent(dispatch::retryPending);
+      log.info("[Integration] Duplicate event {} from {} — no new run", eventId, sourceType);
       return "duplicate";
     }
 
@@ -163,25 +171,38 @@ public class IntegrationManager {
     }
 
     IntegrationEvent event = maybeEvent.get();
-    // Persist idempotency record before submitting to avoid race on webhook retries
-    saveEventLog(sourceType, eventId);
-
     String userRequest = buildUserRequest(event);
     IntegrationActor runner = resolveWebhookRunner(sourceType);
-    PipelineRun run = submitIntegrationRun(userRequest, sourceType, event.skipApproval(), runner);
-
-    IntegrationRun ir =
-        IntegrationRun.builder()
-            .runId(run.getRunId())
-            .sourceType(sourceType)
-            .sourceId(event.sourceId())
-            .sourceUrl(event.sourceUrl())
-            .createdAt(Instant.now())
-            .orgId(runner.orgId())
-            .createdByUserId(runner.userId())
-            .build();
-    integrationRunRepo.save(ir);
-
+    String id = java.util.UUID.randomUUID().toString();
+    PipelineRun run;
+    try {
+      run =
+          reservations.withInboundRun(
+              id,
+              () -> {
+                eventLogRepo.save(
+                    IntegrationEventLog.builder()
+                        .sourceType(sourceType)
+                        .eventId(eventId)
+                        .runId(id)
+                        .createdAt(Instant.now())
+                        .build());
+                integrationRunRepo.save(
+                    IntegrationRun.builder()
+                        .runId(id)
+                        .sourceType(sourceType)
+                        .sourceId(event.sourceId())
+                        .sourceUrl(event.sourceUrl())
+                        .createdAt(Instant.now())
+                        .orgId(runner.orgId())
+                        .createdByUserId(runner.userId())
+                        .build());
+              },
+              () -> submitIntegrationRun(userRequest, sourceType, event.skipApproval(), runner));
+    } catch (org.springframework.dao.DataIntegrityViolationException conflict) {
+      if (eventLogRepo.existsBySourceTypeAndEventId(sourceType, eventId)) return "duplicate";
+      throw conflict;
+    }
     log.info(
         "[Integration] Run {} submitted for {} event {}",
         run.getRunId(),

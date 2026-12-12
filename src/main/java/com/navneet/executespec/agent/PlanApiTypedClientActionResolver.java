@@ -40,6 +40,11 @@ final class PlanApiTypedClientActionResolver {
 
   private PlanApiTypedClientActionResolver() {}
 
+  static boolean isActionSegment(String segment) {
+    return "release".equals(segment)
+        || ACTION_PATH_ALIASES.values().stream().anyMatch(names -> names.contains(segment));
+  }
+
   static ApiEvidence resolve(List<ApiEvidence> producers, ApiEvidence consumer, PlannedTask task) {
     Matcher actionCall = TYPED_ACTION_CALL.matcher(consumer.context());
     String action =
@@ -51,6 +56,11 @@ final class PlanApiTypedClientActionResolver {
         producers.stream()
             .filter(producer -> MUTATION_METHODS.contains(producer.method()))
             .filter(producer -> actionPathMatches(producer.path(), action))
+            .filter(
+                producer ->
+                    PlanApiContractEvidence.sameActionResource(producer, consumer)
+                        || (producer.path().matches("/(?:api/)?[^/]+")
+                            && !producer.path().endsWith("/" + action)))
             .toList();
     return candidates.size() == 1 ? candidates.getFirst() : null;
   }

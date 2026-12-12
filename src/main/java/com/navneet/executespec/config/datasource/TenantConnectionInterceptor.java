@@ -65,15 +65,12 @@ public class TenantConnectionInterceptor {
   public Object setTenantVariable(ProceedingJoinPoint pjp) throws Throwable {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       String orgId = TenantContext.getCurrentOrgId();
-      try {
-        if (orgId != null && !orgId.isBlank()) {
-          // Use parameterized call to prevent SQL injection
-          jdbcTemplate.execute("SET LOCAL app.current_org_id = '" + orgId.replace("'", "''") + "'");
-        }
-        // If no orgId: leave variable unset → RLS policy allows all rows (fail-open)
-      } catch (Exception ex) {
-        log.warn("[TenantRLS] Failed to set app.current_org_id='{}': {}", orgId, ex.getMessage());
-        // Fail-open: proceed without setting the variable
+      if (orgId != null && !orgId.isBlank()) {
+        String effective =
+            jdbcTemplate.queryForObject(
+                "select set_config('app.current_org_id', ?, true)", String.class, orgId);
+        if (!orgId.equals(effective))
+          throw new IllegalStateException("Tenant context could not be installed");
       }
     }
     return pjp.proceed();

@@ -93,7 +93,7 @@ class SolutionExecutionServiceManualReadyTest {
         .isEqualTo(DecisionOutcome.APPLIED);
 
     verify(jiraSync).updateTicket(run, sol, "Manual fix signalled as complete.", "Done");
-    verify(runCas).casUpdate(eq("run-1"), any());
+    verify(runCas).casUpdateIf(eq("run-1"), any(), any());
   }
 
   /**

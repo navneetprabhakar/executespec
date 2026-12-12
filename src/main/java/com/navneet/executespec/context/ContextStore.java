@@ -5,8 +5,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
@@ -382,36 +380,9 @@ public class ContextStore {
 
   private boolean writeDiskCheckpoint(ExecutionContext ctx, String json) {
     if (!diskCheckpointEnabled) return false;
-    Path target;
-    Path temp;
     try {
-      target = guardedCheckpointPath(ctx);
-      temp = target.resolveSibling(target.getFileName() + ".tmp");
-    } catch (IOException | SecurityException e) {
-      log.warn(
-          "ContextStore disk checkpoint REFUSED run={} task={}: {}",
-          ctx.runId(),
-          ctx.taskId(),
-          e.getMessage());
-      return false;
-    }
-    try {
-      Files.createDirectories(target.getParent());
-      // Re-prove containment: createDirectories ran against a customer-controlled tree.
-      SafeWorkspacePath.requireWithin(ctx.workspaceRoot(), target);
-      Files.writeString(
-          temp,
-          json + "\n",
-          StandardCharsets.UTF_8,
-          StandardOpenOption.CREATE,
-          StandardOpenOption.TRUNCATE_EXISTING,
-          StandardOpenOption.WRITE);
-      try {
-        Files.move(
-            temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-      } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-      }
+      WorkspaceArtifactStore.replace(
+          ctx.workspaceRoot(), guardedCheckpointPath(ctx), json + "\n", MAX_SNAPSHOT_BYTES + 1);
       return true;
     } catch (Exception e) {
       log.warn(
@@ -419,11 +390,6 @@ public class ContextStore {
           ctx.runId(),
           ctx.taskId(),
           e.getMessage());
-      try {
-        Files.deleteIfExists(temp);
-      } catch (Exception ignored) {
-        // best-effort cleanup
-      }
       return false;
     }
   }
@@ -436,7 +402,8 @@ public class ContextStore {
         return Optional.empty();
       }
       Optional<SavedContext> snapshot =
-          deserializeForContext(Files.readString(path, StandardCharsets.UTF_8), ctx);
+          deserializeForContext(
+              WorkspaceArtifactStore.read(ctx.workspaceRoot(), path, MAX_SNAPSHOT_BYTES + 1), ctx);
       if (snapshot.isEmpty()) {
         log.warn(
             "ContextStore disk snapshot identity mismatch run={} task={}; ignoring checkpoint",

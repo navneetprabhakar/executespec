@@ -20,6 +20,11 @@ import org.springframework.stereotype.Component;
 @Component
 public class GeneratedSecretScanner {
 
+  private static final Pattern PRIVATE_KEY_BLOCK =
+      Pattern.compile(
+          "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE"
+              + " KEY-----|\\z)");
+
   private static final List<Rule> RULES =
       List.of(
           rule("PRIVATE_KEY", "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -67,15 +72,18 @@ public class GeneratedSecretScanner {
     if (content == null || content.isBlank()) return content;
     String redacted = content;
     for (Rule rule : RULES) {
-      Matcher matcher = rule.pattern().matcher(redacted);
+      boolean privateKey = "PRIVATE_KEY".equals(rule.category());
+      Matcher matcher = (privateKey ? PRIVATE_KEY_BLOCK : rule.pattern()).matcher(redacted);
       StringBuffer out = new StringBuffer(redacted.length());
       while (matcher.find()) {
         String normalized = matcher.group().toLowerCase(Locale.ROOT);
-        boolean explicitExample = EXAMPLE_MARKERS.stream().anyMatch(normalized::contains);
+        boolean explicitExample =
+            !privateKey && EXAMPLE_MARKERS.stream().anyMatch(normalized::contains);
+        String replacement = "[REDACTED_" + rule.category() + "]";
+        if (privateKey)
+          replacement += "\n".repeat((int) matcher.group().chars().filter(c -> c == '\n').count());
         matcher.appendReplacement(
-            out,
-            Matcher.quoteReplacement(
-                explicitExample ? matcher.group() : "[REDACTED_" + rule.category() + "]"));
+            out, Matcher.quoteReplacement(explicitExample ? matcher.group() : replacement));
       }
       matcher.appendTail(out);
       redacted = out.toString();

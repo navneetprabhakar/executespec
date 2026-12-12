@@ -27,7 +27,11 @@ class PlanGateDecisionActivityListenerTest {
 
   private final ActivityEventEmitter emitter = mock(ActivityEventEmitter.class);
   private final PlanGateDecisionActivityListener listener =
-      new PlanGateDecisionActivityListener(emitter);
+      new PlanGateDecisionActivityListener(emitter, mock(PlanActivityDelivery.class));
+
+  private void project(PlanGateDecisionCommitted event) {
+    listener.project(event, ActivityEventType.Surface.ACTIVITY);
+  }
 
   private static final String RUN_ID = "123e4567-e89b-12d3-a456-426614174000";
   private static final UUID PROJECT_ID = UUID.fromString("223e4567-e89b-12d3-a456-426614174000");
@@ -36,7 +40,7 @@ class PlanGateDecisionActivityListenerTest {
   @Test
   @SuppressWarnings("unchecked")
   void approvalEmitsRunPlanApprovedWithTheRealHumanActor() {
-    listener.onDecisionCommitted(
+    project(
         new PlanGateDecisionCommitted(
             RUN_ID,
             PROJECT_ID.toString(),
@@ -49,7 +53,7 @@ class PlanGateDecisionActivityListenerTest {
     ArgumentCaptor<String> summary = ArgumentCaptor.forClass(String.class);
     ArgumentCaptor<Map<String, Object>> payload = ArgumentCaptor.forClass(Map.class);
     verify(emitter)
-        .emitWithActor(
+        .writeFeedEntry(
             eq(PROJECT_ID),
             eq(ActivityEventType.RUN_PLAN_APPROVED),
             eq(ACTOR_ID), // the real decider — the emitter renders actorType=USER, not SYSTEM
@@ -69,7 +73,7 @@ class PlanGateDecisionActivityListenerTest {
 
   @Test
   void rejectionEmitsRunPlanRejected() {
-    listener.onDecisionCommitted(
+    project(
         new PlanGateDecisionCommitted(
             RUN_ID,
             PROJECT_ID.toString(),
@@ -80,7 +84,7 @@ class PlanGateDecisionActivityListenerTest {
             null));
 
     verify(emitter)
-        .emitWithActor(
+        .writeFeedEntry(
             eq(PROJECT_ID),
             eq(ActivityEventType.RUN_PLAN_REJECTED),
             eq(ACTOR_ID),
@@ -94,7 +98,7 @@ class PlanGateDecisionActivityListenerTest {
   @Test
   @SuppressWarnings("unchecked")
   void nonUuidActorIdStillCarriesHumanActorFallback() {
-    listener.onDecisionCommitted(
+    project(
         new PlanGateDecisionCommitted(
             RUN_ID,
             PROJECT_ID.toString(),
@@ -107,7 +111,7 @@ class PlanGateDecisionActivityListenerTest {
     // typed UUID column cannot hold the seeded id, but the raw id travels as the human-actor
     // fallback so the feed row projects actorType=USER, never SYSTEM.
     verify(emitter)
-        .emitWithActor(
+        .writeFeedEntry(
             eq(PROJECT_ID),
             eq(ActivityEventType.RUN_PLAN_APPROVED),
             eq(null),
@@ -120,7 +124,7 @@ class PlanGateDecisionActivityListenerTest {
 
   @Test
   void standaloneRunWithoutProjectIsSkipped() {
-    listener.onDecisionCommitted(
+    project(
         new PlanGateDecisionCommitted(
             RUN_ID,
             null,
@@ -135,7 +139,7 @@ class PlanGateDecisionActivityListenerTest {
 
   @Test
   void cancelDecisionIsNotACustomerPlanDecisionEvent() {
-    listener.onDecisionCommitted(
+    project(
         new PlanGateDecisionCommitted(
             RUN_ID,
             PROJECT_ID.toString(),

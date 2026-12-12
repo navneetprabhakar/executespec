@@ -47,7 +47,6 @@ import com.navneet.executespec.billing.repository.RunTopupRepository;
 import com.navneet.executespec.billing.security.WebhookSignatureVerifier;
 
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 
 class BillingServiceStripeTest {
 
@@ -124,6 +123,33 @@ class BillingServiceStripeTest {
           mock(RunTopupService.class),
           webhookSequencing);
 
+  @org.junit.jupiter.api.BeforeEach
+  void lockPendingReceipt() {
+    when(subRepo.tryEntitlementLock(any())).thenReturn(true);
+    when(webhookRepo.lockMatching(any(), any(), any(), any()))
+        .thenAnswer(inv -> Optional.of(new BillingWebhookEvent()));
+  }
+
+  @Test
+  void staleCheckoutCannotProjectCustomerOrSeats() {
+    var existing =
+        BillingSubscription.builder()
+            .lastProviderEventAt(Instant.ofEpochSecond(200))
+            .paymentGateway("STRIPE")
+            .gatewaySubscriptionId("cs_old")
+            .build();
+    when(subRepo.findByGatewaySubscriptionId("cs_old")).thenReturn(Optional.of(existing));
+    service.processStripeWebhook(
+        """
+{"id":"evt_old","created":100,"data":{"object":{"id":"cs_old","subscription":"sub_old","customer":"old",
+"metadata":{"billing_entity_id":"user-1","billing_entity_type":"USER"}}}}
+""",
+        "sig",
+        "checkout.session.completed");
+    assertThat(existing.getGatewaySubscriptionId()).isEqualTo("cs_old");
+    verify(userRepo, never()).findById(any());
+  }
+
   @Test
   void listPlansBatchesLimitLookupInOneQuery() {
     // RR-057: was one limitRepo.findByBillingPlanId per plan; now a single batch query grouped in
@@ -157,6 +183,33 @@ class BillingServiceStripeTest {
   }
 
   @Test
+  void checkoutRequiresExactPlanCustomerAndEntityBeforeProjection() {
+    var id = UUID.randomUUID();
+    var sub =
+        BillingSubscription.builder()
+            .billingPlanId(id)
+            .userId("u")
+            .orgId("o")
+            .billingEntityType("USER")
+            .billingEntityId("u")
+            .gatewayCustomerId("cus")
+            .build();
+    EntitlementTransitionPolicy.requireCheckout(sub, "USER", "u", id.toString(), "cus");
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> EntitlementTransitionPolicy.requireCheckout(sub, "USER", "u", "other", "cus"))
+        .isInstanceOf(IllegalStateException.class);
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () ->
+                EntitlementTransitionPolicy.requireCheckout(sub, "ORG", "o", id.toString(), "cus"))
+        .isInstanceOf(IllegalStateException.class);
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () ->
+                EntitlementTransitionPolicy.requireCheckout(
+                    sub, "USER", "u", id.toString(), "changed"))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
   void stripeCheckoutCompletedRewritesCheckoutSessionIdToSubscriptionId() {
     BillingSubscription sub =
         BillingSubscription.builder()
@@ -177,7 +230,7 @@ class BillingServiceStripeTest {
             .firstName("Test")
             .status("ACTIVE")
             .build();
-    when(webhookRepo.existsByGatewayAndEventId("STRIPE", "evt_1")).thenReturn(false);
+
     when(subRepo.findByGatewaySubscriptionId("sub_test_123")).thenReturn(Optional.empty());
     when(subRepo.findByGatewaySubscriptionId("cs_test_123")).thenReturn(Optional.of(sub));
     when(userRepo.findById("user-1")).thenReturn(Optional.of(user));
@@ -194,12 +247,13 @@ class BillingServiceStripeTest {
               "metadata": {
                 "billing_entity_type": "USER",
                 "billing_entity_id": "user-1",
-                "plan_id": "plan-1"
+                "plan_id": "%s"
               }
             }
           }
         }
-        """,
+        """
+            .formatted(sub.getBillingPlanId()),
         "sig",
         "checkout.session.completed");
 
@@ -339,7 +393,8 @@ class BillingServiceStripeTest {
     when(usageService.getCurrentUsage("user-1")).thenReturn(List.of());
     when(invoiceService.findLatestBySubscriptionId(existing.getId())).thenReturn(Optional.empty());
     // RR-056: this is the first (winning) activation of payment pay_1.
-    when(activationClaimRepo.insertIfAbsent(any(), eq("RAZORPAY"), eq("pay_1"), any()))
+    when(activationClaimRepo.insertIfAbsent(
+            any(), eq("RAZORPAY"), eq("pay_1"), any(), eq(activating.getId())))
         .thenReturn(1);
 
     service.verifyAndActivate("user-1", request);
@@ -384,8 +439,7 @@ class BillingServiceStripeTest {
         """;
 
     when(signatureVerifier.verifyWebhookSignature(payload, "sig")).thenReturn(true);
-    when(webhookRepo.existsByGatewayAndEventId("RAZORPAY", "payment.captured_order_1_1"))
-        .thenReturn(false);
+
     when(runTopupRepo.findByGatewayOrderId("order_1")).thenReturn(Optional.of(pending));
     when(runTopupRepo.activatePendingPurchase(eq("order_1"), eq("pay_1"), any(Instant.class)))
         .thenReturn(0);
@@ -456,11 +510,12 @@ class BillingServiceStripeTest {
     BillingPlan plan =
         BillingPlan.builder().id(planId).name("Team").tier("TEAM").period("MONTHLY").build();
 
-    when(webhookRepo.existsByGatewayAndEventId("STRIPE", "evt_dup")).thenReturn(false);
     when(subRepo.findByGatewaySubscriptionId("sub_dup")).thenReturn(Optional.of(sub));
     when(planRepo.findById(planId)).thenReturn(Optional.of(plan));
+    when(activationClaimRepo.owner("STRIPE", "in_dup")).thenReturn(sub.getId());
     // The activation for invoice in_dup was already claimed — this delivery must lose.
-    when(activationClaimRepo.insertIfAbsent(any(), eq("STRIPE"), eq("in_dup"), any()))
+    when(activationClaimRepo.insertIfAbsent(
+            any(), eq("STRIPE"), eq("in_dup"), any(), eq(sub.getId())))
         .thenReturn(0);
 
     service.processStripeWebhook(
@@ -496,9 +551,18 @@ class BillingServiceStripeTest {
             .extraSeats(0)
             .build();
 
-    when(webhookRepo.existsByGatewayAndEventId("STRIPE", "evt_stale")).thenReturn(false);
     when(subRepo.findByGatewaySubscriptionId("sub_race")).thenReturn(Optional.of(sub));
 
+    assertThatThrownBy(
+            () ->
+                service.processStripeWebhook(
+                    """
+                    {"id":"evt_tied","created":2000,"data":{"object":{"subscription":"sub_race"}}}
+                    """,
+                    "sig",
+                    "invoice.payment_failed"))
+        .hasMessageContaining("Conflicting provider");
+    assertThat(sub.getStatus()).isEqualTo("ACTIVE");
     // created=1000 is OLDER than the applied high-water mark (2000): the transition is stale.
     service.processStripeWebhook(
         """
@@ -526,15 +590,13 @@ class BillingServiceStripeTest {
                     "payment":{"entity":{"id":"pay_x"}}}}
         """;
     when(signatureVerifier.verifyWebhookSignature(payload, "sig")).thenReturn(true);
-    when(webhookRepo.existsByGatewayAndEventId(eq("RAZORPAY"), any())).thenReturn(false);
+
     when(subRepo.findByGatewaySubscriptionId("sub_missing")).thenReturn(Optional.empty());
 
-    ArgumentCaptor<BillingWebhookEvent> captor = ArgumentCaptor.forClass(BillingWebhookEvent.class);
-
-    service.processRazorpayWebhook(payload, "sig");
-
-    // Only the recordStart insert ran — markProcessed (a second save with processed=true) did not.
-    verify(webhookRepo, times(1)).save(captor.capture());
-    assertThat(captor.getValue().isProcessed()).isFalse();
+    assertThatThrownBy(() -> service.processRazorpayWebhook(payload, "sig"))
+        .isInstanceOf(
+            com.navneet.executespec.billing.exception.UnresolvedWebhookDependencyException.class);
+    verify(webhookRepo).admit(eq("RAZORPAY"), any(), eq("subscription.charged"), eq(payload));
+    verify(webhookRepo, never()).save(any());
   }
 }

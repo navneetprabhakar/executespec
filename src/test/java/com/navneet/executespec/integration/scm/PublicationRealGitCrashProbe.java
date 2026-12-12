@@ -49,7 +49,12 @@ public final class PublicationRealGitCrashProbe {
     PublicationAdmissionService.Admission admission =
         new PublicationAdmissionService.Admission(
             args[10], "PUBLICATION_ELIGIBLE", lease, required);
-    GitTool git = new GitTool(mock(StringRedisTemplate.class));
+    GitTool git =
+        new GitTool(
+            mock(StringRedisTemplate.class),
+            new com.navneet.executespec.security.ArtifactPublicationGuard(
+                new com.navneet.executespec.config.AgentProperties(),
+                new com.navneet.executespec.security.GeneratedSecretScanner()));
     setWorkspaceRoot(git, args[6]);
     PublicationDispatchService dispatcher = new PublicationDispatchService(store);
     dispatcher.push(

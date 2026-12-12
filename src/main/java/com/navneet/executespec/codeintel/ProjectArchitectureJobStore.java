@@ -35,6 +35,7 @@ public class ProjectArchitectureJobStore {
 
   public record Job(
       UUID id,
+      ArchitectureBudget budgetPolicy,
       String projectId,
       String orgId,
       String requestedByUserId,
@@ -77,6 +78,7 @@ public class ProjectArchitectureJobStore {
   @Transactional
   public Job createOrGet(
       UUID id,
+      ArchitectureBudget budgetPolicy,
       String projectId,
       String orgId,
       String requestedByUserId,
@@ -85,8 +87,7 @@ public class ProjectArchitectureJobStore {
       String repoModel,
       String projectModel,
       Duration deadline) {
-    // Serialize admission with confirmation/retry for this project. NEEDS_CONFIRMATION is a
-    // server-side spend gate, not merely a web label.
+    // Serialize admission with confirmation/retry to preserve the spend gate.
     jdbc.queryForObject("SELECT id FROM project WHERE id=? FOR UPDATE", String.class, projectId);
     Optional<Job> latest = findLatest(projectId);
     if (latest.isPresent() && latest.get().status() == Status.NEEDS_CONFIRMATION) {
@@ -94,13 +95,14 @@ public class ProjectArchitectureJobStore {
     }
     jdbc.update(
         """
-        INSERT INTO project_architecture_job
-          (id, project_id, org_id, requested_by_user_id, requested_branch, requested_provider,
-           repo_architecture_model, project_architecture_model, deadline_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, clock_timestamp() + (? * INTERVAL '1 millisecond'))
-        ON CONFLICT DO NOTHING
-        """,
+INSERT INTO project_architecture_job
+  (id, budget_policy, project_id, org_id, requested_by_user_id, requested_branch, requested_provider,
+   repo_architecture_model, project_architecture_model, deadline_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, clock_timestamp() + (? * INTERVAL '1 millisecond'))
+ON CONFLICT DO NOTHING
+""",
         id,
+        budgetPolicy.name(),
         projectId,
         orgId,
         requestedByUserId,
@@ -550,6 +552,7 @@ WHERE status='RUNNING' AND phase IN ('EXECUTING','PUBLISHING')
   private static Job map(ResultSet rs, int ignored) throws SQLException {
     return new Job(
         rs.getObject("id", UUID.class),
+        ArchitectureBudget.valueOf(rs.getString("budget_policy")),
         rs.getString("project_id"),
         rs.getString("org_id"),
         rs.getString("requested_by_user_id"),

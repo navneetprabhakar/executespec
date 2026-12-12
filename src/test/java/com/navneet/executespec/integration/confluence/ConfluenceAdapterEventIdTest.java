@@ -55,4 +55,10 @@ class ConfluenceAdapterEventIdTest {
     assertThat(a).startsWith("page_updated-5-");
     assertThat(a).isNotEqualTo(b);
   }
+
+  @Test
+  void failedParsingIsNotAnIgnoredDelivery() {
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> adapter.parseEvent("{"))
+        .isInstanceOf(IllegalStateException.class);
+  }
 }

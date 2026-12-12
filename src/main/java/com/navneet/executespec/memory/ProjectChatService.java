@@ -43,7 +43,6 @@ import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import lombok.RequiredArgsConstructor;
@@ -77,6 +76,8 @@ public class ProjectChatService {
   private final ContextSanitizer contextSanitizer;
   private final RunCostTracker costTracker;
   private final ProjectChatPolicyResolver projectChatPolicyResolver;
+  private final ProjectChatHistoryLifecycle historyLifecycle;
+  private final com.navneet.executespec.agent.PromptAssembler promptAssembler;
 
   public List<ProjectChatMessage> history(String projectId, AppUserDetails principal) {
     projectAccessGuard.assertCanRead(projectId, principal);
@@ -90,11 +91,10 @@ public class ProjectChatService {
    *
    * @return number of rows deleted
    */
-  @Transactional
   public int clearHistory(String projectId, AppUserDetails principal) {
     if (projectId == null || projectId.isBlank()) return 0;
     projectAccessGuard.assertCanWrite(projectId, principal);
-    int deleted = chatRepo.deleteByProjectId(projectId);
+    int deleted = historyLifecycle.clear(projectId, principal);
     log.info("ProjectChatService cleared {} chat messages for project={}", deleted, projectId);
     return deleted;
   }
@@ -117,7 +117,8 @@ public class ProjectChatService {
    * nothing meaningful to compact yet, so the caller gets a 409 (handled in the controller) rather
    * than wasting an LLM call.
    */
-  @Transactional
+  @org.springframework.transaction.annotation.Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
   public CompactResult compactHistory(String projectId, AppUserDetails principal) {
     if (projectId == null || projectId.isBlank()) {
       throw new IllegalArgumentException("projectId required");
@@ -128,7 +129,8 @@ public class ProjectChatService {
             .findById(projectId)
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "project"));
 
-    List<ProjectChatMessage> messages = chatRepo.findByProjectIdOrderByCreatedAtAsc(projectId);
+    var snapshot = historyLifecycle.prepareCompaction(projectId, principal);
+    List<ProjectChatMessage> messages = snapshot.messages();
     if (messages.size() < COMPACT_MIN_TOTAL) {
       throw new IllegalStateException(
           "Not enough history to compact (need ≥ "
@@ -140,26 +142,13 @@ public class ProjectChatService {
 
     int splitAt = messages.size() - COMPACT_KEEP_TAIL;
     List<ProjectChatMessage> toCompact = messages.subList(0, splitAt);
-    List<ProjectChatMessage> toKeep = messages.subList(splitAt, messages.size());
 
     StringBuilder transcript = new StringBuilder();
     for (ProjectChatMessage m : toCompact) {
       transcript.append(m.getRole()).append(": ").append(m.getContent()).append("\n\n");
     }
 
-    String system =
-        "You are summarising the early portion of a project chat so the assistant "
-            + "can keep the conversation grounded without re-reading every message.\n\n"
-            + "Rules:\n"
-            + "- Output a single ASSISTANT-voice summary in 2-4 paragraphs of natural prose.\n"
-            + "- Lead with WHAT WAS DECIDED (concrete features, libraries, file paths, names).\n"
-            + "- Then WHAT WAS RULED OUT and why.\n"
-            + "- Then OPEN QUESTIONS the user has flagged but not resolved.\n"
-            + "- Preserve every concrete identifier (endpoint paths, table names, env vars, "
-            + "  file paths, library names). These are the anchors future answers will cite.\n"
-            + "- Drop chit-chat, restatement, and meta-commentary.\n"
-            + "- Begin with a single line marker: '[Summary of earlier conversation]' so the "
-            + "  user can see at a glance which message is the compaction.";
+    String system = promptAssembler.assemble("project-chat-compactor.md");
 
     LlmProvider provider = projectProviderResolver.resolve(project);
     String compactContextId = "compact-" + java.util.UUID.randomUUID();
@@ -213,46 +202,10 @@ public class ProjectChatService {
     }
 
     if (summary == null) {
-      // Deterministic fallback — concatenate first/last user messages so the
-      // summary still carries the strongest anchors when the LLM call dies.
-      StringBuilder fb = new StringBuilder("[Summary of earlier conversation]\n\n");
-      ProjectChatMessage firstUser =
-          toCompact.stream().filter(m -> "USER".equals(m.getRole())).findFirst().orElse(null);
-      ProjectChatMessage lastUser = null;
-      for (ProjectChatMessage m : toCompact) {
-        if ("USER".equals(m.getRole())) lastUser = m;
-      }
-      if (firstUser != null)
-        fb.append("First ask: ").append(firstUser.getContent().trim()).append("\n\n");
-      if (lastUser != null && lastUser != firstUser)
-        fb.append("Most recent ask: ").append(lastUser.getContent().trim()).append("\n\n");
-      fb.append("(LLM summary unavailable — showing first/last user asks for context.)");
-      summary = fb.toString();
+      throw new IllegalStateException("Summary unavailable; chat history was preserved");
     }
-
-    // Atomic swap: delete the compacted range, insert one summary message,
-    // keep the tail untouched. All inside the @Transactional boundary so a
-    // crash mid-write doesn't leave the chat in a half-compacted state.
-    chatRepo.deleteAll(toCompact);
-    chatRepo.flush();
-    ProjectChatMessage summaryMsg =
-        ProjectChatMessage.builder()
-            .projectId(projectId)
-            .orgId(project.getOrgId())
-            .userId(toCompact.get(toCompact.size() - 1).getUserId())
-            .role("ASSISTANT")
-            .content(contextSanitizer.sanitizeOutput(summary))
-            .build();
-    chatRepo.save(summaryMsg);
-
-    int totalAfter = 1 + toKeep.size();
-    log.info(
-        "ProjectChatService compacted project={} compactedFrom={} kept={} totalAfter={}",
-        projectId,
-        toCompact.size(),
-        toKeep.size(),
-        totalAfter);
-    return new CompactResult(toCompact.size(), toKeep.size(), totalAfter);
+    String sanitized = contextSanitizer.sanitizeOutput(summary);
+    return historyLifecycle.publishCompaction(snapshot, COMPACT_KEEP_TAIL, sanitized, principal);
   }
 
   /**
@@ -353,7 +306,8 @@ public class ProjectChatService {
    * V82 contract — chat without project-action tools. Kept so any non-controller caller (tests,
    * scripts) doesn't need a PAT.
    */
-  @Transactional
+  @org.springframework.transaction.annotation.Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
   public ProjectChatMessage send(
       String projectId, String orgId, AppUserDetails principal, String userText) {
     return send(projectId, orgId, principal, userText, null);
@@ -388,7 +342,8 @@ public class ProjectChatService {
    * through the matching {@link ToolCallback}, append a {@link ToolResponseMessage}, and re-call
    * the LLM until the model stops emitting tool calls (or we hit {@link #MAX_TOOL_ROUNDS}).
    */
-  @Transactional
+  @org.springframework.transaction.annotation.Transactional(
+      propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
   public ProjectChatMessage send(
       String projectId, String orgId, AppUserDetails principal, String userText, String callerPat) {
     projectAccessGuard.assertCanWrite(projectId, principal);
@@ -422,7 +377,7 @@ public class ProjectChatService {
             .role("USER")
             .content(normalizedUserText)
             .build();
-    chatRepo.save(userMsg);
+    var admittedTurn = historyLifecycle.begin(userMsg, principal);
 
     List<Message> conversation = new ArrayList<>(buildMessages(project, userId));
 
@@ -675,8 +630,7 @@ public class ProjectChatService {
             .tokensIn(totalTokensIn == 0 ? null : totalTokensIn)
             .tokensOut(totalTokensOut == 0 ? null : totalTokensOut)
             .build();
-    chatRepo.save(assistantMsg);
-    return assistantMsg;
+    return historyLifecycle.finish(admittedTurn, assistantMsg, principal);
   }
 
   static List<ToolCallback> readOnlyModelTools(List<ToolCallback> tools) {

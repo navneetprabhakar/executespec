@@ -33,7 +33,7 @@ public class BillingWebhookController {
    * <p>NOT behind JWT auth — authenticated via HMAC signature. SecurityConfig must have:
    * .requestMatchers(POST, "/api/webhooks/razorpay").permitAll()
    *
-   * <p>ALWAYS returns 200 to prevent Razorpay from retrying. Raw payload is stored in
+   * <p>Acknowledges committed or durably deferred deliveries. Raw payload is stored in
    * billing_webhook_event for audit + reprocessing.
    */
   @PostMapping("/razorpay")
@@ -51,9 +51,13 @@ public class BillingWebhookController {
     } catch (SecurityException e) {
       log.warn("Webhook rejected: {}", e.getMessage());
       return ResponseEntity.status(401).build();
+    } catch (
+        com.navneet.executespec.billing.exception.UnresolvedWebhookDependencyException deferred) {
+      log.warn("Signed webhook retained for replay", deferred);
+      return ResponseEntity.ok().build();
     } catch (Exception e) {
-      // Log but return 200 — we stored the raw payload, can reprocess later
-      log.error("Webhook processing error (returning 200): {}", e.getMessage(), e);
+      log.error("Webhook delivery did not commit. Reconcile if no receipt exists", e);
+      return ResponseEntity.ok().build();
     }
 
     return ResponseEntity.ok().build();
@@ -65,7 +69,7 @@ public class BillingWebhookController {
    * <p>NOT behind JWT auth — authenticated via Stripe-Signature header. SecurityConfig must have:
    * .requestMatchers(POST, "/api/webhooks/stripe").permitAll()
    *
-   * <p>ALWAYS returns 200 to prevent Stripe from retrying.
+   * <p>Preserve the original acknowledgement. Only admitted receipts can be retried locally.
    */
   @PostMapping("/stripe")
   public ResponseEntity<Void> handleStripeWebhook(
@@ -104,13 +108,18 @@ public class BillingWebhookController {
         markWebhookStatus(logEntry, "PROCESSED");
       } catch (Exception e) {
         markWebhookStatus(logEntry, "FAILED");
-        // Log but return 200 — prevent Stripe from retrying; the raw payload is stored for
-        // reprocess.
-        log.error("Stripe webhook processing error (returning 200): {}", e.getMessage(), e);
+        if (e
+            instanceof
+            com.navneet.executespec.billing.exception.UnresolvedWebhookDependencyException) {
+          log.warn("Signed Stripe webhook retained for replay", e);
+          return ResponseEntity.ok().build();
+        }
+        log.error("Webhook delivery did not commit. Reconcile if no receipt exists", e);
+        return ResponseEntity.ok().build();
       }
     } catch (Exception e) {
-      // Log but return 200 — prevent Stripe from retrying
-      log.error("Stripe webhook processing error (returning 200): {}", e.getMessage(), e);
+      log.error("Webhook delivery did not commit. Reconcile if no receipt exists", e);
+      return ResponseEntity.ok().build();
     }
 
     return ResponseEntity.ok().build();
@@ -128,10 +137,12 @@ public class BillingWebhookController {
       if (existing.isPresent()) {
         var entry = existing.get();
         entry.setAttempts(entry.getAttempts() + 1);
-        entry.setProcessingStatus("IGNORED");
-        webhookEventLogRepo.save(entry);
-        log.info("Duplicate webhook ignored: gateway={}, eventId={}", gateway, eventId);
-        return null;
+        if ("PROCESSED".equals(entry.getProcessingStatus())) {
+          webhookEventLogRepo.save(entry);
+          return null;
+        }
+        entry.setProcessingStatus("PROCESSING");
+        return webhookEventLogRepo.save(entry);
       }
 
       String payloadHash = sha256(rawPayload);

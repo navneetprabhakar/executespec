@@ -19,6 +19,8 @@ import java.util.zip.ZipInputStream;
 
 import com.navneet.executespec.config.AgentProperties;
 
+import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.Repository;
 import org.springframework.stereotype.Component;
 
 import lombok.RequiredArgsConstructor;
@@ -70,34 +72,37 @@ public class ArtifactPublicationGuard {
 
     Path candidateList = Files.createTempFile("executespec-publication-candidates-", ".bin");
     try {
-      Process process =
-          new ProcessBuilder(
-                  "git",
-                  "-C",
-                  repoRoot.toString(),
-                  "ls-files",
-                  "-z",
-                  "--stage",
-                  "--cached",
-                  "--others",
-                  "--exclude-standard")
-              .redirectErrorStream(true)
-              .redirectOutput(candidateList.toFile())
-              .start();
-      if (!process.waitFor(GIT_ENUMERATION_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-        process.destroyForcibly();
-        throw new PublicationBlockedException("GIT_CANDIDATE_ENUMERATION_TIMEOUT", "(repository)");
-      }
-      if (process.exitValue() != 0) {
-        throw new PublicationBlockedException("GIT_CANDIDATE_ENUMERATION_FAILED", "(repository)");
-      }
-      if (Files.size(candidateList) > MAX_GIT_PATH_BYTES) {
-        throw new PublicationBlockedException("CANDIDATE_LIST_TOO_LARGE", "(repository)");
-      }
-      byte[] output = Files.readAllBytes(candidateList);
       List<GitCandidate> candidates = new ArrayList<>();
-      for (byte[] record : nulSeparated(output)) {
-        candidates.add(parseGitCandidate(record));
+      long candidateBytes = 0;
+      for (boolean tracked : new boolean[] {true, false}) {
+        List<String> command =
+            new ArrayList<>(List.of("git", "-C", repoRoot.toString(), "ls-files", "-z"));
+        command.addAll(
+            tracked ? List.of("--stage", "--cached") : List.of("--others", "--exclude-standard"));
+        Process process =
+            new ProcessBuilder(command)
+                .redirectErrorStream(true)
+                .redirectOutput(candidateList.toFile())
+                .start();
+        try {
+          if (!process.waitFor(GIT_ENUMERATION_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            throw new PublicationBlockedException(
+                "GIT_CANDIDATE_ENUMERATION_TIMEOUT", "(repository)");
+          }
+          if (process.exitValue() != 0) {
+            throw new PublicationBlockedException(
+                "GIT_CANDIDATE_ENUMERATION_FAILED", "(repository)");
+          }
+          candidateBytes += Files.size(candidateList);
+          if (candidateBytes > MAX_GIT_PATH_BYTES) {
+            throw new PublicationBlockedException("CANDIDATE_LIST_TOO_LARGE", "(repository)");
+          }
+          for (byte[] record : nulSeparated(Files.readAllBytes(candidateList))) {
+            candidates.add(parseGitCandidate(record, tracked));
+          }
+        } finally {
+          if (process.isAlive()) process.destroyForcibly();
+        }
       }
       try (GitBlobReader blobs = new GitBlobReader(repoRoot)) {
         for (GitCandidate candidate : candidates) {
@@ -118,6 +123,11 @@ public class ArtifactPublicationGuard {
           }
           // Tracked entries are additionally scanned on disk: if the caller stages after this gate,
           // the worktree copy is what becomes the commit. Untracked entries only exist on disk.
+          if (candidate.objectId() == null
+              && !Files.exists(
+                  repoRoot.resolve(candidate.relativePath()), LinkOption.NOFOLLOW_LINKS)) {
+            throw new PublicationBlockedException("MISSING_GIT_CANDIDATE", candidate.label());
+          }
           assertRepositoryPathSafe(repoRoot, candidate.relativePath());
         }
       }
@@ -127,6 +137,24 @@ public class ArtifactPublicationGuard {
     } finally {
       Files.deleteIfExists(candidateList);
     }
+  }
+
+  /** Read only the immutable tree named by the prepared receipt, independent of HEAD and index. */
+  public void assertPreparedCommitSafe(String runId, String subPath, String commitId, String treeId)
+      throws IOException {
+    Path root = Path.of(properties.getWorkspace(), runId).toAbsolutePath().normalize();
+    Path repo = root.resolve(subPath).normalize();
+    if (!repo.startsWith(root) || !repo.toRealPath().startsWith(root.toRealPath()))
+      throw new PublicationBlockedException("INVALID_WORKSPACE", "(repository)");
+    try (var git = Git.open(repo.toFile())) {
+      assertCommitSafe(git.getRepository(), commitId, treeId);
+    }
+  }
+
+  public void assertCommitSafe(Repository repository, String commitId, String treeId)
+      throws IOException {
+    GitCommitTreeReader.scan(
+        repository, commitId, treeId, MAX_GIT_PATH_BYTES, scanDeadline(), this::assertStreamSafe);
   }
 
   public void assertFileSafe(Path root, Path file) throws IOException {
@@ -157,11 +185,16 @@ public class ArtifactPublicationGuard {
         }
         assertArchiveEntryNameSafe(entry.getName());
         assertLabelSafe(entry.getName());
-        if (!entry.isDirectory()) {
-          assertStreamSafe(
-              entry.getName(),
-              new BoundedArchiveEntryInputStream(
-                  zip, entry.getName(), totalBytes, maxEntryBytes, maxTotalBytes));
+        var bounded =
+            new BoundedArchiveEntryInputStream(
+                zip, entry.getName(), totalBytes, maxEntryBytes, maxTotalBytes, deadline);
+        if (entry.isDirectory()) {
+          if (bounded.read() != -1) {
+            throw new PublicationBlockedException(
+                "NONEMPTY_ARCHIVE_DIRECTORY", safePath(entry.getName()));
+          }
+        } else {
+          assertStreamSafe(entry.getName(), bounded);
         }
         zip.closeEntry();
       }
@@ -280,7 +313,7 @@ public class ArtifactPublicationGuard {
   }
 
   /** RR-084 — fail closed when the scan has run past its wall-clock budget. */
-  private static void assertScanWithinBudget(long deadlineNanos) throws IOException {
+  static void assertScanWithinBudget(long deadlineNanos) throws IOException {
     if (System.nanoTime() > deadlineNanos) {
       throw new PublicationBlockedException("ARCHIVE_SCAN_TIME_BUDGET_EXCEEDED", "(archive)");
     }
@@ -300,12 +333,17 @@ public class ArtifactPublicationGuard {
   }
 
   /**
-   * Parses one {@code git ls-files -z --stage --cached --others --exclude-standard} record from its
-   * RAW bytes. Tracked entries are {@code <mode> <oid> <stage>\t<path>}; untracked entries carry
-   * the bare path. Path bytes on Unix are arbitrary, so they are kept as bytes and only decoded as
-   * a bounded label — never used to decide whether the content was inspected (RR-081).
+   * Parses one separately enumerated tracked or untracked {@code git ls-files -z} record from its
+   * RAW bytes. The enumeration mode, never path text, selects the grammar. Tracked entries are
+   * {@code <mode> <oid> <stage>\t<path>}; untracked entries carry the bare path. Path bytes on Unix
+   * are arbitrary, so they are kept as bytes and only decoded as a bounded label — never used to
+   * decide whether the content was inspected (RR-081).
    */
-  static GitCandidate parseGitCandidate(byte[] record) {
+  static GitCandidate parseGitCandidate(byte[] record, boolean tracked) throws IOException {
+    if (!tracked) {
+      return new GitCandidate(
+          new String(record, StandardCharsets.UTF_8), isStrictUtf8(record), null, false);
+    }
     int tab = -1;
     for (int i = 0; i < record.length; i++) {
       if (record[i] == '\t') {
@@ -313,20 +351,26 @@ public class ArtifactPublicationGuard {
         break;
       }
     }
-    byte[] pathBytes =
-        tab < 0 ? record : java.util.Arrays.copyOfRange(record, tab + 1, record.length);
+    if (tab < 0 || tab == record.length - 1)
+      throw new PublicationBlockedException("INVALID_GIT_INDEX_RECORD", "(repository)");
+    byte[] pathBytes = java.util.Arrays.copyOfRange(record, tab + 1, record.length);
     boolean decodable = isStrictUtf8(pathBytes);
     String path = new String(pathBytes, StandardCharsets.UTF_8);
-    if (tab < 0) return new GitCandidate(path, decodable, null, false);
 
     String metadata = new String(record, 0, tab, StandardCharsets.UTF_8);
     String[] fields = metadata.split(" ");
-    boolean gitlink = fields.length > 0 && "160000".equals(fields[0]);
-    String objectId = fields.length > 1 && isHexObjectId(fields[1]) ? fields[1] : null;
+    if (fields.length != 3
+        || !fields[0].matches("(?:100644|100755|120000|160000)")
+        || !isHexObjectId(fields[1])
+        || !fields[2].matches("[0-3]")) {
+      throw new PublicationBlockedException("INVALID_GIT_INDEX_RECORD", "(repository)");
+    }
+    boolean gitlink = "160000".equals(fields[0]);
+    String objectId = fields[1];
     return new GitCandidate(path, decodable, objectId, gitlink);
   }
 
-  private static boolean isStrictUtf8(byte[] bytes) {
+  static boolean isStrictUtf8(byte[] bytes) {
     try {
       StandardCharsets.UTF_8
           .newDecoder()
@@ -340,7 +384,7 @@ public class ArtifactPublicationGuard {
   }
 
   private static boolean isHexObjectId(String value) {
-    if (value == null || value.length() < 40 || value.length() > 64) return false;
+    if (value == null || (value.length() != 40 && value.length() != 64)) return false;
     for (int i = 0; i < value.length(); i++) {
       char c = value.charAt(i);
       boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
@@ -382,7 +426,7 @@ public class ArtifactPublicationGuard {
   }
 
   /** Callback shape shared with {@link #assertStreamSafe(String, InputStream)}. */
-  private interface StreamAssertion {
+  interface StreamAssertion {
     void assertSafe(String label, InputStream content) throws IOException;
   }
 
@@ -497,14 +541,17 @@ public class ArtifactPublicationGuard {
     private final long maxEntryBytes;
     private final long maxTotalBytes;
     private long entryBytes;
+    private final long deadline;
 
     private BoundedArchiveEntryInputStream(
         InputStream delegate,
         String label,
         long[] totalBytes,
         long maxEntryBytes,
-        long maxTotalBytes) {
+        long maxTotalBytes,
+        long deadline) {
       super(delegate);
+      this.deadline = deadline;
       this.label = label;
       this.totalBytes = totalBytes;
       this.maxEntryBytes = maxEntryBytes;
@@ -513,14 +560,18 @@ public class ArtifactPublicationGuard {
 
     @Override
     public int read() throws IOException {
-      int value = super.read();
+      assertScanWithinBudget(deadline);
+      int value = in.read();
+      assertScanWithinBudget(deadline);
       if (value != -1) count(1);
       return value;
     }
 
     @Override
     public int read(byte[] bytes, int offset, int length) throws IOException {
-      int read = super.read(bytes, offset, length);
+      assertScanWithinBudget(deadline);
+      int read = in.read(bytes, offset, length);
+      assertScanWithinBudget(deadline);
       if (read > 0) count(read);
       return read;
     }

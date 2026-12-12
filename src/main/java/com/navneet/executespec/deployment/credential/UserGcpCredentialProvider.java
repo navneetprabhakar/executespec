@@ -2,6 +2,7 @@ package com.navneet.executespec.deployment.credential;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
 import java.util.Optional;
 
 import com.google.auth.oauth2.GoogleCredentials;
@@ -25,6 +26,48 @@ public class UserGcpCredentialProvider {
 
   private final DeploymentCredentialRepository credentialRepo;
   private final CredentialEncryptionService encryptionService;
+
+  /** One resolution binds the durable row identity and cloud target to the decrypted credential. */
+  public record ResolvedCredential(
+      String credentialId, String gcpProjectId, GoogleCredentials credentials) {}
+
+  public ResolvedCredential resolveForDeployment(String userId, String projectId) {
+    DeploymentCredential row =
+        resolveCredential(userId, projectId)
+            .orElseThrow(() -> new IllegalStateException("No GCP deployment credential available"));
+    return bind(row, userId, null);
+  }
+
+  /** Recovery must never silently substitute a new default or another cloud project. */
+  public ResolvedCredential resolveRecorded(
+      String userId, String credentialId, String gcpProjectId) {
+    if (credentialId == null
+        || credentialId.isBlank()
+        || gcpProjectId == null
+        || gcpProjectId.isBlank()) {
+      throw new IllegalStateException("Deployment has no complete recorded credential binding");
+    }
+    DeploymentCredential row =
+        credentialRepo
+            .findById(credentialId)
+            .orElseThrow(
+                () -> new IllegalStateException("Recorded deployment credential is unavailable"));
+    return bind(row, userId, gcpProjectId);
+  }
+
+  private ResolvedCredential bind(DeploymentCredential row, String userId, String expectedProject) {
+    if (userId == null
+        || !Objects.equals(userId, row.getUserId())
+        || !"GCP".equals(row.getCloudProvider())
+        || row.getId() == null
+        || row.getGcpProjectId() == null
+        || row.getGcpProjectId().isBlank()
+        || (expectedProject != null && !expectedProject.equals(row.getGcpProjectId()))) {
+      throw new IllegalStateException("Deployment credential identity no longer matches");
+    }
+    return new ResolvedCredential(
+        row.getId(), row.getGcpProjectId(), decryptToGoogleCredentials(row));
+  }
 
   /** Load and decrypt the user's GCP credentials (user-level default). */
   public Optional<GoogleCredentials> getCredentials(String userId) {

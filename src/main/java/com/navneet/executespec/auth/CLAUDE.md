@@ -214,11 +214,11 @@ Auth, account, org, project, RBAC, PAT, OAuth, and user-level client preferences
 ## OAuth Return URLs
 
 - Google/GitHub login is enabled only for `local` and shared `dev`. Local credentials live in the
-  ignored `application-local.yml`; dev credentials are repository secrets injected by
-  `deploy.yml`. Production and benchmark profiles do not declare social-login registrations.
+  ignored `application-local.yml`; shared dev credentials must be supplied through the
+  operator-managed deployment environment. Production and benchmark profiles do not declare social-login registrations.
 
 - Browser OAuth success uses `auth.oauth.app-return-url` (`APP_SURFACE_RETURN_URL`, defaulting to `app.cors.app-return-url`) as the exact `/auth/callback` target. Do not use `app.mail.base-url` for OAuth; local backend-served mail links and Vite app OAuth callbacks can intentionally be different origins.
-- Deployed profiles (`dev`, `benchmark`, `prod`) must pin non-local `auth.oauth.app-return-url` / `app.cors.*-return-url` defaults, and the deploy workflow must upsert `APP_SURFACE_RETURN_URL`, `BUILD_SURFACE_RETURN_URL`, and `APP_MAIL_BASE_URL` from the resolved public URL. Otherwise OAuth and email links can silently fall back to localhost.
+- Deployed profiles (`dev`, `benchmark`, `prod`) must pin non-local `auth.oauth.app-return-url` / `app.cors.*-return-url` defaults, and operator-managed deployment must upsert `APP_SURFACE_RETURN_URL`, `BUILD_SURFACE_RETURN_URL`, and `APP_MAIL_BASE_URL` from the resolved public URL. Otherwise OAuth and email links can silently fall back to localhost.
 - `OAuthRedirectCookieFilter` stores a bounded strict same-origin application path (including query
   and hash) in the short-lived HttpOnly `es_oauth_redirect` cookie. It rejects schemes,
   authorities, protocol-relative/encoded-authority paths, backslashes and control characters, and
@@ -331,3 +331,23 @@ and membership for admission and each delivery check. Access-JWT fallback retain
 epoch checks; PAT fallback retains current persisted revocation/expiry and route scopes.
 No JPA dependency was added to the early JWT/filter construction path. Global epoch propagation
 still follows FeatureFlagService's Redis invalidation and 60-second fallback refresh.
+
+## Verification and refresh grant consumption (2026-12-11)
+
+Email verification locks the current user, permits only ACTIVE/PENDING_VERIFICATION and consumes
+the existing expiring capability with `claimIfUnused` before activation. Both verification
+entrypoints share this transition. Suspended/deleted accounts cannot be reactivated by an old link.
+Refresh rotation locks the user before consuming the old JTI and mints access/refresh credentials
+inside that transaction. Logout uses the same user-before-grant order and retains epoch revocation.
+The controller only writes the returned cookie; response and cookie contracts are unchanged.
+
+OAuth identity discovery selects IDs before loading a locked account, avoiding a stale entity in
+the persistence context. New accounts and pending-account activation require provider-verified
+canonical email; existing ACTIVE accounts with an exact stable provider identity retain login
+compatibility. Email linking activates eligible pending accounts, and current suspended status is
+never overwritten. No credentials are introduced into redirect URLs.
+
+Audit writes normalize new createdAt values to microsecond precision before hashing, matching
+PostgreSQL timestamp storage. Existing v1/v2 verification and historical rows remain unchanged;
+this does not rewrite or conceal historical chain breaks. Real PostgreSQL roundtrip/chain tests
+cover nanosecond input, alongside the existing legacy verification tests.

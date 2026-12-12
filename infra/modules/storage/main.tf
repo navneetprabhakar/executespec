@@ -18,7 +18,7 @@ resource "google_storage_bucket" "deploy" {
       type = "Delete"
     }
     condition {
-      num_newer_versions = 20  # Keep last 20 versions
+      num_newer_versions = 20 # Keep last 20 versions
     }
   }
 
@@ -43,15 +43,8 @@ resource "google_storage_bucket" "workspaces" {
 
   uniform_bucket_level_access = true
 
-  lifecycle_rule {
-    action {
-      type = "Delete"
-    }
-    condition {
-      age = 30  # Delete workspace archives older than 30 days
-    }
-  }
-
+  # Age cannot establish that a generation is unreferenced. Application retention
+  # must release evidence holds before deleting a workspace archive.
   labels = var.labels
 }
 

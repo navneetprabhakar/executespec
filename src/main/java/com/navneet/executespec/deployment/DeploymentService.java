@@ -58,6 +58,7 @@ public class DeploymentService {
   private final TierConfigRepository tierConfigRepo;
   private final PublicationAdmissionService publicationAdmissionService;
   private final BrownfieldHttpContractGuard brownfieldHttpContractGuard;
+  private final DeploymentResources resources;
 
   @PostConstruct
   public void validatePrerequisites() {
@@ -72,24 +73,26 @@ public class DeploymentService {
 
     // Docker
     try {
-      Process p = new ProcessBuilder("docker", "info").redirectErrorStream(true).start();
-      p.getInputStream().readAllBytes();
-      p.waitFor();
-      log.info("✓ Docker available");
+      var result =
+          CloudRunProcess.runBounded(
+              new ProcessBuilder("docker", "info").redirectErrorStream(true),
+              java.time.Duration.ofSeconds(20));
+      if (result.finished() && result.exitCode() == 0) log.info("✓ Docker available");
+      else log.warn("✗ Docker probe failed or timed out — deploys will fail at build step");
     } catch (Exception e) {
       log.warn("✗ Docker not available — deploys will fail at build step");
     }
 
+    if (Thread.currentThread().isInterrupted()) return;
     // gcloud
     try {
-      Process p =
-          new ProcessBuilder(
-                  "gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)")
-              .start();
-      String stdout = new String(p.getInputStream().readAllBytes()).trim();
-      p.getErrorStream().readAllBytes(); // discard gcloud runtime warnings; auth data is stdout
-      p.waitFor();
-      String account = firstGcloudValue(stdout);
+      var result =
+          CloudRunProcess.runGcloudSeparate(
+              new ProcessBuilder(
+                  "gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)"),
+              java.time.Duration.ofSeconds(20));
+      String account =
+          result.finished() && result.exitCode() == 0 ? firstGcloudValue(result.stdout()) : "";
       if (!account.isBlank()) {
         log.info("✓ GCP auth: {}", account);
       } else {
@@ -224,7 +227,7 @@ public class DeploymentService {
               props.gcpRegion(),
               props.ttlDays());
       deployment.setDockerfilePath(workspacePath.resolve("Dockerfile").toString());
-      deploymentRepo.save(deployment);
+      resources.register(deployment);
 
       // SSE: deployment started
       sseBroadcaster.emit(runId, RunEvent.deployStarted(runId, versionTag, strategy.type().name()));
@@ -448,7 +451,7 @@ public class DeploymentService {
           "No revision name recorded for deployment " + deploymentId + " — cannot rollback");
     }
 
-    cloudRun.rollbackToRevision(target.getServiceName(), target.getRevisionName());
+    resources.rollback(target);
     log.info("Rolled back to deployment {} revision {}", deploymentId, target.getRevisionName());
   }
 
@@ -486,28 +489,26 @@ public class DeploymentService {
   /**
    * Shared cleanup logic — used by both TTL job and manual deletion.
    *
-   * @return {@code true} when the cloud resources were removed; {@code false} when cleanup failed
-   *     (the row is marked FAILED for later retry). The TTL job ignores the result; manual deletion
-   *     surfaces the failure (RR-1399).
+   * @return true on successful or already completed cleanup. A failed resource stage retains
+   *     CLEANING_UP for the scheduler. Manual callers receive a failure.
    */
   boolean cleanupDeployment(Deployment d, String reason) {
-    d.setStatus(DeployStatus.CLEANING_UP);
-    deploymentRepo.save(d);
     try {
-      cloudRun.deleteService(d.getServiceName());
-      cloudRun.deleteImage(d.getImageUri());
-      d.markDeleted();
-      deploymentRepo.save(d);
-      sseBroadcaster.emit(
-          d.getRunId(), RunEvent.deployDeleted(d.getRunId(), d.getVersionTag(), reason));
-      log.info("Cleaned up deployment: {} (reason: {})", d.getVersionTag(), reason);
-      return true;
-    } catch (Exception e) {
-      log.error("Cleanup failed for {}: {}", d.getVersionTag(), e.getMessage());
-      d.markFailed("Cleanup failed: " + e.getMessage());
-      deploymentRepo.save(d);
+      if (!resources.request(d, "ttl_expired".equals(reason))) return true;
+      resources.settleService(d);
+      if (!resources.settleImage(d)) return true;
+    } catch (Exception failure) {
+      if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+      log.error("Cleanup remains unresolved for {}", d.getId(), failure);
       return false;
     }
+    try {
+      sseBroadcaster.emit(
+          d.getRunId(), RunEvent.deployDeleted(d.getRunId(), d.getVersionTag(), reason));
+    } catch (RuntimeException failure) {
+      log.warn("Deployment deleted but event delivery failed for {}", d.getId(), failure);
+    }
+    return true;
   }
 
   private Deployment createFailed(String runId, String error) {

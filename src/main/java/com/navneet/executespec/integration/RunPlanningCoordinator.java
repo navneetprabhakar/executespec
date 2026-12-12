@@ -237,7 +237,10 @@ class RunPlanningCoordinator {
             String.format("%.6f", coherenceCost));
       } else if (mode == OutlinePlannerAgent.Mode.FULL_PLAN) {
         PlanSafetyContractEnricher.Result enriched =
-            PlanSafetyContractEnricher.enrich(plan, effectiveReq.spec());
+            PlanSafetyContractEnricher.enrich(
+                plan,
+                effectiveReq.spec(),
+                effectiveReq.context() == null ? null : effectiveReq.context().workspaceRoot());
         plan = enriched.plan();
         if (enriched.contractsApplied() > 0) {
           log.info(
@@ -351,7 +354,10 @@ class RunPlanningCoordinator {
       throw new IllegalStateException("LARGE outline returned 0 skeleton tasks");
     }
     PlanSafetyContractEnricher.Result skeletonSafety =
-        PlanSafetyContractEnricher.enrich(skeleton, effectiveReq.spec());
+        PlanSafetyContractEnricher.enrich(
+            skeleton,
+            effectiveReq.spec(),
+            effectiveReq.context() == null ? null : effectiveReq.context().workspaceRoot());
     skeleton = skeletonSafety.plan();
     if (skeletonSafety.contractsApplied() > 0) {
       log.info(
@@ -674,7 +680,8 @@ class RunPlanningCoordinator {
       return TaskExecutionBriefCompiler.compileExecutable(
           com.navneet.executespec.agent.SingleShotArtifactContract.bindRequiredPaths(
               normalized, req.spec()),
-          req.spec());
+          req.spec(),
+          rootCtx == null ? null : rootCtx.workspaceRoot());
     } catch (TaskExecutionBriefCompiler.ExecutablePlanContractException firstRejection) {
       persistRejectedPlanDiagnostic(runId, normalized);
       List<String> violations =
@@ -729,7 +736,8 @@ class RunPlanningCoordinator {
         return TaskExecutionBriefCompiler.compileExecutable(
             com.navneet.executespec.agent.SingleShotArtifactContract.bindRequiredPaths(
                 repairedCandidate, req.spec()),
-            req.spec());
+            req.spec(),
+            rootCtx == null ? null : rootCtx.workspaceRoot());
       } catch (TaskExecutionBriefCompiler.ExecutablePlanContractException exhausted) {
         persistRejectedPlanDiagnostic(runId, repairedCandidate);
         List<String> remaining =
@@ -806,7 +814,8 @@ class RunPlanningCoordinator {
       return TaskExecutionBriefCompiler.compileExecutable(
           com.navneet.executespec.agent.SingleShotArtifactContract.bindRequiredPaths(
               escalatedCandidate, req.spec()),
-          req.spec());
+          req.spec(),
+          rootCtx == null ? null : rootCtx.workspaceRoot());
     } catch (TaskExecutionBriefCompiler.ExecutablePlanContractException finalRejection) {
       persistRejectedPlanDiagnostic(runId, escalatedCandidate);
       throw new PlannerRecoveryPolicyBlockedException(

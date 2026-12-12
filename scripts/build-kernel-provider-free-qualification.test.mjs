@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 
-test("provider-free ten-category A/B/C qualification passes declared gates", () => {
+test("provider-free ten-category A/B/C reference model cannot qualify production", () => {
   const directory = fs.mkdtempSync(
     path.join(os.tmpdir(), "build-kernel-qualification-"),
   );
@@ -22,6 +22,8 @@ test("provider-free ten-category A/B/C qualification passes declared gates", () 
 
   assert.equal(result.status, 0, result.stderr || result.stdout);
   const report = JSON.parse(fs.readFileSync(output, "utf8"));
+  assert.equal(report.qualifiesProduction, false);
+  assert.equal(report.productionKernelExecuted, false);
   assert.equal(report.corpusSize, 10);
   assert.equal(report.qualificationKind, "PROVIDER_FREE_SCRIPTED_MECHANISM");
   assert.ok(report.upliftPercentagePoints >= 20);

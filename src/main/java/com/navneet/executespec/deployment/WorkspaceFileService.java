@@ -712,24 +712,11 @@ public class WorkspaceFileService {
         new ProcessBuilder("git", "status", "--porcelain", "--untracked-files=all")
             .directory(repoDir.toFile())
             .redirectErrorStream(true);
-    Process p = pb.start();
-    List<String> lines = new ArrayList<>();
-    try (var br =
-        new java.io.BufferedReader(
-            new java.io.InputStreamReader(
-                p.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
-      String line;
-      while ((line = br.readLine()) != null) lines.add(line);
-    }
-    boolean done = p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS);
-    if (!done) {
-      p.destroyForcibly();
-      throw new IOException("git status timed out");
-    }
-    if (p.exitValue() != 0) {
-      throw new IOException("git status exit=" + p.exitValue());
-    }
-    return lines;
+    var result = BoundedProcess.runSeparate(pb, java.time.Duration.ofSeconds(15));
+    if (!result.finished()) throw new IOException("git status timed out or output unavailable");
+    if (result.exitCode() != 0) throw new IOException("git status exit=" + result.exitCode());
+    if (result.stdoutTruncated()) throw new IOException("git status output exceeded capture limit");
+    return result.stdout().lines().toList();
   }
 
   /** Map porcelain v1 2-char code → our coarse Status enum. */

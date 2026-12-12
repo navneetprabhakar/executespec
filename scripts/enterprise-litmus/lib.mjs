@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, open, rm, link } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -1791,7 +1791,7 @@ export function newManifest(input = {}) {
       `litmus-${new Date()
         .toISOString()
         .replace(/[^0-9]/g, '')
-        .slice(0, 14)}`,
+        .slice(0, 14)}-${randomUUID()}`,
     state: 'NEW',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -1948,6 +1948,7 @@ function materializeEvidence(manifest, next, evidence) {
         throw new Error(
           'PREFLIGHTED.deployWorkflowRunUrl must be an exact GitHub Actions run URL',
         );
+      deploymentRunPath(evidence.deployWorkflowRunUrl, evidence.deployWorkflowRunId);
       if (evidence.deployConclusion !== 'SUCCESS')
         throw new Error('PREFLIGHTED.deployConclusion must be SUCCESS');
       assertString(evidence.providerState, 'PREFLIGHTED.providerState');
@@ -2393,6 +2394,8 @@ function materializeEvidence(manifest, next, evidence) {
         updated.heroes.some((hero) => hero.runId === evidence.runId)
       )
         throw new Error('Continuation run must be distinct');
+      if (evidence.parentRunId !== updated.postMerge.merge?.runId)
+        throw new Error('Continuation parent must be the merged hero run');
       assertSha(evidence.sourceSha, 'CONTINUATION_VERIFIED.sourceSha');
       if (
         evidence.sourceSha !== updated.postMerge.merge?.mergedSha ||
@@ -2435,6 +2438,8 @@ function materializeEvidence(manifest, next, evidence) {
         evidence.conclusion !== 'FAILURE'
       )
         throw new Error('CI failure must identify failed fixture-ci');
+      if (evidence.prNumber !== updated.postMerge.continuation?.prNumber)
+        throw new Error('Failed CI must belong to the continuation PR');
       assertSha(evidence.headSha, 'CI_FAILURE_CREATED.headSha');
       assertDigest(
         evidence.testContractSha256,
@@ -2468,6 +2473,9 @@ function materializeEvidence(manifest, next, evidence) {
       );
       const failure = updated.postMerge.ciFailure;
       assertString(evidence.fixRunId, 'CI_FIX_VERIFIED.fixRunId');
+      if (updated.heroes.some(hero => hero.runId === evidence.fixRunId) ||
+          evidence.fixRunId === updated.postMerge.continuation?.runId)
+        throw new Error('CI fix requires a distinct run');
       if (
         evidence.prNumber !== failure?.prNumber ||
         evidence.checkName !== 'fixture-ci' ||
@@ -2861,6 +2869,7 @@ export function auditManifestCompleteness(manifest) {
     throw new Error('Completion audit: merged SHA refresh proof is incomplete');
   }
   if (
+    manifest.postMerge.continuation?.parentRunId !== merge.runId ||
     manifest.postMerge.continuation?.sourceSha !== merge.mergedSha ||
     manifest.postMerge.continuation?.status !== 'COMPLETE'
   ) {
@@ -2869,6 +2878,9 @@ export function auditManifestCompleteness(manifest) {
   if (
     !manifest.postMerge.ciFailure ||
     !manifest.postMerge.ciFix ||
+    manifest.postMerge.ciFailure.prNumber !== manifest.postMerge.continuation.prNumber ||
+    manifest.heroes.some(hero => hero.runId === manifest.postMerge.ciFix.fixRunId) ||
+    manifest.postMerge.ciFix.fixRunId === manifest.postMerge.continuation.runId ||
     manifest.postMerge.ciFailure.prNumber !==
       manifest.postMerge.ciFix.prNumber ||
     manifest.postMerge.ciFailure.testContractSha256 !==
@@ -3224,21 +3236,185 @@ export function invalidateManifest(manifest, reason) {
   return updated;
 }
 
-export async function loadManifest(file) {
-  return validateManifest(JSON.parse(await readFile(file, 'utf8')));
+const versions = new WeakMap();
+
+async function syncPath(file) {
+  const handle = await open(file, 'r');
+  try { await handle.sync(); } finally { await handle.close(); }
 }
 
-export async function saveManifest(file, manifest) {
-  validateManifest(manifest);
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.${process.pid}.tmp`;
-  await writeFile(
-    temporary,
-    `${JSON.stringify(redactValue(manifest), null, 2)}\n`,
-    { mode: 0o600 },
-  );
-  await rename(temporary, file);
+async function persistExclusive(file, bytes) {
+  const handle = await open(file, 'wx', 0o600);
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+  } finally { await handle.close(); }
 }
+
+export class CampaignRepository {
+  constructor(file) { this.file = path.resolve(file); }
+
+  async load() {
+    const raw = await readFile(this.file, 'utf8');
+    const value = validateManifest(JSON.parse(raw));
+    versions.set(value, {file:this.file, digest:sha256(raw), id:value.campaignId});
+    return value;
+  }
+
+  async remoteIdentity(manifest) {
+    const receipt = JSON.parse(await readFile(this.file + '.create.receipt','utf8'));
+    if (receipt.operation !== 'create' || receipt.campaign !== manifest.campaignId ||
+        receipt.repo !== manifest.fixture.repoFullName || receipt.base !== manifest.fixture.baseSha ||
+        typeof receipt.remoteId !== 'string' || !receipt.remoteId.trim())
+      throw new Error('Missing matching fixture identity');
+    return receipt.remoteId;
+  }
+
+  // Only finish a local transition with a durable success receipt. Never replay a remote command.
+  async reconcile(observeCreation, observeDeletion) {
+    const lock = this.file + '.lock';
+    const pending = this.file + '.pending';
+    const temp = this.file + '.' + randomUUID() + '.tmp';
+    const parent = path.dirname(this.file);
+    await mkdir(lock, {mode:0o700});
+    try {
+      const raw = await readFile(pending,'utf8');
+      const intent = JSON.parse(raw);
+      if (intent.version !== 1 || !['create','delete'].includes(intent.operation))
+        throw new Error('Unknown fixture operation');
+      const next = validateManifest(intent.proposed);
+      const file = this.file + '.' + intent.operation + '.receipt';
+      const bytes = JSON.stringify(next,null,2) + '\n';
+      const origin = await readFile(this.file);
+      const current = sha256(origin);
+      let receipt;
+      try {
+        receipt = JSON.parse(await readFile(file,'utf8'));
+      } catch (error) {
+        if (error.code !== 'ENOENT' || current !== intent.from) throw error;
+        const previous = validateManifest(JSON.parse(origin));
+        if (intent.operation === 'delete') {
+          if (!observeDeletion) throw error;
+          const remoteId = await this.remoteIdentity(previous);
+          if (next.state !== 'CLEANUP_REQUIRED' || remoteId !== await this.remoteIdentity(next) ||
+              intent.remoteId !== remoteId) throw new Error('Invalid deletion origin');
+          const proof = await observeDeletion(remoteId, sha256(raw));
+          if (!proof || proof.operation !== 'delete' || proof.remoteId !== remoteId ||
+              proof.intent !== sha256(raw) || proof.result !== 'SUCCEEDED' ||
+              typeof proof.eventId !== 'string' || !proof.eventId.trim())
+            throw new Error('No matching deletion audit receipt');
+          receipt = {operation:'delete', campaign:next.campaignId, repo:next.fixture.repoFullName,
+            base:next.fixture.baseSha, intent:sha256(raw), remoteId, eventId:proof.eventId};
+        } else {
+          if (!observeCreation) throw error;
+          if (previous.campaignId !== next.campaignId || previous.state !== 'PREFLIGHTED' ||
+              next.state !== 'FIXTURE_CREATED' || next.fixture.baseBranch !== 'main' ||
+              next.fixture.visibility !== 'PRIVATE') throw new Error('Invalid fixture creation origin');
+          const remote = await observeCreation(next.fixture.repoFullName, next.campaignId);
+          if (!remote || remote.nameWithOwner !== next.fixture.repoFullName ||
+              remote.isPrivate !== true || remote.description !== next.campaignId ||
+              remote.defaultBranchRef?.name !== 'main' ||
+              remote.defaultBranchRef?.target?.oid !== next.fixture.baseSha ||
+              typeof remote.id !== 'string' || !remote.id.trim())
+            throw new Error('Cannot verify created fixture against prepared baseline');
+          receipt = {operation:'create', campaign:next.campaignId, repo:next.fixture.repoFullName,
+            base:next.fixture.baseSha, intent:sha256(raw), remoteId:remote.id};
+        }
+        await persistExclusive(file, JSON.stringify(receipt));
+        await syncPath(parent);
+      }
+      if (receipt.campaign !== next.campaignId || receipt.repo !== next.fixture.repoFullName ||
+          receipt.base !== next.fixture.baseSha || receipt.intent !== sha256(raw) ||
+          receipt.operation !== intent.operation ||
+          receipt.remoteId !== await this.remoteIdentity(next) ||
+          (current !== intent.from && current !== sha256(bytes)))
+        throw new Error('Fixture receipt or origin mismatch');
+      if (current === intent.from) {
+        await persistExclusive(temp,bytes);
+        await rename(temp,this.file);
+        await syncPath(parent);
+      }
+      await rm(pending);
+    } finally {
+      await rm(temp,{force:true});
+      await rm(lock,{recursive:true});
+      await syncPath(parent);
+    }
+  }
+
+  async save(manifest, previous, effect) {
+    validateManifest(manifest);
+    const bytes = JSON.stringify(redactValue(manifest), null, 2) + '\n';
+    const stored = validateManifest(JSON.parse(bytes));
+    if (stored.campaignId !== manifest.campaignId)
+      throw new Error('Campaign identity changed during serialization');
+    const parent = path.dirname(this.file);
+    const lock = this.file + '.lock';
+    const intent = this.file + '.pending';
+    const temporary = this.file + '.' + randomUUID() + '.tmp';
+    await mkdir(parent, {recursive:true, mode:0o700});
+    await mkdir(lock, {mode:0o700});
+    try {
+      try {
+        await readFile(intent);
+        throw new Error('Reconcile pending fixture effect before advancing');
+      } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      if (effect && !['create','delete'].includes(effect.operation))
+        throw new Error('Unknown fixture operation');
+      if (effect && ((effect.operation === 'create' &&
+          (previous?.state !== 'PREFLIGHTED' || stored.state !== 'FIXTURE_CREATED')) ||
+          (effect.operation === 'delete' && stored.state !== 'CLEANUP_REQUIRED')))
+        throw new Error('Invalid fixture transition');
+      if (previous) {
+        const expected = versions.get(previous);
+        if (!expected || expected.file !== this.file || expected.id !== stored.campaignId ||
+            expected.digest !== sha256(await readFile(this.file)))
+          throw new Error('Campaign identity or version changed');
+      } else if (effect) throw new Error('Missing effect origin');
+      await persistExclusive(temporary, bytes);
+      if (effect) {
+        const expectedId = effect.operation === 'delete' ? await this.remoteIdentity(stored) : undefined;
+        if (expectedId) {
+          if (expectedId !== await this.remoteIdentity(validateManifest(JSON.parse(await readFile(this.file)))))
+            throw new Error('Deletion origin changed');
+          try {
+            const prior = JSON.parse(await readFile(this.file+'.delete.receipt','utf8'));
+            if (prior.operation !== 'delete' || prior.remoteId !== expectedId ||
+                prior.campaign !== stored.campaignId || prior.repo !== stored.fixture.repoFullName ||
+                prior.base !== stored.fixture.baseSha || versions.get(previous).digest !== sha256(bytes))
+              throw new Error('Existing deletion receipt does not match cleanup');
+            return;
+          } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        }
+        const command = JSON.stringify({version:1, from:versions.get(previous).digest, remoteId:expectedId,
+          operation:effect.operation, proposed:stored});
+        await persistExclusive(intent, command);
+        await syncPath(parent);
+        const remoteId = await effect.apply(stored,sha256(command));
+        if (expectedId && expectedId !== remoteId) throw new Error('Deletion identity changed');
+        if (!['create','delete'].includes(effect.operation) || typeof remoteId !== 'string' || !remoteId.trim())
+          throw new Error('Missing fixture effect receipt');
+        await persistExclusive(this.file + '.' + effect.operation + '.receipt', JSON.stringify({
+          operation:effect.operation, campaign:stored.campaignId, repo:stored.fixture.repoFullName,
+          base:stored.fixture.baseSha, intent:sha256(command), remoteId,
+        }));
+        await syncPath(parent);
+      }
+      if (previous) await rename(temporary, this.file);
+      else await link(temporary, this.file);
+      await syncPath(parent);
+      if (effect) await rm(intent);
+    } finally {
+      await rm(temporary, {force:true});
+      await rm(lock, {recursive:true});
+      await syncPath(parent);
+    }
+  }
+}
+
+export const loadManifest = file => new CampaignRepository(file).load();
+export const saveManifest = (file, manifest, previous, effect) =>
+    new CampaignRepository(file).save(manifest, previous, effect);
 
 export async function runCommand(file, args, options = {}) {
   if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string'))
@@ -3320,6 +3496,11 @@ export function compareLongFile(workspaceBytes, prBytes, options = {}) {
 }
 
 export function captureDeltaSnapshot(value) {
+  for (const key of ['projectCostUsd', 'physicalAttempts', 'runCostUsd']) {
+    if (!Number.isFinite(value[key]) || value[key] < 0 ||
+        (key === 'physicalAttempts' && !Number.isSafeInteger(value[key])))
+      throw new Error('Missing or invalid snapshot metric ' + key);
+  }
   const sorted = (items) => [...new Set(items ?? [])].sort();
   return {
     runIds: sorted(value.runIds),
@@ -3423,4 +3604,120 @@ export function scoreDocument(content, rubric, facts = {}) {
     pass:
       score >= (rubric.passThreshold ?? 85) && criticalFailures.length === 0,
   };
+}
+
+
+export function deploymentRunPath(url, id) {
+  const match = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/actions\/runs\/([1-9]\d*)$/.exec(url);
+  if (!match || match[2] !== id || ['.', '..'].includes(match[1].split('/')[1]))
+    throw new Error('Deployment workflow URL and run ID must match');
+  return 'repos/' + match[1] + '/actions/runs/' + id;
+}
+
+export function verifyDeploymentRun(run, url, id, sha) {
+  deploymentRunPath(url, id);
+  if (!run || run.html_url !== url || String(run.id) !== id || run.head_sha !== sha ||
+      run.status !== 'completed' || run.conclusion !== 'success')
+    throw new Error('Deployment workflow did not complete successfully for the expected commit');
+  return run.conclusion.toUpperCase();
+}
+
+export function requireAvailableRoute(route, readiness, catalog) {
+  const providers = readiness?.providers?.filter(row => row.provider === route.provider);
+  const models = Array.isArray(catalog) && catalog.filter(row =>
+    row.provider === route.provider && row.id === route.model);
+  if (providers?.length !== 1 || providers[0].dispatchable !== true ||
+      models.length !== 1 || models[0].available !== true)
+    throw new Error('Exact provider and model must be available to the campaign account');
+  return providers[0];
+}
+
+
+// Read-only reconciliation. No report pages, email addresses or raw user data enter the manifest.
+export function reconcileUsagePages(pages, orgId, projectId, hero) {
+  if (!Array.isArray(pages) || !pages.length || !orgId || !projectId)
+    throw new Error('Complete usage pages and organization/project identity required');
+  const first = pages[0];
+  const size = first.page?.size;
+  const total = first.page?.totalRows;
+  if (!Number.isSafeInteger(size) || size <= 0 || !Number.isSafeInteger(total) || total <= 0 ||
+      pages.length !== Math.ceil(total / size) ||
+      !(Date.parse(first.window?.fromInclusive) < Date.parse(first.window?.toExclusive)))
+    throw new Error('Incomplete usage audit window');
+  const ids = new Set();
+  const calls = new Map(hero.physicalCallLedger.calls.map(call => [call.physicalAttemptId, call]));
+  let sum = 0;
+  let matched = 0;
+  for (const [index, report] of pages.entries()) {
+    if (report.schemaVersion !== 4 || report.source !== 'canonical_llm_usage_event' ||
+        report.orgId !== orgId || canonicalJson(report.window) !== canonicalJson(first.window) ||
+        canonicalJson(report.totals) !== canonicalJson(first.totals) ||
+        report.totals?.attempts !== total || report.page?.number !== index ||
+        report.page.totalRows !== total || report.page.size !== size ||
+        report.page.totalPages !== pages.length || !Array.isArray(report.attempts) ||
+        report.page.returnedRows !== report.attempts.length ||
+        report.attempts.length !== Math.min(size, total - index * size))
+      throw new Error('Inconsistent or incomplete usage audit pages');
+    for (const attempt of report.attempts) {
+      const id = attempt.physicalAttemptId;
+      if (!id || ids.has(id)) throw new Error('Missing or duplicate physical attempt');
+      ids.add(id);
+      if (attempt.runId !== hero.runId) continue;
+      const call = calls.get(id);
+      if (!call || attempt.projectId !== projectId ||
+          Object.keys(call).some(key => call[key] !== attempt[key]) ||
+          attempt.costStatus !== 'KNOWN' || attempt.attemptStatus === 'MISSING_TERMINAL' ||
+          !Number.isFinite(attempt.knownCostUsd) || attempt.knownCostUsd < 0)
+        throw new Error('Usage attempt differs from the hero or lacks final cost');
+      matched++;
+      sum += attempt.knownCostUsd;
+    }
+  }
+  const ledger = hero.physicalCallLedger;
+  if (!matched || matched !== calls.size || matched !== ledger.calls.length ||
+      matched !== ledger.totalPhysicalAttempts || !Number.isFinite(sum) ||
+      !Number.isFinite(hero.cost.actualUsd) ||
+      Math.abs(sum - hero.cost.actualUsd) > Number.EPSILON * matched * Math.max(1, sum))
+    throw new Error('Physical attempt count or cost does not reconcile');
+  if (sha256(canonicalJson(pages)) !== ledger.evidenceSha256)
+    throw new Error('Audit digest differs from the recorded ledger evidence');
+  return {runId:hero.runId, attempts:matched, costUsd:sum};
+}
+
+export function reconcileCampaignUsage(manifest, org, exportsByHero) {
+  if (typeof org !== 'string' || !org.trim() || !Array.isArray(exportsByHero) ||
+      exportsByHero.length !== 3 || manifest.heroes.length !== 3)
+    throw new Error('Expected one organization and three hero usage exports');
+  const seen = new Set();
+  return manifest.heroes.map((hero, index) => {
+    const pages = exportsByHero[index];
+    const summary = reconcileUsagePages(pages, org, manifest.project.projectId, hero);
+    // The server compares the complete run against the selected audit window.
+    // An export may contain all requested pages and still truncate a run.
+    const comparison = pages[0].reconciliation?.runTotals;
+    if (comparison?.status !== 'MATCH' ||
+        !Number.isSafeInteger(comparison.comparableRecords) || comparison.comparableRecords < 1 ||
+        comparison.missingComparisonRecords !== 0 || comparison.comparisonOnlyRecords !== 0 ||
+        comparison.unknownCostAttempts !== 0 ||
+        !Number.isFinite(comparison.canonicalKnownCostUsd) || comparison.canonicalKnownCostUsd < 0 ||
+        !Number.isFinite(comparison.comparisonCostUsd) || comparison.comparisonCostUsd < 0 ||
+        pages.some(page => !page.reconciliation?.runTotals ||
+          canonicalJson(page.reconciliation.runTotals) !== canonicalJson(comparison)))
+      throw new Error('Incomplete or inconsistent server run reconciliation');
+    const eventTime = phase => {
+      const events = manifest.events.filter(event => event.to === `HERO_${index + 1}_${phase}`);
+      if (events.length !== 1) throw new Error('Missing or ambiguous hero event');
+      return Date.parse(events[0].at);
+    };
+    const start = eventTime('RUNNING');
+    const end = eventTime('VERIFIED');
+    const {fromInclusive, toExclusive} = pages[0].window;
+    if (!(Date.parse(fromInclusive) <= start && start <= end && end < Date.parse(toExclusive)))
+      throw new Error('Audit window does not cover recorded hero events');
+    for (const {physicalAttemptId} of hero.physicalCallLedger.calls) {
+      if (seen.has(physicalAttemptId)) throw new Error('Attempt reused across heroes');
+      seen.add(physicalAttemptId);
+    }
+    return summary;
+  });
 }

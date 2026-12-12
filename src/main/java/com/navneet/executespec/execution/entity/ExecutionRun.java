@@ -59,6 +59,10 @@ public class ExecutionRun {
   @Column(name = "branch", length = 255)
   private String branch;
 
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  @Column(name = "phase_attempt_id")
+  private UUID phaseAttemptId;
+
   @Column(nullable = false, length = 30)
   private String status;
 

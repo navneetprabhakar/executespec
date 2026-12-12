@@ -35,10 +35,15 @@ final class PlanSafetyMigrationPhase {
     boolean hadVersionMigration =
         patch.touchesFiles.removeIf(PlanSafetyMigrationSupport::isVersionMigrationPath);
     if (migrationOwner) {
-      String migrationPath = PlanSafetyMigrationSupport.consolidatedMigrationPath(policy.plan());
+      String migrationPath =
+          PlanSafetyMigrationSupport.consolidatedMigrationPath(policy.plan(), policy.workspace());
       String normalizedDescription =
           PlanSafetyMigrationSupport.normalizeOwnershipDescription(
-              patch.description, true, migrationPath, migrationOwnerReference);
+              patch.description,
+              true,
+              migrationPath,
+              migrationOwnerReference,
+              PlanSafetyMigrationSupport.forwardOnly(policy.plan()));
       if (!Objects.equals(patch.description, normalizedDescription)) {
         patch.description = normalizedDescription;
         patch.applied++;
@@ -52,10 +57,13 @@ final class PlanSafetyMigrationPhase {
       patch.applied +=
           addConstraint(
               patch.constraints,
-              "Own the single consolidated initial migration after all prerequisite domain"
-                  + " model contracts are established. Import every model into Alembic"
-                  + " metadata, create each table and constraint exactly once, and implement a"
-                  + " reverse-order downgrade.",
+              PlanSafetyMigrationSupport.forwardOnly(policy.plan())
+                  ? "Own the forward-only consolidated migration after the model contracts are"
+                      + " established."
+                  : "Own the single consolidated initial migration after all prerequisite domain"
+                      + " model contracts are established. Import every model into Alembic"
+                      + " metadata, create each table and constraint exactly once, and implement a"
+                      + " reverse-order downgrade.",
               patch.task.id(),
               "schema-established migration ownership",
               patch.summaries);

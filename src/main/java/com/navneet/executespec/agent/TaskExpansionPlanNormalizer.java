@@ -1,5 +1,7 @@
 package com.navneet.executespec.agent;
 
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyPlan;
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyTask;
 import static com.navneet.executespec.agent.TaskExpanderAgent.MAX_DESCRIPTION_CHARS;
 import static com.navneet.executespec.agent.TaskExpanderAgent.safe;
 import static com.navneet.executespec.agent.TaskExpansionSemanticContract.applyDeterministicSemanticFallback;
@@ -25,6 +27,10 @@ final class TaskExpansionPlanNormalizer {
   private TaskExpansionPlanNormalizer() {}
 
   static Plan normalize(Plan plan) {
+    return normalize(plan, null);
+  }
+
+  static Plan normalize(Plan plan, java.nio.file.Path workspace) {
     if (plan == null || plan.tasks() == null) return plan;
     Plan dependencyReconciled =
         PlanApiRouteIdentityContract.canonicalizeParameterNames(
@@ -95,7 +101,8 @@ final class TaskExpansionPlanNormalizer {
               prioritizeHardConstraints(current)));
     }
     Plan migrationReconciled =
-        PlanMigrationOwnershipReconciler.reconcile(copyPlan(scopeReconciled, secondPass));
+        PlanMigrationOwnershipReconciler.reconcile(
+            copyPlan(scopeReconciled, secondPass), workspace);
     Plan namespaceReconciled = PlanPythonNamespaceLayoutReconciler.reconcile(migrationReconciled);
     Plan schemaReconciled = reconcileIdempotencyConsumerAliases(namespaceReconciled);
     Plan payloadReconciled = reconcileConsumerPayloadCompatibility(schemaReconciled);
@@ -260,6 +267,9 @@ final class TaskExpansionPlanNormalizer {
     }
     if (unique.size() <= 12) return List.copyOf(unique);
 
+    if (unique.stream().filter(TaskExpansionPlanNormalizer::prohibition).count() > 12)
+      throw new IllegalStateException(
+          "Cannot preserve all prohibitions within the task constraint limit");
     Set<String> scopeTokens =
         tokens(
             safe(task.title())
@@ -277,9 +287,16 @@ final class TaskExpansionPlanNormalizer {
 
   private static boolean isPlaceholderInstruction(String value) {
     String normalized = value.toLowerCase(Locale.ROOT);
-    return normalized.contains("{{")
-        || normalized.contains("}}")
-        || normalized.matches(".*\\b(?:todo|tbd|fill in|placeholder)\\b.*");
+    // A prohibition or instruction about placeholders is itself an executable constraint.
+    return normalized.matches("(?:todo|tbd|fill in|placeholder)[.: ]*")
+        || normalized.matches("\\{\\{[^{}]+}}");
+  }
+
+  private static boolean prohibition(String text) {
+    return text.matches("(?is).*\\b(?:placeholder[s]?|todo[s]?|tbd)\\b.*")
+        && text.matches(
+            "(?is).*\\b(?:never|must not|do not|shall"
+                + " not|forbidden|prohibited|avoid|without|no)\\b.*");
   }
 
   private static int relevance(String value, Set<String> scopeTokens) {
@@ -300,7 +317,7 @@ final class TaskExpansionPlanNormalizer {
         || normalized.contains("use these exact public api paths")) {
       score += 100;
     }
-    return score;
+    return prohibition(value) ? 10000 + score : score;
   }
 
   private static Set<String> tokens(String value) {
@@ -314,34 +331,5 @@ final class TaskExpansionPlanNormalizer {
   private static String boundDescription(String value) {
     if (value.length() <= MAX_DESCRIPTION_CHARS) return value;
     return boundTextPreservingFinalContract(value, MAX_DESCRIPTION_CHARS);
-  }
-
-  static PlannedTask copyTask(PlannedTask task, String description, List<String> hardConstraints) {
-    return PlannedTask.builder()
-        .id(task.id())
-        .title(task.title())
-        .description(description)
-        .complexity(task.complexity())
-        .touchesFiles(task.touchesFiles())
-        .requiredArtifacts(task.requiredArtifacts())
-        .dependsOn(task.dependsOn())
-        .hardConstraints(hardConstraints)
-        .meetsRequirements(task.meetsRequirements())
-        .taskType(task.taskType())
-        .build();
-  }
-
-  static Plan copyPlan(Plan source, List<PlannedTask> tasks) {
-    return Plan.builder()
-        .planTitle(source.planTitle())
-        .planSummary(source.planSummary())
-        .projectType(source.projectType())
-        .buildCommand(source.buildCommand())
-        .smokeTestStrategy(source.smokeTestStrategy())
-        .runtimeSurface(source.runtimeSurface())
-        .tasks(tasks)
-        .classification(source.classification())
-        .requirements(source.requirements())
-        .build();
   }
 }

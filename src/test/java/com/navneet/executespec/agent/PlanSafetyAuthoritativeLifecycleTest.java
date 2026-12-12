@@ -8,6 +8,34 @@ import org.junit.jupiter.api.Test;
 
 class PlanSafetyAuthoritativeLifecycleTest {
   @Test
+  void keepsDistinctExplicitRoutesDuringEnrichment() {
+    String routes =
+        "GET /api/security/audit. POST /api/orders/{id}/cancel. POST"
+            + " /api/reservations/{id}/release.";
+    var task =
+        PlannedTask.builder()
+            .id("T1")
+            .title("Implement API controller")
+            .description(routes)
+            .touchesFiles(List.of("src/Controller.java"))
+            .dependsOn(List.of())
+            .hardConstraints(List.of())
+            .meetsRequirements(List.of())
+            .build();
+    var plan = Plan.builder().tasks(List.of(task)).requirements(List.of()).build();
+    var enriched = PlanSafetyContractEnricher.enrich(plan, routes).plan().tasks().getFirst();
+    assertThat(enriched.description())
+        .contains(
+            "GET /api/security/audit",
+            "POST /api/orders/{id}/cancel",
+            "POST /api/reservations/{id}/release");
+    assertThat(
+            PlanSafetyEvidenceSupport.normalizeApiEndpoints(
+                routes, PlanSafetyEvidenceSupport.findCanonicalApiEndpoints(List.of(task))))
+        .isEqualTo(routes);
+  }
+
+  @Test
   void authoritativeOrderLifecycleOverridesLegacyReservationDefaults() {
     PlannedTask orderTask =
         PlannedTask.builder()

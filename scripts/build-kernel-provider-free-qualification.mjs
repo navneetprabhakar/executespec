@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Provider-free mechanism qualification for the shared BUILD/PATCH code-change kernel.
+ * Scripted reference model only. Does not execute the shared BUILD/PATCH code-change kernel.
  *
  * This intentionally makes no provider or product-score claim. Scripted mutations isolate the
  * orchestration question: does failure-first BUILD reject an incomplete candidate, restore the
@@ -364,6 +364,9 @@ const rate = (arm) => {
 };
 const report = {
   schemaVersion: 1,
+  productionKernelExecuted: false,
+  qualifiesProduction: false,
+  evidenceScope: "REFERENCE_MODEL_ONLY",
   qualificationKind: "PROVIDER_FREE_SCRIPTED_MECHANISM",
   disclaimer:
     "This isolates kernel semantics. It is not evidence of live model quality.",
@@ -415,7 +418,7 @@ const output = process.env.BUILD_KERNEL_QUALIFICATION_OUTPUT
 fs.mkdirSync(path.dirname(output), { recursive: true });
 fs.writeFileSync(output, `${JSON.stringify(report, null, 2)}\n`);
 process.stdout.write(
-  `Provider-free BUILD kernel: A=${Math.round(report.rates.A * 100)}% B=${Math.round(report.rates.B * 100)}% C=${Math.round(report.rates.C * 100)}% uplift=${report.upliftPercentagePoints.toFixed(0)}pp\n`,
+  `Reference model only (no production kernel run): A=${Math.round(report.rates.A * 100)}% B=${Math.round(report.rates.B * 100)}% C=${Math.round(report.rates.C * 100)}% uplift=${report.upliftPercentagePoints.toFixed(0)}pp\n`,
 );
 process.stdout.write(`Evidence: ${output}\n`);
 if (failures.length) {

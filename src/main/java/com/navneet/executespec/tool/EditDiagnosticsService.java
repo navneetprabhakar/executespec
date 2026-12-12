@@ -1,10 +1,8 @@
 package com.navneet.executespec.tool;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 
 import com.navneet.executespec.config.featureflag.FeatureFlagService;
 import com.navneet.executespec.programbench.ProgramBenchContainerStore;
@@ -70,6 +68,7 @@ public class EditDiagnosticsService {
   private final FeatureFlagService flags;
   private final ProgramBenchContainerStore programBenchContainers;
   private final SwebenchContainerStore swebenchContainers;
+  private final com.navneet.executespec.sandboxroute.SandboxCommandRoutingService sandboxRouting;
 
   /**
    * @param ctx the run/task/workspace context of the edit
@@ -104,6 +103,7 @@ public class EditDiagnosticsService {
 
   private Optional<String> pyCompile(ExecutionContext ctx, String relPath)
       throws Exception { // NOSONAR fail-open caught by diagnose()
+    com.navneet.executespec.security.SafeWorkspacePath.resolveWithin(ctx.workspaceRoot(), relPath);
     String cid = null;
     String workdir = null;
     if (swebenchContainers != null) {
@@ -131,25 +131,31 @@ public class EditDiagnosticsService {
                   workdir,
                   cid,
                   "python3",
+                  "-I",
+                  "-S",
+                  "-B",
                   "-c",
                   AST_SYNTAX_CHECK,
                   relPath));
     } else {
-      pb = new ProcessBuilder(List.of("python3", "-c", AST_SYNTAX_CHECK, relPath));
+      // Optional syntax feedback has no generation-bound sandbox adapter. Required isolation
+      // therefore skips it; a successful file edit never authorizes a host command fallback.
+      if (sandboxRouting != null && sandboxRouting.routingEnabled()) {
+        log.debug("edit-diagnostics skipped: generation-bound sandbox diagnostics unavailable");
+        return Optional.empty();
+      }
+      pb =
+          new ProcessBuilder(List.of("python3", "-I", "-S", "-B", "-c", AST_SYNTAX_CHECK, relPath));
       pb.directory(ctx.workspaceRoot().toFile());
       // RR-578 — belt-and-suspenders: never let this diagnostic import machinery write .pyc.
       pb.environment().put("PYTHONDONTWRITEBYTECODE", "1");
     }
     pb.redirectErrorStream(true);
-    Process proc = pb.start();
-    if (!proc.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-      proc.destroyForcibly();
-      return Optional.empty(); // timeout → fail-open
-    }
-    if (proc.exitValue() == 0) {
-      return Optional.empty(); // clean compile
-    }
-    String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    var result =
+        com.navneet.executespec.testgen.BoundedProcess.run(
+            pb, java.time.Duration.ofSeconds(TIMEOUT_SECONDS));
+    if (!result.finished() || result.exitCode() == 0) return Optional.empty();
+    String out = result.output();
     String diag = formatPyCompile(out, relPath);
     return diag.isBlank() ? Optional.empty() : Optional.of(diag);
   }

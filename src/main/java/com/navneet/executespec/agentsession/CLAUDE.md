@@ -528,3 +528,21 @@ selected with `-Drepair.postgres.url=jdbc:postgresql://127.0.0.1:55439/executesp
 `-Drepair.postgres.user=repair_test` and `-Drepair.postgres.password=synthetic`. The local repair
 qualification used PostgreSQL 18.1 because Docker was unavailable. This is transaction-boundary
 qualification, not a full migration-chain, application boot, process-crash or live-provider test.
+
+## History reset and writer workspace admission (2026-12-11)
+
+Explicit history reset shares archive's session-row lock and live-work checks. Streaming turns,
+client-owed tool results, writer reservations, active children and unfinished linked runs refuse
+reset; archived sessions retain their transcript. Successful idle reset keeps its existing response
+and spend-ledger preservation contract. Writer workspace IDs reject dot segments, and derived
+session/run roots are checked for containment and symlink components before and after creation.
+This does not turn the default-disabled implementer into client-side execution.
+
+`ImplementerTurnLifecycle` now owns prepared and terminal turn/checkpoint transactions. It inserts
+the STREAMING parent before the PREPARED event, preserves terminal/cancelled status under a turn
+lock, and stores FAILED as a bounded state with diagnostic detail in the checkpoint. Preparation
+and tool binding run inside the reservation-release scope. The migration-subset PostgreSQL fixture
+covers FK ordering, event-write rollback, terminal replay and history-reset admission.
+`ImplementerVerificationTracker` requires successful mutation receipts and concrete post-mutation
+build/test evidence. A transport OK, nonzero build, unavailable test run, later write or stale result
+does not certify completion. This seam remains disabled unless its existing flag is enabled.

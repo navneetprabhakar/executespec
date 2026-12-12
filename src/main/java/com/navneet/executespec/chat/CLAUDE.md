@@ -69,3 +69,9 @@ lifecycle. The dormant legacy implementation publishes edits only through
 blocking gate, retryability, and remediation. Mixed multi-repository results are
 `SCM_APPLY_PUSH_PARTIAL`; all-failed results are `SCM_APPLY_PUSH_FAILED`. Neither shape may claim
 publication eligibility merely because Git was attempted.
+
+## Turn admission
+[V408](../../../../../resources/db/migration/V408__reserve_run_chat_and_deduplicate_quota.sql)
+reserves one terminal run transcript for 15 minutes before dispatch. The provider runs outside
+the transaction. A late result cannot commit against a changed history, status or reservation.
+A lost result can still incur provider cost. Refresh before retrying a busy or expired turn.

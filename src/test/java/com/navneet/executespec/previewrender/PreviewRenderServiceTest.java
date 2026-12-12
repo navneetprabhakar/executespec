@@ -104,6 +104,15 @@ class PreviewRenderServiceTest {
 
     // Lease transitions are single atomic statements in Postgres; mirror that here so the async
     // path exercises real claim / renew / fenced-release semantics rather than a no-op.
+    org.mockito.Mockito.doCallRealMethod().when(jobs).underLease(any(), anyString(), any());
+    when(jobs.lockCurrent(any(), anyString()))
+        .thenAnswer(
+            inv -> {
+              var job = jobStore.get(inv.<UUID>getArgument(0));
+              return job != null && inv.getArgument(1).equals(job.getLeaseOwner())
+                  ? Optional.of(job.getId())
+                  : Optional.empty();
+            });
     when(jobs.claimLease(any(), anyString(), any()))
         .thenAnswer(
             inv -> {

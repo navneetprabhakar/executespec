@@ -85,7 +85,17 @@ class SandboxCommandRealContainerRecoveryPostgresTest {
     TransactionTemplate transaction =
         new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     jdbc.execute("CREATE EXTENSION IF NOT EXISTS vector");
-    Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
+    var migrated =
+        Flyway.configure()
+            .dataSource(dataSource)
+            .locations("classpath:db/migration")
+            .load()
+            .migrate();
+    System.out.println(
+        "RECOVERY_PROOF "
+            + System.getenv("RECOVERY_PROOF_ID")
+            + " V"
+            + migrated.targetSchemaVersion);
     assertThat(
             jdbc.queryForObject(
                 "SELECT COUNT(*) FROM flyway_schema_history WHERE success AND version='393'",
@@ -114,7 +124,7 @@ class SandboxCommandRealContainerRecoveryPostgresTest {
 
     SandboxProperties properties = new SandboxProperties();
     properties.setWorkspaceRoot(temporaryRoot.resolve("sandboxes").toString());
-    properties.setImage(IMAGE);
+    properties.setImage(System.getenv().getOrDefault("RECOVERY_IMAGE_ID", IMAGE));
     properties.setCpus(0.5);
     properties.setMemoryBytes(128L * 1024 * 1024);
     properties.setPids(32);

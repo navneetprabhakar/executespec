@@ -52,6 +52,11 @@ public final class PlanSafetyContractEnricher {
   }
 
   public static Result enrich(Plan originalPlan, String authoritativeSpec) {
+    return enrich(originalPlan, authoritativeSpec, null);
+  }
+
+  public static Result enrich(
+      Plan originalPlan, String authoritativeSpec, java.nio.file.Path workspace) {
     PlanExecutableContractReconciler.Result executableClosure =
         PlanExecutableContractReconciler.reconcile(originalPlan);
     Plan plan = executableClosure.plan();
@@ -203,10 +208,18 @@ public final class PlanSafetyContractEnricher {
     String projectType = canonicalProjectType(plan);
     java.util.Map<ApiOperation, String> canonicalApiEndpoints =
         new java.util.LinkedHashMap<>(findCanonicalApiEndpoints(plan.tasks()));
-    if (auditHistoryRequired) {
-      // Audit history is one product capability, not an accidental projection of whichever
-      // mutation endpoints the model happened to invent first.
-      canonicalApiEndpoints.put(ApiOperation.AUDIT_HISTORY, "/api/audit");
+    // The operation classifier supplies hints only. Never collapse distinct source paths.
+    var sourcePaths = extractApiEndpoints(safe(authoritativeSpec) + "\n" + plannedRequirements);
+    if (auditHistoryRequired
+        && sourcePaths.stream()
+            .noneMatch(path -> classifyApiOperation(path) == ApiOperation.AUDIT_HISTORY)) {
+      canonicalApiEndpoints.putIfAbsent(ApiOperation.AUDIT_HISTORY, "/api/audit");
+    }
+    for (ApiOperation operation : ApiOperation.values()) {
+      var paths =
+          sourcePaths.stream().filter(path -> classifyApiOperation(path) == operation).toList();
+      if (paths.size() > 1) canonicalApiEndpoints.remove(operation);
+      else if (paths.size() == 1) canonicalApiEndpoints.put(operation, paths.getFirst());
     }
 
     if (executableClosure.repairsApplied() == 0
@@ -235,6 +248,7 @@ public final class PlanSafetyContractEnricher {
     PlanSafetyPolicy policy =
         new PlanSafetyPolicy(
             plan,
+            workspace,
             requirements,
             authenticatedPrincipalRequired,
             resourceOwnershipRequired,

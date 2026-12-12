@@ -1,5 +1,6 @@
 package com.navneet.executespec.agent;
 
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyPlan;
 import static com.navneet.executespec.agent.PlanSafetyEvidenceSupport.isFrontendOnlyTask;
 import static com.navneet.executespec.agent.TaskExpanderAgent.safe;
 
@@ -297,20 +298,6 @@ public final class PlanExpansionDependencyEnricher {
         .hardConstraints(task.hardConstraints())
         .meetsRequirements(task.meetsRequirements())
         .taskType(task.taskType())
-        .build();
-  }
-
-  private static Plan copyPlan(Plan source, List<PlannedTask> tasks) {
-    return Plan.builder()
-        .planTitle(source.planTitle())
-        .planSummary(source.planSummary())
-        .projectType(source.projectType())
-        .buildCommand(source.buildCommand())
-        .smokeTestStrategy(source.smokeTestStrategy())
-        .runtimeSurface(source.runtimeSurface())
-        .tasks(tasks)
-        .classification(source.classification())
-        .requirements(source.requirements())
         .build();
   }
 }

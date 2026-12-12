@@ -14,4 +14,12 @@ class ManagedAiCreditCalculatorTest {
     assertThat(calculator.creditsFor(1.00, 1.00, 80)).isEqualTo(80);
     assertThat(calculator.creditsFor(0.0, 1.25, 80)).isZero();
   }
+
+  @Test
+  void rejectsNonFiniteAndOverflow() {
+    var calc = new ManagedAiCreditCalculator();
+    for (double input : new double[] {Double.NaN, Double.POSITIVE_INFINITY, -1, Double.MAX_VALUE})
+      org.assertj.core.api.Assertions.assertThatThrownBy(() -> calc.creditsFor(input, 1, 80))
+          .isInstanceOfAny(IllegalArgumentException.class, ArithmeticException.class);
+  }
 }

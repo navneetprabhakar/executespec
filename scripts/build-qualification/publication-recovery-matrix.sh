@@ -17,23 +17,33 @@ filesystem_saga_migration="src/main/resources/db/migration/V397__journal_workspa
 reconciliation_failure_migration="src/main/resources/db/migration/V398__persist_terminal_reconciliation_failures.sql"
 log_file="${output_dir}/maven-test.log"
 
+output_dir="$(cd "${output_dir}" && pwd)"
 cd "${repo_root}"
+printf '%s\n' '{"schemaVersion":1,"status":"FAILED"}' > "${output_dir}/summary.json"
+report="target/surefire-reports/TEST-com.navneet.executespec.integration.scm.${test_class}.xml"
+source_digest() {
+  python3 scripts/build-qualification/recovery_report.py source
+}
+source_before="$(source_digest)"
 export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@21}"
 
+export RECOVERY_PROOF_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 if ! mvn -q -Pintegration -Dtest="${test_class}" test 2>&1 | tee "${log_file}"; then
   jq -n --arg status FAILED --arg logSha256 "$(shasum -a 256 "${log_file}" | awk '{print $1}')" \
     '{schemaVersion:1,status:$status,logSha256:$logSha256}' > "${output_dir}/summary.json"
   exit 1
 fi
 
-report="target/surefire-reports/TEST-com.navneet.executespec.integration.scm.${test_class}.xml"
+
+migration_head="$(python3 scripts/build-qualification/recovery_report.py "$report" exactPreparedCommitIsImmutableAndRemoteOutcomeCannotBeGuessed "$RECOVERY_PROOF_ID")"
+[[ "$source_before" == "$(source_digest)" ]]
 cp "${report}" "${output_dir}/"
 
 jq -n \
   --arg status PASSED \
   --arg baseCommit "$(git rev-parse HEAD)" \
   --arg gitDiffSha256 "$(git diff --binary | shasum -a 256 | awk '{print $1}')" \
-  --arg migrationHead V398 \
+  --arg sourceSha256 "$source_before" --arg migrationHead "$migration_head" \
   --arg migrationSha256 "$(shasum -a 256 "${migration}" | awk '{print $1}')" \
   --arg cleanupMigrationSha256 "$(shasum -a 256 "${cleanup_migration}" | awk '{print $1}')" \
   --arg checkpointMigrationSha256 "$(shasum -a 256 "${checkpoint_migration}" | awk '{print $1}')" \
@@ -51,6 +61,7 @@ jq -n \
     status:$status,
     baseCommit:$baseCommit,
     gitDiffSha256:$gitDiffSha256,
+    sourceSha256:$sourceSha256,
     migrationHead:$migrationHead,
     migrationSha256:$migrationSha256,
     cleanupMigrationSha256:$cleanupMigrationSha256,

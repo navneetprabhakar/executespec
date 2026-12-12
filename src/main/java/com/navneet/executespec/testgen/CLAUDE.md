@@ -16,3 +16,9 @@ until controlled egress replaces that transport.
 through V402 fields. Delayed or duplicate events cannot rewrite newer evidence. Optional narrative
 report generation stays inside the test-completion boundary; accounting also retains terminal usage
 for bounded late responses. Empty/unavailable summaries never imply executed tests.
+
+Subprocess output capture uses `BoundedProcess`: concurrent fixed-size chunks, one exit/drain
+deadline, cancellation propagation and direct-child cleanup. Structured gcloud/status consumers
+reject truncated stdout; build/push/prune logs retain bounded tails. Startup Docker/gcloud probes
+have 20-second bounds and require exit zero. Descendant cleanup remains OS-dependent best effort;
+this helper is not process containment and cannot bound ProcessBuilder.start itself.

@@ -57,3 +57,19 @@ scoped and bearer subscriptions reload identity and enforce current feature/tier
 execution and project-read authority at admission and before each delivery/heartbeat. Cursor
 headers, token format and feature defaults are unchanged. Expired/revoked streams close and
 require a valid reconnect; no disabled execution capability is enabled by this repair.
+
+## Guarded launch settlement and event commit ordering
+
+`ExecutionRunCasUpdater.casUpdateIf` re-evaluates transition admission after each optimistic conflict and returns false without saving when the current row refuses it. Unified terminal mirroring requires the exact currently linked child and a live planning/executing launch. Existing terminal decisions and stale child results produce no replacement terminal event. Legacy final settlement requires EXECUTING; execution admission rechecks durable plan approval inside the retried mutation. Human-decision resume requires PAUSED.
+
+Launch/solution events are deferred until the enclosing transaction commits; rollback discards them. This preserves current event names and payloads. It is not an event outbox or a guarantee of delivery after process failure. Analysis/planning admission and atomic plan-plus-solution publication now use the phase lifecycle below; remaining legacy graph validation, observer recovery and durable event delivery are separate qualifications.
+
+## Launch phase ownership and atomic graph publication (V407)
+
+[Migration V407](../../../../../resources/db/migration/V407__bind_launch_phase_attempt.sql) adds JSON-hidden `phase_attempt_id`. `ExecutionLaunchPhaseStore` owns short locked admission/update/completion transactions. SETUP/ARCH_REVIEW may enter analysis or planning; duplicate, terminal, approved and already-child-bound admission is refused. Every delayed result carries its exact phase UUID. Completion consumes that identity, preventing replay and same-status replacement races. Architecture approval reloads and locks the current ARCH_REVIEW row. Provider work suspends caller transactions.
+
+`ExecutionPlanPublisher` is mandatory-transaction-only: it writes plan metadata, solutions, mappings and dependency edges inside the owned phase completion. A failed insert rolls back the whole graph and leaves the claim unconsumed. Resolution uses only current linked/selected repositories; explicit foreign UUIDs cannot be recovered by a matching name. Exact names remain supported; ambiguous names fail. This does not close all B226 graph schema/versioned replacement concerns or enable the legacy approval route.
+
+Unified child linkage and plan projection require the phase claim. A child whose linkage loses is cancelled; stale planning results cannot emit plan-ready or failed events. Legacy error settlement and pause notifications also require winning transitions. Canonical plan approval and final publication gates are unchanged. No event outbox or exactly-once provider dispatch is claimed. Drain old phase workers during rollout: historical in-flight rows get no fabricated phase UUID and remain subject to existing reconciliation.
+
+Qualification: 159 focused unit/architecture tests plus nine real PostgreSQL full-context checks and a fresh 393-migration validation/no-op replay. PostgreSQL fixtures prove single concurrent admission, abort/replacement fencing, one-shot publication and complete graph rollback.

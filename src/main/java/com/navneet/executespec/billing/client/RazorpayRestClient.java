@@ -125,7 +125,7 @@ public class RazorpayRestClient {
   /**
    * POST /v1/payments/{paymentId}/refund with a caller-supplied idempotency key (RR-049 drainer).
    *
-   * <p>A non-blank {@code idempotencyKey} is sent as {@code X-Razorpay-Idempotency}, so a retried
+   * <p>A non-blank {@code idempotencyKey} is sent as {@code X-Refund-Idempotency}, so a retried
    * refund carrying the same key returns the ORIGINAL refund instead of moving the customer's money
    * a second time. Combined with the pre-flight {@link #fetchPaymentRefunds} check this makes the
    * obligation drainer safe to re-run a failed refund.
@@ -144,7 +144,7 @@ public class RazorpayRestClient {
         idempotent);
     RestClient.RequestBodySpec request = restClient.post().uri("/payments/{id}/refund", paymentId);
     if (idempotent) {
-      request = request.header("X-Razorpay-Idempotency", idempotencyKey);
+      request = request.header("X-Refund-Idempotency", idempotencyKey);
     }
     return request.body(body).retrieve().body(JsonNode.class);
   }

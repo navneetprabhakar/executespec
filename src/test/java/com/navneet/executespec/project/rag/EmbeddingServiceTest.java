@@ -19,11 +19,20 @@ import static org.mockito.Mockito.when;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.IntStream;
 
+import com.navneet.executespec.agent.ApiKeyResolver;
 import com.navneet.executespec.agent.ProviderDispatchAuthorization;
+import com.navneet.executespec.agent.ResolvedKeys;
 import com.navneet.executespec.agent.RunKeyContext;
+import com.navneet.executespec.agentsession.repository.AgentSessionRepository;
+import com.navneet.executespec.auth.entity.Org;
+import com.navneet.executespec.auth.entity.Project;
+import com.navneet.executespec.auth.repository.OrgRepository;
+import com.navneet.executespec.auth.repository.ProjectRepository;
 import com.navneet.executespec.billing.service.ManagedAiUsageService;
 import com.navneet.executespec.cost.LlmUsageAttemptIntent;
 import com.navneet.executespec.cost.LlmUsageAttributionResolver;
@@ -31,14 +40,22 @@ import com.navneet.executespec.cost.RunCostTracker;
 import com.navneet.executespec.cost.RunStepUsageRecorder;
 import com.navneet.executespec.executioncontext.LlmDispatchPolicyException;
 import com.navneet.executespec.executioncontext.LlmExecutionContext;
+import com.navneet.executespec.executioncontext.LlmExecutionContextService;
 import com.navneet.executespec.executioncontext.LlmExecutionDispatchGuard;
 import com.navneet.executespec.executioncontext.LlmExecutionOperationAdmissionPolicy;
+import com.navneet.executespec.executioncontext.LlmExecutionOperationAdmissionService;
 import com.navneet.executespec.executioncontext.LlmExecutionOperationAuthority;
 import com.navneet.executespec.executioncontext.LlmExecutionOperationClaim;
+import com.navneet.executespec.executioncontext.LlmExecutionOperationCoordinator;
+import com.navneet.executespec.executioncontext.LlmExecutionOperationService;
 import com.navneet.executespec.executioncontext.LlmExecutionPolicyFactory;
 import com.navneet.executespec.executioncontext.LlmExecutionReference;
 import com.navneet.executespec.executioncontext.LlmExecutionScope;
 import com.navneet.executespec.executioncontext.PhysicalProviderAttemptAdmissionService;
+import com.navneet.executespec.project.rag.entity.ProjectDocument;
+import com.navneet.executespec.router.LlmProvider;
+import com.navneet.executespec.router.ModelRegistry;
+import com.navneet.executespec.state.repository.PipelineRunRepository;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -307,6 +324,152 @@ class EmbeddingServiceTest {
             eq("embedding.batch"),
             anyLong(),
             any(IllegalStateException.class));
+  }
+
+  @Test
+  void documentClaimAndPhysicalBatchShareTheAttemptSpecificAuthority() {
+    var doc =
+        ProjectDocument.builder()
+            .projectId("project-1")
+            .id(UUID.randomUUID().toString())
+            .uploadedBy("user-1")
+            .sha256("c".repeat(64))
+            .processingAttempt(3)
+            .build();
+    var request = ProjectDocumentService.documentOperation(doc);
+    var source = EmbeddingOperationIdentity.document(doc.getId(), doc.getSha256(), 3);
+    assertThat(request.sourceId()).isEqualTo(source).isNotEqualTo(doc.getId());
+
+    LlmExecutionContextService contexts = mock(LlmExecutionContextService.class);
+    ProjectRepository projects = mock(ProjectRepository.class);
+    OrgRepository orgs = mock(OrgRepository.class);
+    ApiKeyResolver keys = mock(ApiKeyResolver.class);
+    ModelRegistry registry = mock(ModelRegistry.class);
+    Project project =
+        Project.builder()
+            .id("project-1")
+            .orgId("org-1")
+            .createdBy("owner-1")
+            .aiProvider(LlmProvider.ANTHROPIC)
+            .build();
+    Org organization =
+        Org.builder()
+            .id("org-1")
+            .tier("ENTERPRISE")
+            .keySourceMode("OWN_KEYS")
+            .enabledProviders("openai")
+            .build();
+    when(projects.findById("project-1")).thenReturn(java.util.Optional.of(project));
+    when(orgs.findById("org-1")).thenReturn(java.util.Optional.of(organization));
+    when(keys.resolveWithProvenance("owner-1"))
+        .thenReturn(
+            new ApiKeyResolver.CredentialResolution(
+                new ResolvedKeys(
+                    null, "synthetic", null, null, null, null, "OWN_KEYS", Set.of("openai")),
+                "org-1",
+                Map.of("openai", ApiKeyResolver.CredentialOrigin.ORG)));
+    when(registry.allModels()).thenReturn(Map.of());
+    LlmExecutionContext saved = mock(LlmExecutionContext.class);
+    when(saved.getId()).thenReturn("ctx-1");
+    when(contexts.create(any()))
+        .thenAnswer(
+            inv -> {
+              com.navneet.executespec.executioncontext.LlmExecutionContextCreateRequest input =
+                  inv.getArgument(0);
+              assertThat(input.sourceId()).isEqualTo(source);
+              assertThat(input.correlationId()).isEqualTo(source);
+              assertThat(input.userId()).isEqualTo("user-1");
+              return saved;
+            });
+    LlmExecutionPolicyFactory factory =
+        org.mockito.Mockito.spy(
+            new LlmExecutionPolicyFactory(
+                contexts,
+                mock(PipelineRunRepository.class),
+                mock(AgentSessionRepository.class),
+                projects,
+                orgs,
+                keys,
+                registry));
+
+    var operations = mock(LlmExecutionOperationService.class);
+    var root =
+        new EmbeddingOperationRoot(factory, new LlmExecutionOperationCoordinator(operations));
+    var claim = new LlmExecutionOperationClaim(reference, "llmop-fixture", 1, 1, UUID.randomUUID());
+    when(operations.claimOrResume(eq(reference), any(), eq("fixture"), any()))
+        .thenReturn(java.util.Optional.of(claim));
+    var active = root.claim(request, "fixture", Duration.ofMinutes(5)).orElseThrow();
+    var admission = mock(LlmExecutionOperationAdmissionService.class);
+    var physical = new PhysicalProviderAttemptAdmissionService(guard, usage, admission);
+    var governed =
+        new EmbeddingService(
+            policy,
+            factory,
+            guard,
+            transport,
+            usage,
+            managedUsage,
+            new LlmExecutionOperationAdmissionPolicy("ENFORCED"),
+            physical,
+            providerAuthorization);
+    var durable = mock(LlmExecutionContext.class);
+    when(durable.getKeySubjectUserId()).thenReturn("user-1");
+    when(durable.getOrgId()).thenReturn("org-1");
+    when(guard.reauthorizeProviderCapability(reference, "openai"))
+        .thenReturn(
+            new LlmExecutionDispatchGuard.ResolvedDispatch(
+                "synthetic", RunKeyContext.Source.ORG, durable));
+    var intent =
+        LlmUsageAttemptIntent.builder()
+            .physicalAttemptId(attempt.physicalAttemptId())
+            .logicalCallId(attempt.logicalCallId())
+            .attemptKind(attempt.attemptKind())
+            .attemptOrdinal(1)
+            .build();
+    when(usage.draftCapabilityAttempt(
+            eq(reference),
+            anyString(),
+            any(),
+            anyString(),
+            anyString(),
+            eq("openai"),
+            eq(EmbeddingService.DEFAULT_MODEL),
+            eq("ORG"),
+            eq(1)))
+        .thenReturn(new RunStepUsageRecorder.AttemptDraft(attempt, intent));
+    when(admission.admit(
+            eq(reference),
+            eq(active.authority()),
+            eq(intent),
+            eq(0),
+            any(Duration.class),
+            any(Duration.class)))
+        .thenReturn(
+            new LlmExecutionOperationAdmissionService.AdmittedAttempt(
+                intent, Instant.now().plusSeconds(100)));
+    when(transport.embed("synthetic", EmbeddingService.DEFAULT_MODEL, List.of("fixture")))
+        .thenReturn(new OpenAiEmbeddingTransport.Result(List.of(new float[] {.2f}), 1));
+    assertThat(
+            governed.embedForProject(
+                request.projectId(),
+                List.of("fixture"),
+                request.feature(),
+                request.sourceType(),
+                request.sourceId(),
+                request.actorUserId(),
+                null,
+                active.authority()))
+        .hasSize(1);
+    verify(factory, times(2))
+        .forProjectEmbedding(
+            request.projectId(),
+            request.feature(),
+            request.sourceType(),
+            source,
+            source,
+            "openai",
+            request.actorUserId());
+    verify(transport).embed("synthetic", EmbeddingService.DEFAULT_MODEL, List.of("fixture"));
   }
 
   @Test

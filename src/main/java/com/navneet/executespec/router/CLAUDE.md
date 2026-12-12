@@ -106,3 +106,8 @@ BYOK-only until broader managed-AI qualification, except the current native Flas
 retains the already-served Flash route eligibility. Historical rows and immutable usage stay intact.
 Native Gemini pricing and OpenRouter's Gemini gateway pricing use separate rows. Refresh Argon's
 introductory rates before 2026-12-01 and Flash's before 2027-01-01.
+
+## Outcome evidence
+When the route projector is installed, only a uniquely attributed ledger route may contribute
+to task outcome metrics. Mixed and unattributed attempts are omitted. This does not repair
+historical metrics.

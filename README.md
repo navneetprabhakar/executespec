@@ -76,6 +76,10 @@ npm --prefix frontend run lint
 python3 scripts/check-public-release.py
 ```
 
+The Test workflow generates CycloneDX inventories for the Maven application and the
+frontend lockfile, checks dependency references and retains the JSON for seven days.
+These inventories exclude Maven plugin graphs and do not establish advisory clearance.
+
 The default Maven suite excludes tests tagged `e2e`, `integration`, or `chaos`. The integration
 profile requires Docker and its declared external dependencies:
 
@@ -85,6 +89,11 @@ mvn -Pintegration test
 
 Provider-backed tests require a separate explicit live-provider opt-in and spend authorization;
 they are not enabled by the commands above. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+GitHub Actions runs build, lint, test, and repository-hygiene checks only. The build workflow
+compiles the frontend and packages the backend JAR; the test workflow retains Java formatting
+and unit tests. No workflow authenticates to cloud infrastructure, uploads deployment artifacts,
+restarts services, or publishes releases. Deployment is an explicit operator-managed activity.
 
 ## Live pipeline qualification
 
@@ -244,7 +253,78 @@ aggregate execution counts without fabricating per-test collection errors.
 The live library fixture checks fourteen independent ASCII and Unicode behavior cases, including
 lowercasing before ASCII filtering; passing only the generated candidate's own tests is insufficient.
 
+Session refresh consumes the previous grant atomically, and email verification cannot reactivate a
+suspended account. History reset refuses active session work. Required sandbox isolation refuses
+execution when its runtime is unavailable, and workspace restoration publishes only after extraction
+and Git initialization complete. Both existing execution workflows and API shapes remain supported.
+
+Migration V404 validates publication identity and receipt retention constraints. V405 adds an internal
+advisory-review invocation ID so stale completion cannot replace a newer review or cancellation.
+Existing inconsistent
+publication rows stop migration; reconcile their evidence before rollout rather than rewriting history.
+
+Deployment rollback/deletion uses the deployment's recorded credential and cloud project after
+run-write authorization. Historical rows without that binding require evidence-based reconciliation;
+changing the user's default credential does not retarget existing deployments. Required encryption
+rejects an effective configuration that disables encryption; optional local development passthrough
+remains available.
+
+Project Chat compaction now retains its source messages, keeps the summary before the recent tail,
+and preserves history if summarization fails. Migration V406 fences in-flight replies and compaction
+against history clear. Roll out the application together: old binaries do not participate in this history
+protocol, so keep compaction paused until old instances have drained. Explicit history clear removes
+both visible history and retained compaction sources.
+
+Migration V407 binds launch analysis/planning results to their admitted phase and commits legacy plan
+graphs atomically. Drain old phase workers during rollout; historical in-flight rows are not assigned
+fabricated ownership. Existing workflow routing, plan approval and publication gates remain intact.
+
+Deployment health requires a successful 2xx response within bounded probes. Failed or unavailable
+health settles as FAILED while retaining the created service identity. Generated repository ZIP
+entries receive the same publication scan and cumulative export limits as workspace files.
+
 ## License
 
 Copyright 2026 Navneet Prabhakar. Licensed under [Apache License 2.0](LICENSE).
 Third-party dependencies retain their respective licenses.
+
+### Release and retention changes
+
+Drain old workers before applying V408–V412 and switching application versions. The local
+deployment script packages a Git archive of the selected HEAD. Uncommitted files are excluded.
+The optional `--skip-build` path requires the matching local manifest and digest under the Git
+common directory's `deploy-candidates` folder. A VM with an existing release requires an exact
+CURRENT_SHA pointer and matching object SHA-256 metadata on boot. Check older rollback objects
+for this metadata before rollout. Workspace storage no longer has a blanket 30-day lifecycle
+in Terraform. Review old objects and storage cost before applying the change.
+
+During a rolling key rotation pin `EXECUTESPEC_CRYPTO_MIGRATIONWRITERVERSION` to the chosen
+writer version on every replica. Omission keeps the existing startup migration behavior.
+Preview engine builds require a Linux-compatible staged filesystem and a Docker push digest.
+
+Before switching billing writers, reconcile in-flight Stripe top-ups. Historical orders lack a
+frozen USD quote. New USD invoice obligations remain in REVIEW until currency-aware journals
+are ready. Monitor topup_invoice_work for failures. Verified webhooks retain the existing
+HTTP 200 acknowledgement. V419 retries newly admitted, unsettled receipts for enabled
+gateways. Reconcile missing receipts, historical failures and exhausted retries manually.
+
+Standard deployment cleanup requires Cloud Run list permission. The TTL job retries CLEANING_UP
+rows. Verify shared service ownership and historical failed cleanup rows before rollout.
+
+Development resets now require a quiescent, disposable local PostgreSQL database named
+executespec_disposable_<suffix> with the comment `executespec disposable reset allowed`.
+The wrapper backs up PostgreSQL and leaves Redis and workspaces intact. Run
+`scripts/test-dev-reset.sh` with Bash on an isolated cluster to test backup and restore.
+The BUILD evaluator needs an unused OUT_DIR and a local BUILD_EVAL_IMAGE pinned by digest.
+See scripts/build-eval.sh for the runtime requirements.
+
+### Upgrade checks for existing installations
+
+Before auto-migration, run `psql -X -v ON_ERROR_STOP=1 -f scripts/preflight-legacy-upgrade.sql`
+against a restored copy using the application schema. The read-only check flags subscriptions
+of any status bound to plans removed by V141 or V165, and duplicate Slack installations
+before V418. Preserve original tier snapshots and reconcile affected rows with the billing
+or workspace owner before retrying. Never rewrite an applied migration.
+
+Drain earlier writers before V415–V418. Reconcile previously outstanding refunds manually.
+Restart pending Slack installations after rollout. The callback URL is unchanged.

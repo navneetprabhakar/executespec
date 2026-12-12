@@ -61,3 +61,13 @@ method/path and that tuple exists in this run's immutable baseline. Preserve/ali
 generic “breaking change” prose, and exact tuples absent from the baseline emit no authority. Its
 schema-v1 report envelope retains the existing registered-contract rows under `rows`; the web parser
 remains backward-compatible with historical bare row arrays.
+
+Baseline reads validate schema/run identity and recompute the canonical content digest. Repository
+.agent-context files are caches, never first-admission authority. Absent-baseline CAS selects one
+durable winner; comparison metadata updates require that baseline and cannot merge stale lifecycle
+state. Cache writes use unique temporary files. Historical baselines are never rewritten: unsupported
+or inconsistent evidence requires reconciliation before publication. SpringHttpMethodCondition
+combines class and method restrictions exactly as Spring RequestMappingInfo does, including explicit
+method-set union and unconstrained conditions. Framework-backed tests cover these combinations;
+other documented extraction limits remain. Full-schema tests qualify competing baseline admission
+and comparison writes preserving cancellation. This does not attest immutable SCM-source identity.

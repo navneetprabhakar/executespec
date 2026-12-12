@@ -25,7 +25,12 @@ class GitToolCommitScopeTest {
 
   @BeforeEach
   void setUp() throws Exception {
-    gitTool = new GitTool(null);
+    gitTool =
+        new GitTool(
+            null,
+            new com.navneet.executespec.security.ArtifactPublicationGuard(
+                new com.navneet.executespec.config.AgentProperties(),
+                new com.navneet.executespec.security.GeneratedSecretScanner()));
     ReflectionTestUtils.setField(gitTool, "workspaceRoot", root.toString());
     workspace = root.resolve(RUN_ID);
     Files.createDirectories(workspace.resolve("api-docs"));

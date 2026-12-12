@@ -150,17 +150,6 @@ public class PullRequestRecordService {
         mergedTransition && r.getKind() == PullRequestRecord.Kind.BOOTSTRAP;
     final PullRequestRecord record = r;
 
-    // RL-2026-05-041 (audit #11) — emit the PR lifecycle to the project activity feed. Only on a
-    // real state transition (merge once; close once from OPEN) so a repeated webhook doesn't spam.
-    // Emission is @Async so it never participates in this transaction.
-    if (mergedTransition) {
-      emitPrActivity(
-          record, ActivityEventType.PR_MERGED, "PR #" + prNumber + " merged in " + repoFullName);
-    } else if (closedTransition) {
-      emitPrActivity(
-          record, ActivityEventType.PR_CLOSED, "PR #" + prNumber + " closed in " + repoFullName);
-    }
-
     // RR-910 (2026-07-22) — best-effort side effects below each perform their own database writes
     // (folder_status flip, run-owner notification, activation tracking). Previously they ran inside
     // this authoritative transaction, so a caught JPA failure in any of them could still mark the
@@ -169,6 +158,23 @@ public class PullRequestRecordService {
     // isolated side-effect failure can no longer roll back the durable PR state.
     runAfterCommit(
         () -> {
+          // RL-2026-05-041 (audit #11) — emit the PR lifecycle to the project activity feed. Only
+          // on a
+          // real state transition (merge once; close once from OPEN) so a repeated webhook doesn't
+          // spam.
+          // Emission is @Async so it never participates in this transaction.
+          if (mergedTransition) {
+            emitPrActivity(
+                record,
+                ActivityEventType.PR_MERGED,
+                "PR #" + prNumber + " merged in " + repoFullName);
+          } else if (closedTransition) {
+            emitPrActivity(
+                record,
+                ActivityEventType.PR_CLOSED,
+                "PR #" + prNumber + " closed in " + repoFullName);
+          }
+
           // V169-companion (2026-05-02) — when a BOOTSTRAP PR merges, flip the corresponding repo's
           // folder_status from BOOTSTRAP_PR_OPEN to BOOTSTRAPPED so the dashboard badge isn't
           // stuck.

@@ -39,15 +39,16 @@ final class PreviewStandaloneDockerfiles {
     sb.append("ENV PORT=8080\n");
     sb.append("COPY Cargo.toml Cargo.lock* ./\n");
     sb.append(
-        "RUN mkdir src && echo \"fn main() {}\" > src/main.rs && cargo build --release 2>/dev/null"
+        "RUN mkdir src && echo \"fn main() {}\" > src/main.rs && cargo fetch 2>/dev/null"
             + " || true && rm -rf src\n");
     sb.append("COPY . .\n");
-    sb.append("RUN cargo build --release 2>/dev/null || true\n");
+    sb.append("RUN cargo build --release\n");
     sb.append("EXPOSE 8080\n");
     sb.append(PreviewDockerfileSnippets.cloudRunNonRootUser(false));
     sb.append(
-        "CMD sh -c \"bin=$(find target/release -maxdepth 1 -type f -executable | head -1) && if ["
-            + " -n \\\"$bin\\\" ]; then exec \\\"$bin\\\"; else cargo run --release; fi\"\n");
+        """
+CMD ["sh", "-c", "bin=$(find target/release -maxdepth 1 -type f -executable | head -1) && if [ -n \\"$bin\\" ]; then exec \\"$bin\\"; else cargo run --release; fi"]
+""");
     return sb.toString();
   }
 
@@ -106,9 +107,9 @@ RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/li
 WORKDIR /app
 LABEL preview=true
 COPY Cargo.toml Cargo.lock* ./
-RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release 2>/dev/null || true && rm -rf src
+RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo fetch 2>/dev/null || true && rm -rf src
 COPY . .
-RUN cargo build --release 2>/dev/null || true
+RUN cargo build --release
 EXPOSE 8080
 CMD ["sh", "-c", "bin=$(find target/release -maxdepth 1 -type f -executable | head -1) && if [ -n \\"$bin\\" ]; then exec \\"$bin\\"; else cargo run --release; fi"]
 """;
@@ -210,9 +211,9 @@ RUN apt-get update && apt-get install -y pkg-config libssl-dev wget && rm -rf /v
 WORKDIR /app
 LABEL preview=true
 COPY Cargo.toml Cargo.lock* ./
-RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release 2>/dev/null || true && rm -rf src
+RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo fetch 2>/dev/null || true && rm -rf src
 COPY . .
-RUN cargo build --release 2>/dev/null || true
+RUN cargo build --release
 EXPOSE 8080
 CMD ["sh", "-c", "bin=$(find target/release -maxdepth 1 -type f -executable | head -1) && if [ -n \\"$bin\\" ]; then exec ttyd --port 8080__TTYD_W__ \\"$bin\\"; else ttyd --port 8080__TTYD_W__ cargo run --release; fi"]
 """

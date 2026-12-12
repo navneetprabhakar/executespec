@@ -22,6 +22,22 @@ import org.springframework.transaction.annotation.Transactional;
 @Repository
 public interface PreviewRenderJobRepository extends JpaRepository<PreviewRenderJob, UUID> {
 
+  @Query(
+      nativeQuery = true,
+      value =
+          """
+          select id from preview_render_job where id=:jobId and lease_owner=:owner
+          and status='RENDERING' and lease_expires_at>clock_timestamp() for update
+          """)
+  Optional<UUID> lockCurrent(@Param("jobId") UUID jobId, @Param("owner") String owner);
+
+  @Transactional
+  default void underLease(UUID jobId, String owner, Runnable settlement) {
+    lockCurrent(jobId, owner).orElseThrow(() -> new IllegalStateException("Render lease lost"));
+    settlement.run();
+    lockCurrent(jobId, owner).orElseThrow(() -> new IllegalStateException("Render lease expired"));
+  }
+
   Optional<PreviewRenderJob> findFirstByRunIdOrderByRequestedAtDesc(String runId);
 
   @Query(
@@ -61,10 +77,10 @@ public interface PreviewRenderJobRepository extends JpaRepository<PreviewRenderJ
       nativeQuery = true,
       value =
           """
-          UPDATE preview_render_job
-             SET lease_expires_at = :expiresAt
-           WHERE id = :jobId AND status = 'RENDERING' AND lease_owner = :owner
-          """)
+UPDATE preview_render_job
+   SET lease_expires_at = :expiresAt
+ WHERE id = :jobId AND status = 'RENDERING' AND lease_owner = :owner AND lease_expires_at > clock_timestamp()
+""")
   int renewLease(
       @Param("jobId") UUID jobId,
       @Param("owner") String owner,
@@ -89,7 +105,7 @@ public interface PreviewRenderJobRepository extends JpaRepository<PreviewRenderJ
                  failure_reason = CAST(:reason AS VARCHAR),
                  surfaces_found = :found, surfaces_rendered = :rendered,
                  completed_at = :completedAt, lease_owner = NULL, lease_expires_at = NULL
-           WHERE id = :jobId AND lease_owner = :owner
+           WHERE id = :jobId AND lease_owner = :owner AND lease_expires_at > clock_timestamp()
           """)
   int releaseLease(
       @Param("jobId") UUID jobId,

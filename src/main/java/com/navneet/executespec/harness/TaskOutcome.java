@@ -44,7 +44,7 @@ import lombok.Builder;
  * @param continuationActionProvider provider selected by the executed continuation action.
  * @param continuationActionModel model selected by the executed continuation action.
  */
-@Builder
+@Builder(toBuilder = true)
 public record TaskOutcome(
     String taskId,
     String taskTitle,
@@ -64,7 +64,52 @@ public record TaskOutcome(
     RunContinuationDecision continuationAction,
     String continuationActionProvider,
     String continuationActionModel,
-    @com.fasterxml.jackson.annotation.JsonIgnore String acceptanceDiagnostics) {
+    @com.fasterxml.jackson.annotation.JsonIgnore String acceptanceDiagnostics,
+    @com.fasterxml.jackson.annotation.JsonIgnore Integer recoveryAttempt) {
+
+  /** Compatibility constructor; old/synthetic outcomes carry no recovery-write authority. */
+  public TaskOutcome(
+      String taskId,
+      String taskTitle,
+      Status status,
+      WorkerResult workerOutcome,
+      boolean retryAttempted,
+      WorkerResult retryWorkerOutcome,
+      Boolean smokeTestPassed,
+      Integer smokeTestExitCode,
+      String smokeTestOutput,
+      long totalLatencyMs,
+      int toolCallsDispatched,
+      String dispatchedProvider,
+      String dispatchedModel,
+      GoalDonenessDecision goalDonenessDecision,
+      GoalContinuationPolicyDecision continuationDecision,
+      RunContinuationDecision continuationAction,
+      String continuationActionProvider,
+      String continuationActionModel,
+      String acceptanceDiagnostics) {
+    this(
+        taskId,
+        taskTitle,
+        status,
+        workerOutcome,
+        retryAttempted,
+        retryWorkerOutcome,
+        smokeTestPassed,
+        smokeTestExitCode,
+        smokeTestOutput,
+        totalLatencyMs,
+        toolCallsDispatched,
+        dispatchedProvider,
+        dispatchedModel,
+        goalDonenessDecision,
+        continuationDecision,
+        continuationAction,
+        continuationActionProvider,
+        continuationActionModel,
+        acceptanceDiagnostics,
+        null);
+  }
 
   public enum Status {
     /** Worker completed AND smoke test passed. */

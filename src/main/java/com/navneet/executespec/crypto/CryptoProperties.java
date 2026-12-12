@@ -51,6 +51,9 @@ public class CryptoProperties {
    */
   private String keyVersion = "1";
 
+  /** Pin the migration writer during a rolling key rotation. */
+  private String migrationWriterVersion;
+
   /**
    * Retired key material kept for decrypt-only use during rotation, keyed by version label. Values
    * are Base64-encoded 32-byte AES keys (or GCP Secret Manager resource names when they start with

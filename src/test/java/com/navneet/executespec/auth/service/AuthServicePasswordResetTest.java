@@ -237,6 +237,9 @@ class AuthServicePasswordResetTest {
             AuthService.hashCapabilityToken(plaintext), "EMAIL_VERIFICATION"))
         .thenReturn(Optional.of(stored));
 
+    when(userRepo.findByIdForUpdate("victim-1")).thenReturn(Optional.of(user));
+    when(userRepo.save(any(AppUser.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(emailTokenRepo.claimIfUnused(eq("evk-1"), any(Instant.class))).thenReturn(1);
     svc.verifyEmail(plaintext);
 
     assertThat(user.isEmailVerified()).isTrue();

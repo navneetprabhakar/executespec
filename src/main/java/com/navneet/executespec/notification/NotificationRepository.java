@@ -18,6 +18,23 @@ public interface NotificationRepository extends JpaRepository<Notification, Stri
 
   @Modifying
   @Transactional
+  @Query(
+      value =
+          """
+          INSERT INTO notification(user_id,type,title,body,link,quota_month)
+          VALUES (:user,'QUOTA_WARNING',:title,:body,:link,:month)
+          ON CONFLICT (user_id,link,quota_month) WHERE quota_month IS NOT NULL DO NOTHING
+          """,
+      nativeQuery = true)
+  int createQuotaWarning(
+      @Param("user") String user,
+      @Param("title") String title,
+      @Param("body") String body,
+      @Param("link") String link,
+      @Param("month") String month);
+
+  @Modifying
+  @Transactional
   @Query("UPDATE Notification n SET n.read = true WHERE n.userId = :userId AND n.read = false")
   int markAllRead(@Param("userId") String userId);
 

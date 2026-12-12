@@ -384,7 +384,8 @@ public class TaskAcceptanceVerifier {
     evidence.put("candidateTestsPresent", candidateTestsPresent);
     evidence.put("buildExitCode", parsed == null ? null : parsed.exitCode());
     evidence.put("buildOutput", bounded(buildOutput));
-    evidence.put("testsExecuted", testsExecuted);
+    evidence.put("testsExecuted", workspaceTestsExecuted);
+    evidence.put("requiredVerificationExecuted", testsExecuted);
     evidence.put("testExecutionStatus", testEvidence == null ? null : testEvidence.status().name());
     evidence.put("testEnvironmentDetail", testEvidence == null ? null : testEvidence.detail());
     evidence.put(
@@ -422,14 +423,14 @@ public class TaskAcceptanceVerifier {
     evidence.put("acceptanceCheckResults", checkEvaluation.results());
 
     return new WorkspaceGenerationLifecycle.Verification(
-        testsExecuted ? "BUILD_AND_TEST" : "BUILD_ONLY",
+        workspaceTestsExecuted ? "BUILD_AND_TEST" : "BUILD_ONLY",
         json(commandContract),
         outcome,
         failureCategory,
         environmentCode,
         "DISPOSABLE_EXACT_GENERATION",
         buildPassed,
-        testsExecuted,
+        workspaceTestsExecuted,
         summary == null ? 0 : summary.getPassed(),
         summary == null ? 0 : summary.getFailed(),
         summary == null ? 0 : summary.getErrors(),

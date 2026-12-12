@@ -26,7 +26,7 @@ public class SpecTemplateController {
     // GA-readiness P4.1-followup — spec templates may contain proprietary
     // requirement language; tenant-bound.
     projectAccessGuard.assertCanRead(projectId, user);
-    return ResponseEntity.ok(service.listForProject(projectId, user.getUser()));
+    return ResponseEntity.ok(service.listForProject(projectId, user));
   }
 
   @PostMapping("/api/projects/{projectId}/templates")
@@ -37,7 +37,7 @@ public class SpecTemplateController {
     // GA-readiness P4.1-followup — write access to project state.
     projectAccessGuard.assertCanWrite(projectId, user);
     return ResponseEntity.status(HttpStatus.CREATED)
-        .body(service.createForProject(projectId, user.getUser(), req));
+        .body(service.createForProject(projectId, user, req));
   }
 
   @PostMapping("/api/orgs/{orgId}/templates")
@@ -58,10 +58,9 @@ public class SpecTemplateController {
       @PathVariable String projectId,
       @PathVariable String templateId,
       @AuthenticationPrincipal AppUserDetails user) {
-    // GA-readiness P4.1-followup — projectId in the path is the trust boundary;
-    // the service's owner_type/owner_id resolution stays as defense in depth.
+    // Bind mutation authority to both the route and the stored resource owner.
     projectAccessGuard.assertCanWrite(projectId, user);
-    service.delete(templateId, user.getUser());
+    service.delete(projectId, templateId, user);
     return ResponseEntity.noContent().build();
   }
 }

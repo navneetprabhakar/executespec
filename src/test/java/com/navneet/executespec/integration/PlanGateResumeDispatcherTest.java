@@ -3,6 +3,7 @@ package com.navneet.executespec.integration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
@@ -257,6 +258,7 @@ class PlanGateResumeDispatcherTest {
             PlanGateResumeDispatcher.newQueuedHandoffOwner(),
             Instant.now());
     when(store.handoff(eq(lease), any(), any())).thenReturn(handoff);
+    when(controlPort.adoptRuntimeHeartbeat(eq(runId), any())).thenReturn(true);
     when(store.startRegisteredHandoff(eq(handoff), eq(ExecutionHostIdentity.current()), any()))
         .thenReturn(false);
     when(pool.executor()).thenReturn(executorService);
@@ -444,6 +446,33 @@ class PlanGateResumeDispatcherTest {
         .isInstanceOf(PlanGateResumeStore.StaleLeaseException.class)
         .hasMessage("PLAN_GATE_RESUME_RESTORE_TIMEOUT");
     assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(1));
+    dispatcher.shutdownLeaseRenewalExecutor();
+  }
+
+  @Test
+  void everyRecoverySweepAllocatesNewQueuedAuthority() {
+    when(store.staleCompletedHandoffRunIds(any(), any(), anyInt()))
+        .thenReturn(java.util.List.of("synthetic-run"));
+    when(store.claimStaleCompletedHandoff(any(), any(), any(), any())).thenReturn(Optional.empty());
+    when(store.exhaustedClaimableRunIds(any())).thenReturn(java.util.List.of());
+    when(store.claimNext(any(), any(), any())).thenReturn(Optional.empty());
+    var dispatcher =
+        new PlanGateResumeDispatcher(
+            store,
+            new ObjectMapper(),
+            new PlanGateWorkspaceRecovery(store, new AgentProperties(), workspaceRestoreService),
+            pool,
+            controlPort,
+            broadcaster);
+    ReflectionTestUtils.setField(dispatcher, "maxBatch", 1);
+    dispatcher.kick();
+    dispatcher.kick();
+    var owners = org.mockito.ArgumentCaptor.forClass(String.class);
+    verify(store, org.mockito.Mockito.times(2))
+        .claimStaleCompletedHandoff(eq("synthetic-run"), owners.capture(), any(), any());
+    assertThat(owners.getAllValues())
+        .doesNotHaveDuplicates()
+        .allMatch(PlanGateResumeDispatcher::isQueuedHandoffOwner);
     dispatcher.shutdownLeaseRenewalExecutor();
   }
 }

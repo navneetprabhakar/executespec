@@ -169,3 +169,12 @@ Fail-closed / evidence-honest corrections; no migration.
   normalization preserves the original attribution.
 - **RR-1562** — `EngineBudget.dollarCap` now propagates onto `WorkerTaskRequest.dollarCap`; the worker
   enforces `min(dollarCap, PipelineRun.hardCapUsd)`, so a per-solve cap is no longer a dead field.
+
+### Local worker qualification
+
+WorkerAgentToolDispatchTest uses scripted router responses, a test registry and real file tools.
+BUILD receives a mutation capability backed by a test lease and lifecycle. PATCH starts with a
+recorded read of the original source. A held-out verifier checks exact bytes before compilation
+and invocation. Both modes restore the original Git generation through CorrectionWorkspaceTransaction.
+WorkspaceGenerationFilesystemKillPostgresTest separately exercises durable
+rollback. These independent fixtures do not qualify a complete production run.

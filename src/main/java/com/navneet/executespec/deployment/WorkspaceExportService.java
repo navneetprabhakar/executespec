@@ -134,11 +134,23 @@ public class WorkspaceExportService {
     }
 
     void copyInto(Path file, ZipOutputStream zos) throws IOException {
+      try (var in = Files.newInputStream(file)) {
+        copyInto(in, zos);
+      }
+    }
+
+    void copyInto(byte[] content, ZipOutputStream zos) throws IOException {
+      try (var in = new java.io.ByteArrayInputStream(content)) {
+        copyInto(in, zos);
+      }
+    }
+
+    private void copyInto(java.io.InputStream in, ZipOutputStream zos) throws IOException {
       if (++fileCount > maxFiles) {
         throw new ExportTooLargeException("export exceeds " + maxFiles + " files");
       }
       byte[] chunk = new byte[8192];
-      try (java.io.InputStream in = Files.newInputStream(file)) {
+      {
         int n;
         while ((n = in.read(chunk)) != -1) {
           totalBytes += n;
@@ -309,9 +321,7 @@ public class WorkspaceExportService {
         Path gitignorePath = workspacePath.resolve(".gitignore");
         if (!Files.exists(gitignorePath)) {
           String gitignoreContent = generateGitignore(workspacePath);
-          zos.putNextEntry(new ZipEntry(".gitignore"));
-          zos.write(gitignoreContent.getBytes(StandardCharsets.UTF_8));
-          zos.closeEntry();
+          writeGeneratedEntry(zos, budget, ".gitignore", gitignoreContent);
         }
 
         // Ensure README.md exists
@@ -319,27 +329,26 @@ public class WorkspaceExportService {
         if (!Files.exists(readmePath)) {
           PipelineRun run = stateStore.findRun(runId).orElse(null);
           String readmeContent = generateReadme(run, runId);
-          zos.putNextEntry(new ZipEntry("README.md"));
-          zos.write(readmeContent.getBytes(StandardCharsets.UTF_8));
-          zos.closeEntry();
+          writeGeneratedEntry(zos, budget, "README.md", readmeContent);
         }
 
         // Ensure Dockerfile + .dockerignore exist (generated from project type detection)
         if (!Files.exists(workspacePath.resolve("Dockerfile"))) {
+          String dockerfile = null;
+          String dockerignore = null;
           try {
             PreviewProjectType type = dockerfileGen.detect(workspacePath);
-            String dockerfile = dockerfileGen.generate(type, workspacePath);
-            zos.putNextEntry(new ZipEntry("Dockerfile"));
-            zos.write(dockerfile.getBytes(StandardCharsets.UTF_8));
-            zos.closeEntry();
-
-            zos.putNextEntry(new ZipEntry(".dockerignore"));
-            zos.write(dockerfileGen.dockerIgnore().getBytes(StandardCharsets.UTF_8));
-            zos.closeEntry();
-
-            log.info("Generated Dockerfile for repo export (type={})", type);
+            dockerfile = dockerfileGen.generate(type, workspacePath);
+            dockerignore = dockerfileGen.dockerIgnore();
           } catch (Exception e) {
             log.debug("Skipping Dockerfile generation for run {}: {}", runId, e.getMessage());
+          }
+          // Optional generation failure may be skipped; publication/quota failure must propagate.
+          if (dockerfile != null) {
+            writeGeneratedEntry(zos, budget, "Dockerfile", dockerfile);
+            if (dockerignore != null && !Files.exists(workspacePath.resolve(".dockerignore"))) {
+              writeGeneratedEntry(zos, budget, ".dockerignore", dockerignore);
+            }
           }
         }
 
@@ -455,6 +464,15 @@ public class WorkspaceExportService {
     public void close() {
       if (lease != null) lease.close();
     }
+  }
+
+  void writeGeneratedEntry(ZipOutputStream output, ExportBudget budget, String name, String content)
+      throws IOException {
+    byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+    publicationGuard.assertContentSafe(name, bytes);
+    output.putNextEntry(new ZipEntry(name));
+    budget.copyInto(bytes, output);
+    output.closeEntry();
   }
 
   private String generateGitignore(Path workspace) {

@@ -31,3 +31,5 @@ Output a JSON object only, with this shape:
 For every Solution `dependsOn` entry, also emit the matching dependency edge:
 if solution 2 has dependsOn [1], include {"from":1,"to":2}.
 No prose, no markdown fences.
+
+Respond with a JSON object: {"solutions":[...], "dependencyEdges":[{"from":1,"to":2}]}. No prose, no code fences.

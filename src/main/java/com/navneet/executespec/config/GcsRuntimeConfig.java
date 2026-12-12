@@ -1,8 +1,6 @@
 package com.navneet.executespec.config;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -87,111 +85,96 @@ public class GcsRuntimeConfig {
    *
    * @return map of keys that changed (old value → new value)
    */
-  public Map<String, String> load() {
-    if (storage == null || deployBucket.isBlank()) {
-      return Collections.emptyMap();
-    }
-
+  public synchronized Map<String, String> load() {
+    if (storage == null || deployBucket.isBlank()) return Map.of();
     try {
-      Blob blob = storage.get(BlobId.of(deployBucket, CONFIG_OBJECT_KEY));
-      if (blob == null || !blob.exists()) {
-        log.debug(
-            "[GcsRuntimeConfig] No runtime config file at gs://{}/{}",
-            deployBucket,
-            CONFIG_OBJECT_KEY);
-        return Collections.emptyMap();
-      }
-
-      String json = new String(blob.getContent(), StandardCharsets.UTF_8);
-      Map<String, String> loaded = MAPPER.readValue(json, new TypeReference<>() {});
-
-      Map<String, String> changed = new LinkedHashMap<>();
-      for (var entry : loaded.entrySet()) {
-        String key = entry.getKey();
-        String newValue = entry.getValue();
-        try {
-          validateNonSecretEntry(key, newValue);
-        } catch (IllegalArgumentException rejected) {
-          log.error("[GcsRuntimeConfig] Ignoring disallowed runtime-config key '{}'", key);
-          continue;
-        }
-        String oldValue = currentConfig.get(key);
-
-        if (!newValue.equals(oldValue)) {
-          System.setProperty(key, newValue);
-          currentConfig.put(key, newValue);
-          changed.put(key, newValue);
-        }
-      }
-
-      log.info(
-          "[GcsRuntimeConfig] Loaded {} config entries from GCS ({} changed)",
-          loaded.size(),
-          changed.size());
-      return changed;
-
-    } catch (Exception e) {
-      log.warn("[GcsRuntimeConfig] Failed to load runtime config from GCS: {}", e.getMessage());
-      return Collections.emptyMap();
+      var document = readSnapshot(BlobId.of(deployBucket, CONFIG_OBJECT_KEY));
+      return publish(document.entries());
+    } catch (Exception failure) {
+      log.warn("[GcsRuntimeConfig] Refresh failed type={}", failure.getClass().getSimpleName());
+      return Map.of();
     }
   }
 
-  /** Returns a snapshot of all currently loaded config entries. */
-  public Map<String, String> getAll() {
-    return Collections.unmodifiableMap(new LinkedHashMap<>(currentConfig));
+  public synchronized Map<String, String> getAll() {
+    return Map.copyOf(currentConfig);
   }
 
-  /** Update a single config entry and persist to GCS. */
   public synchronized void put(String key, String value) {
     validateNonSecretEntry(key, value);
-    Map<String, String> candidate = new LinkedHashMap<>(currentConfig);
-    candidate.put(key, value);
-    persistToGcs(candidate);
-    currentConfig.put(key, value);
-    System.setProperty(key, value);
+    edit(key, value);
   }
 
-  /** Remove a config entry and persist to GCS. */
   public synchronized void remove(String key) {
     validateAllowedKey(key);
-    Map<String, String> candidate = new LinkedHashMap<>(currentConfig);
-    candidate.remove(key);
-    persistToGcs(candidate);
-    currentConfig.remove(key);
-    System.clearProperty(key);
+    edit(key, null);
   }
 
-  /** Returns the GCS bucket name for config storage. */
   public String getBucket() {
     return deployBucket;
   }
 
-  private void persistToGcs(Map<String, String> toWrite) {
+  private record Snapshot(Long generation, Map<String, String> entries) {}
+
+  private Snapshot readSnapshot(BlobId id) throws java.io.IOException {
+    Blob blob = storage.get(id);
+    if (blob == null) return new Snapshot(null, Map.of());
+    long generation = blob.getGeneration();
+    byte[] bytes = blob.getContent(Blob.BlobSourceOption.generationMatch());
+    Map<String, String> entries = MAPPER.readValue(bytes, new TypeReference<>() {});
+    entries.forEach(this::validateNonSecretEntry);
+    return new Snapshot(generation, entries);
+  }
+
+  private Map<String, String> publish(Map<String, String> next) {
+    var changed = new LinkedHashMap<String, String>();
+    for (String key : Set.copyOf(currentConfig.keySet())) {
+      if (!next.containsKey(key)) {
+        String prior = currentConfig.remove(key);
+        System.getProperties().remove(key, prior);
+        changed.put(key, null);
+      }
+    }
+    next.forEach(
+        (key, value) -> {
+          if (!value.equals(currentConfig.put(key, value))) {
+            System.setProperty(key, value);
+            changed.put(key, value);
+          }
+        });
+    return changed;
+  }
+
+  private void edit(String key, String value) {
     if (storage == null || deployBucket.isBlank()) {
       throw new IllegalStateException("GCS runtime-config storage is unavailable");
     }
-
-    try {
-      String json = MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(toWrite);
-      BlobId blobId = BlobId.of(deployBucket, CONFIG_OBJECT_KEY);
-      Blob existing = storage.get(blobId);
-      BlobInfo blobInfo =
-          BlobInfo.newBuilder(blobId)
-              .setContentType("application/json")
-              .setMetadata(Map.of("updated-at", Instant.now().toString()))
-              .build();
-      Storage.BlobTargetOption generationGuard =
-          existing == null
-              ? Storage.BlobTargetOption.doesNotExist()
-              : Storage.BlobTargetOption.generationMatch(existing.getGeneration());
-      storage.create(blobInfo, json.getBytes(StandardCharsets.UTF_8), generationGuard);
-      log.info("[GcsRuntimeConfig] Persisted {} config entries to GCS", toWrite.size());
-
-    } catch (Exception e) {
-      log.error(
-          "[GcsRuntimeConfig] Failed to persist config to GCS type={}",
-          e.getClass().getSimpleName());
-      throw new IllegalStateException("GCS runtime-config persistence failed", e);
+    BlobId id = BlobId.of(deployBucket, CONFIG_OBJECT_KEY);
+    for (int attempt = 1; ; attempt++) {
+      try {
+        var snapshot = readSnapshot(id);
+        var next = new LinkedHashMap<>(snapshot.entries());
+        if (value == null) next.remove(key);
+        else next.put(key, value);
+        var guard =
+            snapshot.generation() == null
+                ? Storage.BlobTargetOption.doesNotExist()
+                : Storage.BlobTargetOption.generationMatch(snapshot.generation());
+        BlobInfo info =
+            BlobInfo.newBuilder(id)
+                .setContentType("application/json")
+                .setMetadata(Map.of("updated-at", Instant.now().toString()))
+                .build();
+        storage.create(
+            info, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsBytes(next), guard);
+        publish(next);
+        return;
+      } catch (Exception failure) {
+        if (failure instanceof com.google.cloud.storage.StorageException conflict
+            && conflict.getCode() == 412
+            && attempt < 3) continue;
+        throw new IllegalStateException("GCS runtime-config persistence failed", failure);
+      }
     }
   }
 

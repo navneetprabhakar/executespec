@@ -16,3 +16,10 @@ Cleanup releases the exact owned runtime before deleting its tree; failure prese
 workspace for durable reconciliation. Real PostgreSQL tests cover idle review renewal and hostile
 takeover fencing. Runtime profiles, mounts, generation checks and no-host-fallback policy remain
 authoritative. No applied migration changes are needed for this lease-lifetime repair.
+
+## Isolation intent versus availability (2026-12-11)
+
+`routingEnabled()` describes configured isolation intent. Runtime readiness is checked when opening
+verification or executing a command. Required but unavailable isolation refuses execution; tools
+must not use runtime unavailability to select host execution. Explicitly disabled lifecycle or
+dispatch retains the existing legacy route. No disabled capability is activated by this repair.

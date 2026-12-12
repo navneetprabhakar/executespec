@@ -1,10 +1,10 @@
 package com.navneet.executespec.deployment;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.nio.file.Path;
-import java.util.concurrent.TimeUnit;
+import java.time.Duration;
+
+import com.navneet.executespec.testgen.BoundedProcess;
 
 import org.springframework.stereotype.Service;
 
@@ -37,23 +37,23 @@ public class ArtifactRegistryClient {
             .directory(workspacePath.toFile())
             .redirectErrorStream(true);
 
-    Process process = pb.start();
-    String output = captureOutput(process);
-
-    boolean finished = process.waitFor(props.docker().buildTimeoutSeconds(), TimeUnit.SECONDS);
+    var process =
+        BoundedProcess.runTail(
+            pb, Duration.ofSeconds(props.docker().buildTimeoutSeconds()), BUILD_LOG_MAX_CHARS);
+    String output = process.output();
+    boolean finished = process.finished();
 
     if (!finished) {
-      process.destroyForcibly();
       throw new IOException(
           "Docker build timed out after " + props.docker().buildTimeoutSeconds() + "s");
     }
 
-    if (process.exitValue() != 0) {
+    if (process.exitCode() != 0) {
       if (output.contains("Cannot connect to the Docker daemon")) {
         throw new IOException("Docker is not running. Start Docker Desktop and retry.");
       }
       throw new IOException(
-          "Docker build failed (exit " + process.exitValue() + "): " + tailOf(output, 500));
+          "Docker build failed (exit " + process.exitCode() + "): " + tailOf(output, 500));
     }
 
     log.info("Docker image built: {}", imageTag);
@@ -64,18 +64,17 @@ public class ArtifactRegistryClient {
   public void pushImage(String imageTag) throws IOException, InterruptedException {
     ProcessBuilder pb = new ProcessBuilder("docker", "push", imageTag).redirectErrorStream(true);
 
-    Process process = pb.start();
-    String output = new String(process.getInputStream().readAllBytes()).trim();
-    boolean finished = process.waitFor(10, TimeUnit.MINUTES);
+    var process = BoundedProcess.runTail(pb, Duration.ofMinutes(10), BUILD_LOG_MAX_CHARS);
+    String output = process.output().trim();
+    boolean finished = process.finished();
 
     if (!finished) {
-      process.destroyForcibly();
       throw new IOException("Docker push timed out after 10 minutes for " + imageTag);
     }
 
-    if (process.exitValue() != 0) {
+    if (process.exitCode() != 0) {
       throw new IOException(
-          "Docker push failed (exit " + process.exitValue() + "): " + tailOf(output, 500));
+          "Docker push failed (exit " + process.exitCode() + "): " + tailOf(output, 500));
     }
     log.info("Image pushed: {}", imageTag);
   }
@@ -88,23 +87,6 @@ public class ArtifactRegistryClient {
             props.gcpProject(),
             props.artifactRegistry().repository(),
             versionTag);
-  }
-
-  private String captureOutput(Process process) throws IOException {
-    StringBuilder sb = new StringBuilder();
-    try (BufferedReader reader =
-        new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-      String line;
-      while ((line = reader.readLine()) != null) {
-        sb.append(line).append("\n");
-        if (sb.length() > BUILD_LOG_MAX_CHARS * 2) {
-          sb.delete(0, sb.length() - BUILD_LOG_MAX_CHARS);
-        }
-      }
-    }
-    return sb.length() > BUILD_LOG_MAX_CHARS
-        ? sb.substring(sb.length() - BUILD_LOG_MAX_CHARS)
-        : sb.toString();
   }
 
   private String tailOf(String s, int maxLen) {

@@ -20,7 +20,8 @@ class BillingWebhookEventRecorderTest {
 
   @Test
   void recordStartSkipsDuplicateWebhookEvents() {
-    when(webhookRepo.existsByGatewayAndEventId("STRIPE", "evt_1")).thenReturn(true);
+    when(webhookRepo.lockMatching(any(), any(), any(), any()))
+        .thenReturn(java.util.Optional.of(BillingWebhookEvent.builder().processed(true).build()));
 
     assertThat(recorder.recordStart("STRIPE", "evt_1", "invoice.paid", "{}")).isEmpty();
 
@@ -29,8 +30,15 @@ class BillingWebhookEventRecorderTest {
 
   @Test
   void recordStartPersistsUnprocessedWebhookEvent() {
-    when(webhookRepo.existsByGatewayAndEventId("RAZORPAY", "payment_1")).thenReturn(false);
-    when(webhookRepo.save(any(BillingWebhookEvent.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(webhookRepo.lockMatching(any(), any(), any(), any()))
+        .thenReturn(
+            java.util.Optional.of(
+                BillingWebhookEvent.builder()
+                    .gateway("RAZORPAY")
+                    .eventId("payment_1")
+                    .eventType("payment.captured")
+                    .rawPayload("{}")
+                    .build()));
 
     var event = recorder.recordStart("RAZORPAY", "payment_1", "payment.captured", "{}");
 

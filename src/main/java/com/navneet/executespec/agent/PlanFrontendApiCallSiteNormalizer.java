@@ -1,5 +1,7 @@
 package com.navneet.executespec.agent;
 
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyPlan;
+import static com.navneet.executespec.agent.PlanRevisionFactory.copyTask;
 import static com.navneet.executespec.agent.PlanSafetyEvidenceSupport.isFrontendOnlyTask;
 import static com.navneet.executespec.agent.TaskExpanderAgent.safe;
 
@@ -38,9 +40,9 @@ final class PlanFrontendApiCallSiteNormalizer {
           !description.equals(safe(task.description()))
               || !constraints.equals(
                   task.hardConstraints() == null ? List.of() : task.hardConstraints());
-      tasks.add(TaskExpansionPlanNormalizer.copyTask(task, description, constraints));
+      tasks.add(copyTask(task, description, constraints));
     }
-    return changed ? TaskExpansionPlanNormalizer.copyPlan(plan, tasks) : plan;
+    return changed ? copyPlan(plan, tasks) : plan;
   }
 
   private static boolean declaresApiBaseUrl(Plan plan) {

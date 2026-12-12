@@ -359,7 +359,9 @@ public class RemoteToolDispatcher {
         return recovered.get().resultEnvelope();
       }
     } catch (RuntimeException ex) {
-      // Durable evidence is an optimisation and must never make the remote worker unavailable.
+      if (s.toolProfile == ToolProfile.LOCAL_HANDS)
+        return errorEnvelope(
+            "REMOTE_DISPATCH", "Cannot confirm prior remote result. Reconcile before retrying.");
       log.debug(
           "[RemoteTool] restarted-result lookup failed for run {}: {}", runId, ex.getMessage());
     }
@@ -464,14 +466,23 @@ public class RemoteToolDispatcher {
         return false;
       }
       if (state == LocalHandsState.COMPLETED) {
-        stateService.recordCompleted(
-            call.runId(),
-            call.callId(),
-            call.taskId(),
-            call.toolName(),
-            call.permissionKind(),
-            call.frameJson(),
-            resultEnvelope);
+        if (toolProfile(call.runId()) == ToolProfile.TERMINAL_BENCH)
+          return call.future().complete(resultEnvelope);
+        var settlement =
+            stateService.settle(
+                call.runId(),
+                call.callId(),
+                call.taskId(),
+                call.toolName(),
+                call.permissionKind(),
+                call.frameJson(),
+                resultEnvelope);
+        if (settlement == null
+            || settlement.status() == LocalHandsStateService.SettlementStatus.UNAVAILABLE)
+          throw new org.springframework.web.server.ResponseStatusException(
+              org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+              "Remote result not confirmed. Retry this call ID.");
+        resultEnvelope = settlement.envelope();
       } else {
         record(call, state);
       }

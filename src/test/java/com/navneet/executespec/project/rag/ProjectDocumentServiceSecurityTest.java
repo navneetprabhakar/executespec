@@ -414,8 +414,17 @@ class ProjectDocumentServiceSecurityTest {
     assertThat(pending.getStatus()).isEqualTo(ProjectDocument.Status.READY);
     assertThat(pending.getProcessingAttempt()).isEqualTo(1);
     verify(blobRepo, org.mockito.Mockito.times(1)).findById("d-recover");
+    var authority = operation.authority();
     verify(embedder, org.mockito.Mockito.times(1))
-        .embedForProject(any(), any(), any(), any(), any(), eq("member-1"), any(), any());
+        .embedForProject(
+            eq("p1"),
+            any(),
+            eq("ProjectDocumentEmbedding"),
+            eq("PROJECT_DOCUMENT"),
+            eq(EmbeddingOperationIdentity.document("d-recover", "a".repeat(64), 1)),
+            eq("member-1"),
+            any(),
+            eq(authority));
     verify(chunkStore, org.mockito.Mockito.times(1)).insertAll(any(), any(), any());
     verify(operationRoot).complete(operation);
   }

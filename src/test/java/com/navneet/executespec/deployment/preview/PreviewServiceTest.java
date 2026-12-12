@@ -131,6 +131,181 @@ class PreviewServiceTest {
     return PipelineRun.builder().runId(runId).status("WORKING").createdByUserId("user-1").build();
   }
 
+  @SuppressWarnings("unchecked")
+  private com.navneet.executespec.deployment.preview.vm.PreviewDeploymentService queuedVm(String id)
+      throws Exception {
+    props.setMode("vm");
+    var vm = mock(com.navneet.executespec.deployment.preview.vm.PreviewDeploymentService.class);
+    var provider = mock(org.springframework.beans.factory.ObjectProvider.class);
+    when(provider.getIfAvailable()).thenReturn(vm);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        service, "vmPreviewServiceProvider", provider);
+    var run = completedRun(id);
+    run.setCreatedByUserId("different-creator");
+    when(stateStore.findRun(id)).thenReturn(Optional.of(run));
+    Path ws = Files.createDirectories(workspaceRoot.resolve(id));
+    when(dockerfileGen.detect(ws)).thenReturn(PreviewProjectType.NODE_FRONTEND);
+    when(dockerfileGen.dockerIgnore()).thenReturn("build/");
+    when(dockerfileGen.generate(any(), any(), any())).thenReturn("FROM scratch");
+    return vm;
+  }
+
+  @Test
+  void queuedStopReleasesCallerOnceAndCannotRestart() throws Exception {
+    var vm = queuedVm("queued");
+    var queued = service.start("queued", freeUser());
+    assertThat(queued.status()).isEqualTo(PreviewStatus.QUEUED);
+    assertThat(queued.expiresAt()).isNotNull();
+    when(vm.hasCapacity()).thenReturn(true);
+    service.stop("queued");
+    service.stop("queued");
+    service.cleanupExpired();
+    verify(globalPreviewLimiter).release("user-1");
+    verify(globalPreviewLimiter, never()).release("different-creator");
+    verify(vm, never()).deploy(any(), any(), any(), anyInt());
+    assertThat(service.getStatus("queued")).isNull();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void engineResultAfterStopIsDisposedWithoutReady() throws Exception {
+    String id = "late-engine";
+    var run = completedRun(id);
+    when(stateStore.findRun(id)).thenReturn(Optional.of(run));
+    Path ws = Files.createDirectories(workspaceRoot.resolve(id));
+    when(dockerfileGen.detect(ws)).thenReturn(PreviewProjectType.NODE_FRONTEND);
+    when(dockerfileGen.dockerIgnore()).thenReturn("build/");
+    when(dockerfileGen.generate(any(), any(), any())).thenReturn("FROM scratch");
+    props.getEngine().setRouteVia(true);
+    var engine = mock(com.navneet.executespec.deployment.preview.engine.PreviewEngineHandoff.class);
+    var provider = mock(org.springframework.beans.factory.ObjectProvider.class);
+    when(provider.getIfAvailable()).thenReturn(engine);
+    org.springframework.test.util.ReflectionTestUtils.setField(
+        service, "engineHandoffProvider", provider);
+    var started = new java.util.concurrent.CountDownLatch(1);
+    var release = new java.util.concurrent.CountDownLatch(1);
+    when(engine.start(eq(id), any(), any(), any(), any(), any(), anyInt(), any()))
+        .thenAnswer(
+            inv -> {
+              started.countDown();
+              release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+              return new com.navneet.executespec.deployment.preview.engine.PreviewEngineHandoff
+                  .HandoffResult("late", "https://example.test", "fixture", false);
+            });
+    service.start(id, freeUser());
+    try {
+      assertThat(started.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+      service.stop(id);
+    } finally {
+      release.countDown();
+    }
+    verify(engine, timeout(3000)).stop("late");
+    verifyNoInteractions(composeExecutor);
+    verify(globalPreviewLimiter).release("user-1");
+    verify(broadcaster, never()).emit(eq(id), argThat(e -> e.type().equals("PREVIEW_READY")));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+  @SuppressWarnings("unchecked")
+  void stopDuringProvisioningCleansLateResources(boolean remote) throws Exception {
+    String id = remote ? "cloud-late" : "compose-late";
+    props.setMode(remote ? "cloud-run" : "docker");
+    var run = completedRun(id);
+    when(stateStore.findRun(id)).thenReturn(Optional.of(run));
+    Path ws = Files.createDirectories(workspaceRoot.resolve(id));
+    when(dockerfileGen.detect(ws)).thenReturn(PreviewProjectType.NODE_FRONTEND);
+    when(dockerfileGen.dockerIgnore()).thenReturn("build/");
+    var started = new java.util.concurrent.CountDownLatch(1);
+    var release = new java.util.concurrent.CountDownLatch(1);
+    var cloud = mock(com.navneet.executespec.deployment.CloudRunClient.class);
+    if (remote) {
+      var registry = mock(com.navneet.executespec.deployment.ArtifactRegistryClient.class);
+      var registryProvider = mock(org.springframework.beans.factory.ObjectProvider.class);
+      var cloudProvider = mock(org.springframework.beans.factory.ObjectProvider.class);
+      when(registryProvider.getIfAvailable()).thenReturn(registry);
+      when(cloudProvider.getIfAvailable()).thenReturn(cloud);
+      org.springframework.test.util.ReflectionTestUtils.setField(
+          service, "artifactRegistryClientProvider", registryProvider);
+      org.springframework.test.util.ReflectionTestUtils.setField(
+          service, "cloudRunClientProvider", cloudProvider);
+      when(dockerfileGen.generateForCloudRun(any(), any())).thenReturn("FROM scratch");
+      when(registry.buildImage(any(), anyString()))
+          .thenReturn(
+              new com.navneet.executespec.deployment.ArtifactRegistryClient.BuildResult(
+                  "image", "ok"));
+      when(cloud.deployPreview(anyString(), anyString(), anyString(), anyString(), any(), anyInt()))
+          .thenReturn(
+              new com.navneet.executespec.deployment.CloudRunClient.DeployResult(
+                  "https://fixture.test", "revision"));
+      when(cloud.healthCheck(anyString()))
+          .thenAnswer(
+              inv -> {
+                started.countDown();
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return true;
+              });
+    } else {
+      when(dockerfileGen.generate(any(), any(), any())).thenReturn("FROM scratch");
+      when(composeFileGen.generate(any(), any(), any(), any(), any(), anyInt()))
+          .thenReturn(ws.resolve("docker-compose.yml"));
+      when(composeExecutor.up(any(), any(), any()))
+          .thenAnswer(
+              inv -> {
+                started.countDown();
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return "started";
+              });
+    }
+    service.start(id, freeUser());
+    try {
+      assertThat(started.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+      service.stop(id);
+    } finally {
+      release.countDown();
+    }
+    if (remote) {
+      verify(cloud, timeout(3000)).deleteImage("image");
+      verify(cloud).deleteService(anyString());
+      verifyNoInteractions(composeExecutor);
+    } else {
+      verify(composeExecutor, timeout(3000).times(2)).down(anyString(), eq(true));
+    }
+    verify(globalPreviewLimiter).release("user-1");
+    verify(broadcaster, never()).emit(eq(id), argThat(e -> e.type().equals("PREVIEW_READY")));
+  }
+
+  @Test
+  void drainingUsesOriginalAdmissionAndLateVmSuccessIsTornDown() throws Exception {
+    var vm = queuedVm("delayed");
+    var started = new java.util.concurrent.CountDownLatch(1);
+    var finish = new java.util.concurrent.CountDownLatch(1);
+    when(vm.deploy(any(), any(), any(), anyInt()))
+        .thenAnswer(
+            call -> {
+              started.countDown();
+              finish.await(5, java.util.concurrent.TimeUnit.SECONDS);
+              var result = new com.navneet.executespec.deployment.preview.vm.PreviewVmResult();
+              result.setPreviewId("late-id");
+              result.setUrl("https://example.test");
+              return result;
+            });
+    assertThat(service.start("delayed", freeUser()).status()).isEqualTo(PreviewStatus.QUEUED);
+    when(vm.hasCapacity()).thenReturn(true);
+    service.cleanupExpired();
+    try {
+      assertThat(started.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+      service.stop("delayed");
+    } finally {
+      finish.countDown();
+    }
+    verify(vm, timeout(3000)).teardown("late-id");
+    verify(globalPreviewLimiter).tryAcquire("user-1", "FREE");
+    verify(globalPreviewLimiter).release("user-1");
+    verify(broadcaster, never())
+        .emit(eq("delayed"), argThat(e -> e.type().equals("PREVIEW_READY")));
+  }
+
   @Nested
   @DisplayName("Start guards")
   class StartGuards {

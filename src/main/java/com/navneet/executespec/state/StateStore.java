@@ -1850,19 +1850,9 @@ public class StateStore {
    * @param content message text
    */
   public void saveChatMessage(String runId, String role, String content) {
-    runRepo
-        .findById(runId)
-        .ifPresent(
-            run -> {
-              List<Map<String, String>> history = parseChatHistory(run.getChatHistoryJson());
-              Map<String, String> message = new LinkedHashMap<>();
-              message.put("role", role);
-              message.put("content", content);
-              history.add(message);
-              run.setChatHistoryJson(toJson(history));
-              run.setChatMessageCount(run.getChatMessageCount() + 1);
-              runRepo.save(run);
-            });
+    if (runRepo.appendChatMessage(runId, role, content) == 0 && runRepo.existsById(runId)) {
+      throw new IllegalStateException("Another chat turn is in progress");
+    }
   }
 
   /**

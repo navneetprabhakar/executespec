@@ -1,10 +1,7 @@
 package com.navneet.executespec.context;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -51,7 +48,7 @@ public final class RunJournalStore {
       Path path =
           SafeWorkspacePath.resolveWithin(workspace, JOURNAL_DIRECTORY + "/" + JOURNAL_FILE);
       if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return List.of();
-      JsonNode root = MAPPER.readTree(Files.readString(path));
+      JsonNode root = MAPPER.readTree(WorkspaceArtifactStore.read(workspace, path, 128 * 1024));
       if (root == null) return List.of();
       // Read the pre-v2 bare-array representation so upgrading a workspace does not erase its
       // task context. New writes use an envelope, which gives recovery a schema/version boundary
@@ -86,43 +83,20 @@ public final class RunJournalStore {
   /** Persist the bounded journal with the run identity used for restart validation. */
   public static void save(Path workspace, List<String> entries, String runId) {
     if (workspace == null) return;
-    Path target;
-    Path temp;
     try {
-      target = SafeWorkspacePath.resolveWithin(workspace, JOURNAL_DIRECTORY + "/" + JOURNAL_FILE);
-      temp = target.resolveSibling(target.getFileName() + ".tmp");
-    } catch (java.io.IOException | SecurityException e) {
-      return;
-    }
-    try {
-      Files.createDirectories(target.getParent());
-      SafeWorkspacePath.requireWithin(workspace, target.getParent());
-      List<String> bounded = sanitize(entries);
+      Path target =
+          SafeWorkspacePath.resolveWithin(workspace, JOURNAL_DIRECTORY + "/" + JOURNAL_FILE);
       ObjectNode envelope = MAPPER.createObjectNode();
       envelope.put("schemaVersion", SCHEMA_VERSION);
       envelope.put("updatedAt", Instant.now().toString());
       if (runId != null && !runId.isBlank()) envelope.put("runId", runId);
       ArrayNode journalEntries = envelope.putArray("entries");
-      bounded.forEach(journalEntries::add);
-      Files.writeString(
-          temp,
-          MAPPER.writeValueAsString(envelope) + "\n",
-          StandardCharsets.UTF_8,
-          StandardOpenOption.CREATE,
-          StandardOpenOption.TRUNCATE_EXISTING,
-          StandardOpenOption.WRITE);
-      try {
-        Files.move(
-            temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-      } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-        Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
-      }
-    } catch (Exception ignored) {
-      try {
-        Files.deleteIfExists(temp);
-      } catch (Exception ignoredCleanup) {
-        // best effort only; the journal never blocks execution
-      }
+      sanitize(entries).forEach(journalEntries::add);
+      WorkspaceArtifactStore.replace(
+          workspace, target, MAPPER.writeValueAsString(envelope) + "\n", 128 * 1024);
+    } catch (Exception failure) {
+      org.slf4j.LoggerFactory.getLogger(RunJournalStore.class)
+          .warn("Run journal persistence failed: {}", failure.getMessage());
     }
   }
 

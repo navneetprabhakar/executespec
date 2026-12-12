@@ -26,12 +26,28 @@ public final class TaskExecutionBriefCompiler {
     return compileExecutable(plan, null);
   }
 
+  /**
+   * Apply repository checks after normalization so generated and repaired revisions are covered.
+   */
+  public static Plan compileExecutable(
+      Plan plan, String originalRequest, java.nio.file.Path workspace) {
+    var compiled = normalizeExecutable(plan, originalRequest, workspace);
+    var conflict = AlembicRevisionInventory.conflict(compiled, workspace);
+    if (conflict.isPresent()) throw contractFailure(conflict.get());
+    return compiled;
+  }
+
   /** Normalize and compile while preserving exact HTTP operations from the user's source spec. */
   public static Plan compileExecutable(Plan plan, String originalRequest) {
+    return normalizeExecutable(plan, originalRequest, null);
+  }
+
+  private static Plan normalizeExecutable(
+      Plan plan, String originalRequest, java.nio.file.Path workspace) {
     if (plan == null || plan.tasks() == null || plan.tasks().isEmpty()) {
       throw contractFailure("planner returned an empty executable plan");
     }
-    Plan compiled = compile(TaskExpanderAgent.normalizeFinalPlan(plan));
+    Plan compiled = compile(TaskExpansionPlanNormalizer.normalize(plan, workspace));
 
     // FAIL-CLOSED set — the plan cannot execute or violates explicit user intent. These stay fatal:
     //  * structural envelope overflow (a truncated brief is not a plan),

@@ -276,3 +276,19 @@ Recovery verifies the exact persisted plan and refuses a missing/malformed snaps
 weakening confirmation defaults or dropping the design context.
 V401 separately permits only exact accepted-prefix correction replacement; see
 `workspacegeneration/CLAUDE.md` for the attempt fields and frontier compare-and-set.
+
+## Advisory review and narrow writes (2026-12-11)
+
+[V405](../../../../../resources/db/migration/V405__bind_advisory_review_attempt.sql) adds nullable,
+JSON-ignored `PipelineRun.reviewAttemptId`. Admission stamps a new UUID; terminal re-review updates
+require that UUID and REVIEWING state. No historical attempt is backfilled. `PipelineRunRepository`
+inherits recovery, lifecycle and metadata query interfaces so callers retain one repository while
+mutations stay narrow. Plan metadata compares observed version/state; review metadata compares the
+admitted invocation. Approval history changes compare exact receipt identity and prior document;
+initial task routes compare the captured recovery generation without merging task state.
+
+## Chat and quota persistence
+[V408](../../../../../resources/db/migration/V408__reserve_run_chat_and_deduplicate_quota.sql)
+adds expiring turn ownership and monthly quota deduplication. Chat history and counts are
+insertable but ordinary entity updates cannot overwrite them. Use PipelineRunMetadataQueries
+for fenced turn writes. QUOTA_WARNING deduplicates on user, link and month.

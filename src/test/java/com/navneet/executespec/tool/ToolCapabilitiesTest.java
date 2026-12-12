@@ -119,4 +119,11 @@ class ToolCapabilitiesTest {
     assertThat(ToolCapabilities.isClassified("purgeEverything")).isFalse();
     assertThat(alias.capability()).isEqualTo(ToolCapability.DELETE_PATH);
   }
+
+  @org.junit.jupiter.api.Test
+  void diagnosticsExecutesProjectCommandsAndCannotBeTreatedAsReadOnly() {
+    assertThat(ToolCapabilities.executesCommands("diagnostics")).isTrue();
+    assertThat(ToolCapabilities.mutating("diagnostics")).isTrue();
+    assertThat(ToolCapabilities.readOnly("diagnostics")).isFalse();
+  }
 }

@@ -161,7 +161,7 @@ class SolutionExecutionServiceDecisionAuthorityTest {
     assertThat(service.processDecision(sol, ExecutionDecision.SKIP, "user-1"))
         .isEqualTo(DecisionOutcome.APPLIED);
 
-    verify(runCas).casUpdate(eq("run-1"), any());
+    verify(runCas).casUpdateIf(eq("run-1"), any(), any());
   }
 
   /** FIX parks the solution in AWAITING_MANUAL_FIX — the state manual-ready later requires. */

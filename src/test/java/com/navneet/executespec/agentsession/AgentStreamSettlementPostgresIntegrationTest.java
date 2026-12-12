@@ -87,6 +87,7 @@ class AgentStreamSettlementPostgresIntegrationTest {
     for (String migration :
         List.of(
             "V240__agent_session_protocol.sql",
+            "V246__agent_session_run_scope.sql",
             "V247__agent_action_event_action_id.sql",
             "V262__agent_event_replay_cursor.sql",
             "V356__agent_session_archive_and_transcript_integrity.sql")) {
@@ -117,6 +118,110 @@ class AgentStreamSettlementPostgresIntegrationTest {
     jdbc.update(
         "INSERT INTO agent_turn(id,session_id,org_id,user_id,sequence,intent_type,status) VALUES"
             + " ('t1','s1','org-1','u1',1,'ANSWER','STREAMING')");
+  }
+
+  @Test
+  void implementerPreparedCheckpointHasADurableTurnAndFailureRollsBackTogether() {
+    var service =
+        context.getBean(
+            com.navneet.executespec.agentsession.subagent.ImplementerTurnLifecycle.class);
+    var sessions =
+        context.getBean(
+            com.navneet.executespec.agentsession.repository.AgentSessionRepository.class);
+    var session = sessions.findById("s1").orElseThrow();
+    service.begin(
+        session,
+        "implementer-1",
+        "synthetic objective",
+        checkpoint("prepared", "implementer-1", "IMPLEMENTER_CHECKPOINT"));
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT status FROM agent_turn WHERE id='implementer-1'", String.class))
+        .isEqualTo("STREAMING");
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () ->
+                service.finish(
+                    "implementer-1",
+                    "COMPLETED",
+                    "summary",
+                    COST,
+                    checkpoint("failed-event", "implementer-1", "x".repeat(49))))
+        .isInstanceOf(RuntimeException.class);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT status FROM agent_turn WHERE id='implementer-1'", String.class))
+        .isEqualTo("STREAMING");
+    assertThat(
+            service.finish(
+                "implementer-1",
+                "FAILED",
+                "summary",
+                COST,
+                checkpoint("terminal", "implementer-1", "IMPLEMENTER_CHECKPOINT")))
+        .isTrue();
+    assertThat(
+            service.finish(
+                "implementer-1",
+                "COMPLETED",
+                "late",
+                COST,
+                checkpoint("late", "implementer-1", "IMPLEMENTER_CHECKPOINT")))
+        .isFalse();
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT status FROM agent_turn WHERE id='implementer-1'", String.class))
+        .isEqualTo("FAILED");
+  }
+
+  @Test
+  void failedPreparedCheckpointLeavesNoOrphanTurn() {
+    var service =
+        context.getBean(
+            com.navneet.executespec.agentsession.subagent.ImplementerTurnLifecycle.class);
+    var session =
+        context
+            .getBean(com.navneet.executespec.agentsession.repository.AgentSessionRepository.class)
+            .findById("s1")
+            .orElseThrow();
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () ->
+                service.begin(
+                    session,
+                    "implementer-1",
+                    "synthetic",
+                    checkpoint("bad", "implementer-1", "x".repeat(49))))
+        .isInstanceOf(RuntimeException.class);
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT count(*) FROM agent_turn WHERE id='implementer-1'", Integer.class))
+        .isZero();
+  }
+
+  @Test
+  void historyResetRefusesStreamingTurnThenClearsIdleTranscript() {
+    var history = context.getBean(AgentSessionHistoryService.class);
+    var user =
+        new com.navneet.executespec.auth.security.AppUserDetails(
+            com.navneet.executespec.auth.entity.AppUser.builder().id("u1").orgId("org-1").build(),
+            null);
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> history.clear("s1", user))
+        .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
+        .hasMessageContaining("streaming");
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM agent_turn", Integer.class)).isEqualTo(1);
+    jdbc.update("UPDATE agent_turn SET status='OK' WHERE id='t1'");
+    assertThat(history.clear("s1", user).turnsDeleted()).isEqualTo(1);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM agent_session", Integer.class))
+        .isEqualTo(1);
+  }
+
+  private static AgentActionEvent checkpoint(String id, String turn, String type) {
+    return AgentActionEvent.builder()
+        .id(id)
+        .sessionId("s1")
+        .turnId(turn)
+        .type(type)
+        .payloadJson("{}")
+        .build();
   }
 
   @Test
@@ -263,6 +368,7 @@ class AgentStreamSettlementPostgresIntegrationTest {
       factory.setDataSource(dataSource);
       factory.setManagedTypes(
           PersistenceManagedTypes.of(
+              com.navneet.executespec.agentsession.entity.AgentSession.class.getName(),
               AgentTurn.class.getName(),
               AgentActionEvent.class.getName(),
               AgentUsageLedger.class.getName()));
@@ -279,6 +385,50 @@ class AgentStreamSettlementPostgresIntegrationTest {
     @Bean
     EntityManager entityManager(EntityManagerFactory factory) {
       return SharedEntityManagerCreator.createSharedEntityManager(factory);
+    }
+
+    @Bean
+    com.navneet.executespec.agentsession.repository.AgentSessionRepository sessions(
+        EntityManager em) {
+      return new JpaRepositoryFactory(em)
+          .getRepository(
+              com.navneet.executespec.agentsession.repository.AgentSessionRepository.class);
+    }
+
+    @Bean
+    com.navneet.executespec.agentsession.subagent.ImplementerTurnLifecycle implementerLifecycle(
+        com.navneet.executespec.agentsession.repository.AgentSessionRepository sessions,
+        AgentTurnRepository turns,
+        AgentActionEventRepository events) {
+      return new com.navneet.executespec.agentsession.subagent.ImplementerTurnLifecycle(
+          sessions, turns, events);
+    }
+
+    @Bean
+    AgentSessionLifecycleService sessionLifecycle(
+        com.navneet.executespec.agentsession.repository.AgentSessionRepository sessions,
+        AgentTurnRepository turns,
+        AgentActionEventRepository events,
+        AgentEventRecorder recorder) {
+      return new AgentSessionLifecycleService(
+          sessions,
+          turns,
+          events,
+          recorder,
+          org.mockito.Mockito.mock(LocalHandsStateService.class),
+          org.mockito.Mockito.mock(
+              com.navneet.executespec.agentsession.subagent.SubagentProtocolService.class),
+          org.mockito.Mockito.mock(
+              com.navneet.executespec.state.repository.PipelineRunRepository.class));
+    }
+
+    @Bean
+    AgentSessionHistoryService history(
+        AgentSessionLifecycleService lifecycle,
+        com.navneet.executespec.agentsession.repository.AgentSessionRepository sessions,
+        AgentTurnRepository turns,
+        AgentActionEventRepository events) {
+      return new AgentSessionHistoryService(lifecycle, sessions, turns, events);
     }
 
     @Bean

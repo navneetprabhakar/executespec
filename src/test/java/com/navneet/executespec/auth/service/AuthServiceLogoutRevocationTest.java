@@ -52,7 +52,7 @@ class AuthServiceLogoutRevocationTest {
             .tier("FREE")
             .status("ACTIVE")
             .build();
-    when(users.findById(user.getId())).thenReturn(Optional.of(user));
+    when(users.findByIdForUpdate(user.getId())).thenReturn(Optional.of(user));
     when(blocklist.existsByJti(org.mockito.ArgumentMatchers.anyString())).thenReturn(false);
 
     service =

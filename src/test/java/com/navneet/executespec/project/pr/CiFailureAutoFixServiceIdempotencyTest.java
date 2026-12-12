@@ -30,11 +30,21 @@ class CiFailureAutoFixServiceIdempotencyTest {
   private final FeatureFlagService flags = mock(FeatureFlagService.class);
   private final CiFailureAutoFixService service =
       new CiFailureAutoFixService(
-          prRepository, runRepository, claimStore, submitter, mock(AppUserRepository.class), flags);
+          prRepository,
+          runRepository,
+          claimStore,
+          submitter,
+          mock(AppUserRepository.class),
+          flags,
+          new com.navneet.executespec.integration.ReservedPipelineRunStore(
+              mock(jakarta.persistence.EntityManager.class)));
 
-  @Test
-  void duplicateDeliveryRemainsDedupedAfterTheFirstPatchRunIsTerminal() {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(
+      ints = {0, CiFailureAutoFixService.MAX_AUTO_FIX_ATTEMPTS})
+  void duplicateDeliveryRemainsDedupedAfterTheFirstPatchRunIsTerminal(int reserved) {
     PullRequestRecord pr = pullRequest();
+    pr.setCiAutoFixAttempts(reserved);
     PipelineRun original = originalRun();
     PipelineRun handled = new PipelineRun();
     handled.setRunId("patch-run-1");
@@ -57,7 +67,7 @@ class CiFailureAutoFixServiceIdempotencyTest {
 
     assertThat(result.dispatched()).isFalse();
     assertThat(result.reason()).contains("already handled by run patch-run-1");
-    assertThat(pr.getCiAutoFixAttempts()).isZero();
+    assertThat(pr.getCiAutoFixAttempts()).isEqualTo(reserved);
     verify(submitter, never()).submit(any());
   }
 
